@@ -22,7 +22,7 @@ import { cacheGet, cacheSet, cacheGetWithAge, cacheGetStale, cacheCount, cacheFl
          fecCommitteeUpsertMany, fecCandidateUpsertMany, candidateTotalsUpsertMany, fecRefStats, fecCommitteeGet,
          tnWatchAdd, tnWatchRemove, tnWatchHas, tnWatchList, tnWatchMarkSeen,
          candWatchAdd, candWatchRemove, candWatchHas, candWatchRows, candWatchMarkSeen,
-         fecMasterFind, candidateTotalsList, candidateTotalsForMany, dbBackup,
+         fecMasterFind, candidateTotalsList, candidateTotalsForMany, dbBackup, dbBackupList, tnLedgerRederive, tnEntityBackfillList, tnLedgerCoverage,
          alertAdd, alertList, ssAdd, ssRemove, ssList, ssMarkSeen, ieNewSince, donorNewRecipSince, fieldNewSince,
          watchAdd, watchRemove, watchHas, watchList, watchMarkSeen, probeGet, probeSet } from "./db.js";
 import { webSearch, searchConfigured, searchProvider } from "./search.js";
@@ -78,6 +78,11 @@ const OLLAMA_TIMEOUT_MS = Number(process.env.OLLAMA_TIMEOUT_MS || 600_000); // 1
 const FEC_FETCH_TIMEOUT_MS = Number(process.env.FEC_FETCH_TIMEOUT_MS || 45_000);
 
 // model is a persistent setting changeable from the UI; env var is the fallback default
+// Ollama lists a model it cannot run (December 2026: gemma4:31b and mistral-small3.2 after an
+// update), so "installed" is not "works". Remember the last failure per model, clear it on the
+// next answer, and let the header say so instead of "available".
+const modelTrouble = new Map();
+const noteModel = (model, err) => { if (err) modelTrouble.set(model, { at: Date.now(), error: String(err).replace(/\s+/g, " ").slice(0, 220) }); else modelTrouble.delete(model); };
 const getModel = () => settingGet("ollama_model") || OLLAMA_MODEL_DEFAULT;
 const getAgentModel = () => settingGet("agent_model") || OLLAMA_TOOL_MODEL_DEFAULT;
 
@@ -411,6 +416,7 @@ async function ollamaSummary({ kind, entityId, entityName = null, prompt, forceR
 }
 
 async function ollamaChat(prompt) {
+  const model = getModel();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), OLLAMA_TIMEOUT_MS);
   try {
@@ -419,7 +425,7 @@ async function ollamaChat(prompt) {
       headers: { "content-type": "application/json" },
       signal: controller.signal,
       body: JSON.stringify({
-        model: getModel(),
+        model,
         stream: false,
         messages: [{ role: "user", content: prompt }],
         options: { temperature: 0.3 },
@@ -431,8 +437,10 @@ async function ollamaChat(prompt) {
     if (!r.ok) {
       const e = new Error(data?.error || `Ollama returned HTTP ${r.status}`);
       e.code = "OLLAMA_HTTP";
+      noteModel(model, e.message);
       throw e;
     }
+    noteModel(model, null);
     return (data?.message?.content || "").replace(/<think>[\s\S]*?<\/think>/g, "").trim();
   } catch (e) {
     clearTimeout(timer);
@@ -2823,6 +2831,19 @@ function parseTnContributor(c) {
   };
 }
 
+// What a stored Tennessee contribution row takes from its line in the filed report. Used when a
+// report is read AND by the one-time repair of rows stored before these fields were parsed
+// (tnLedgerRederive) — bump TN_LEDGER_ROW_V whenever this changes so stored rows are re-derived.
+const TN_LEDGER_ROW_V = 1;
+const LOCAL_REPAIR_V = 1; // stored local rows: unlisted committees attached to a filer, repeated rows marked
+function deriveTnContributor(c) {
+  const who = parseTnContributor(c);
+  const state = who.state || "TN";
+  return { name: who.name, state, city: who.city || null, zip: who.zip || null, employer: who.employer || null, occupation: who.occupation || null,
+    entityType: classifyPayee(c.name, { purpose: c.recdFor, isExpense: false }) === "Individual" ? "IND" : null,
+    donorKey: normalizeDonorKey(who.name, state) };
+}
+
 async function tnLedgerData(id, owner = "", forceRefresh = false, budget = 24) {
   const ck = `tn:ledger:v5:${id}`;
   if (!forceRefresh) {
@@ -2864,13 +2885,13 @@ async function tnLedgerData(id, owner = "", forceRefresh = false, budget = 24) {
       (detail.contribs || []).forEach((c, i) => {
         if (isSubtotalRow(c.name)) return;
         contribs.push({ ...c, type: classifyPayee(c.name, { purpose: c.recdFor, isExpense: false }), report, year });
-        const who = parseTnContributor(c);
+        const who = deriveTnContributor(c);
         if (c.name) ledgerRows.push({ source: "tn", subId: `${r.reportId}:c${i}`, kind: "contribution",
-          donorKey: normalizeDonorKey(who.name, who.state || "TN"), donorName: who.name,
+          donorKey: who.donorKey, donorName: who.name,
           employer: who.employer || undefined, occupation: who.occupation || undefined,
           city: who.city || undefined, zip: who.zip || undefined,
-          entityType: classifyPayee(c.name, { purpose: c.recdFor, isExpense: false }) === "Individual" ? "IND" : undefined,
-          state: who.state || "TN", recipientId: String(id), recipientName: owner || undefined,
+          entityType: who.entityType || undefined,
+          state: who.state, recipientId: String(id), recipientName: owner || undefined,
           cycle: year, date: normDate(c.date), amount: c.amount, report });
       });
       (detail.expenditures || []).forEach((e, i) => {
@@ -3245,6 +3266,8 @@ app.get("/api/health", (_req, res) => {
     cachePersistent: persistent,
     uptimeSec: Math.round(process.uptime()),
     ollamaModel: getModel(),
+    lastBackupAt: dbBackupList()[0]?.at || null,
+    backupOverdue: backupStatus().overdue,
   });
 });
 
@@ -3259,6 +3282,7 @@ app.get("/api/ollama/health", async (_req, res) => {
     res.json({
       status: "ok", url: OLLAMA_URL, configuredModel: model, modelAvailable: models.includes(model),
       agentModel, agentModelAvailable: models.includes(agentModel), search, models,
+      modelError: modelTrouble.get(model)?.error || null, agentModelError: modelTrouble.get(agentModel)?.error || null,
     });
   } catch {
     res.json({ status: "down", url: OLLAMA_URL, configuredModel: model, agentModel, search });
@@ -3591,11 +3615,60 @@ app.get("/api/admin/sources", async (req, res) => {
 });
 
 // ---- admin: database backup (WAL checkpoint + timestamped copy in data/backups) ----
+// Scheduled as well as on demand: a checked snapshot every BACKUP_EVERY_HOURS (default 24; 0 turns
+// the schedule off), keeping the newest BACKUP_KEEP (default 3). The database holds weeks of
+// scraping and every review decision a person made, so "nobody pressed the button" must not mean
+// "no backup". The folder is on the same disk as the database: copy data/backups elsewhere too.
+const backupCfg = () => {
+  let saved = {};
+  try { saved = JSON.parse(settingGet("backupSchedule") || "null") || {}; } catch { /* defaults */ }
+  const envHours = Number(process.env.BACKUP_EVERY_HOURS);
+  return { enabled: process.env.BACKUP_EVERY_HOURS !== "0", everyHours: envHours > 0 ? envHours : 24, keep: Math.max(1, Number(process.env.BACKUP_KEEP) || 3), ...saved };
+};
+const backupLast = () => { try { return JSON.parse(settingGet("backupLast") || "null"); } catch { return null; } };
+const backupState = { running: false };
+function runBackup(trigger = "manual") {
+  if (backupState.running) return { error: "A backup is already running." };
+  backupState.running = true;
+  try {
+    const r = dbBackup({ keep: backupCfg().keep });
+    settingSet("backupLast", JSON.stringify({ at: Date.now(), ok: !r.error, trigger,
+      ...(r.error ? { error: r.error } : { file: r.file, bytes: r.bytes, seconds: r.seconds, removed: r.removed }) }));
+    if (r.error) {
+      console.warn("[backup]", r.error);
+      alertAdd([{ kind: "system", subject: "Database backup failed", detail: r.error, ref: `backup-fail:${new Date().toISOString().slice(0, 10)}` }]);
+    } else console.log(`[backup] ${r.file} · ${(r.bytes / 1e6).toFixed(0)} MB · ${r.seconds}s · checked${r.removed.length ? ` · removed ${r.removed.length} old` : ""}`);
+    return r;
+  } finally { backupState.running = false; }
+}
+const backupStatus = () => {
+  const cfg = backupCfg(), list = dbBackupList(), newestAt = list[0]?.at || null;
+  return { ...cfg, running: backupState.running, last: backupLast(), count: list.length, newestAt, bytes: list.reduce((a, b) => a + b.bytes, 0),
+    backups: list.slice(0, 10), nextAt: cfg.enabled ? (newestAt || Date.now()) + cfg.everyHours * 3_600_000 : null,
+    overdue: Boolean(persistent && cfg.enabled && (!newestAt || Date.now() - newestAt > (cfg.everyHours + 24) * 3_600_000)) };
+};
+app.get("/api/admin/backup", (_req, res) => res.json(backupStatus()));
 app.post("/api/admin/backup", (_req, res) => {
-  const r = dbBackup();
+  const r = runBackup("manual");
   if (r.error) return res.status(500).json({ error: { message: r.error } });
   res.json(r);
 });
+app.post("/api/admin/backup-schedule", (req, res) => {
+  const cfg = { enabled: req.body?.enabled !== false, everyHours: Math.max(1, Math.min(720, Number(req.body?.everyHours) || 24)), keep: Math.max(1, Math.min(30, Number(req.body?.keep) || 3)) };
+  settingSet("backupSchedule", JSON.stringify(cfg));
+  res.json(backupStatus());
+});
+// sweep every 10 minutes; never during a bulk import (both are heavy on the disk)
+setInterval(() => {
+  try {
+    const cfg = backupCfg();
+    if (!persistent || !cfg.enabled || backupState.running || bulkJob.running) return;
+    const newest = dbBackupList()[0]?.at || 0, lastTry = backupLast()?.at || 0;
+    if (Date.now() - newest < cfg.everyHours * 3_600_000) return;
+    if (Date.now() - lastTry < 3_600_000) return; // a failed attempt is retried hourly, not every sweep
+    runBackup("schedule");
+  } catch (e) { console.warn("[backup-schedule]", e.message); }
+}, 600_000).unref();
 
 // ---- admin: clear cache ----
 app.post("/api/admin/clear-cache", (_req, res) => {
@@ -3626,6 +3699,7 @@ app.get("/api/admin/status", (_req, res) => {
     node: process.version,
     districts: { files: districtFiles },
     storage: dbStorageStats(),
+    backup: backupStatus(),
     fecGateway: { ...fecStats, inflight: fecInflight.size, blockedForSec: Math.max(0, Math.ceil((fecBlockedUntil - Date.now()) / 1000)) },
   });
 });
@@ -3683,6 +3757,7 @@ Write 2–3 sentences identifying what the campaign is prioritizing. Note any un
 
 // Ollama chat with tool-calling. Returns the assistant message (may carry tool_calls).
 async function ollamaChatTools(messages, tools) {
+  const model = getAgentModel();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), OLLAMA_TIMEOUT_MS);
   try {
@@ -3690,16 +3765,18 @@ async function ollamaChatTools(messages, tools) {
       method: "POST",
       headers: { "content-type": "application/json" },
       signal: controller.signal,
-      body: JSON.stringify({ model: getAgentModel(), messages, tools, stream: false, options: { temperature: 0.2 } }),
+      body: JSON.stringify({ model, messages, tools, stream: false, options: { temperature: 0.2 } }),
     });
     // read the body BEFORE disarming the timer — a stalled body would otherwise hang forever
     const data = await r.json().catch(() => null);
     clearTimeout(timer);
     if (!r.ok) {
-      const e = new Error(data?.error || `Ollama returned HTTP ${r.status} (is "${getAgentModel()}" pulled and tool-capable?)`);
+      const e = new Error(data?.error || `Ollama returned HTTP ${r.status} (is "${model}" pulled and tool-capable?)`);
       e.code = "OLLAMA_HTTP";
+      noteModel(model, e.message);
       throw e;
     }
+    noteModel(model, null);
     return data?.message || { role: "assistant", content: "" };
   } catch (e) {
     clearTimeout(timer);
@@ -4574,6 +4651,123 @@ registerTnState(app, { normalizeEmployerName, lobbyIndex: statehouse.lobbyIndex,
 registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh, TTL, normalizeDonorKey, normDate, ingestScheduleA,
   tnLedgerData, parseTnContributor, normalizeEmployerName, lobbyIndex: statehouse.lobbyIndex });
 
+// ---- Tennessee filed-report backfill: put every account's itemized rows in the ledger ----
+// The ledger only ever held accounts someone had opened (three, in practice), so By place, the
+// Donors tab and employer matches saw almost no state giving. This walks the directory — this
+// cycle's candidates and every PAC — and reads each account's filed reports through the same
+// tnLedgerData path a click uses (same parser, same amended-report collapse, same polite TREF
+// queue: one request per report, serialized and spaced). It can be stopped and picks up where it
+// left off; an account read in the last `redoDays` is skipped.
+const tnBackfill = { running: false, stop: false, done: 0, total: 0, current: null, startedAt: null, errors: [], reports: 0, rows: 0 };
+const tnBackfillDone = () => { try { return JSON.parse(settingGet("tnBackfillDone") || "{}") || {}; } catch { return {}; } };
+const tnBackfillLast = () => { try { return JSON.parse(settingGet("tnBackfillLast") || "null"); } catch { return null; } };
+const tnBackfillList = (kinds) => tnEntityBackfillList({ minYear: String(currentCycle()), kinds: kinds?.length ? kinds : ["candidate", "pac"] });
+// A run takes hours, and the first one ended eight minutes in when the server process died without
+// a word. So the run is written down: `tnBackfillJob` says a load is wanted and which account is
+// being read. After a restart the load starts again by itself; an account the server died on twice
+// is set aside (and named), so one bad account cannot put the app in a restart loop.
+const tnBackfillJob = () => { try { return JSON.parse(settingGet("tnBackfillJob") || "null") || {}; } catch { return {}; } };
+const tnBackfillStrikes = () => { try { return JSON.parse(settingGet("tnBackfillStrikes") || "{}") || {}; } catch { return {}; } };
+const tnBackfillFailed = () => { try { return JSON.parse(settingGet("tnBackfillFailed") || "{}") || {}; } catch { return {}; } };
+async function runTnBackfill({ kinds = null, redoDays = 30, limit = 0, resumed = false, tries = 0 } = {}) {
+  if (tnBackfill.running) return { error: "Already running." };
+  const done = tnBackfillDone(), cutoff = Date.now() - redoDays * 86_400_000, strikes = tnBackfillStrikes();
+  let list = tnBackfillList(kinds).filter((e) => !(done[e.id] > cutoff));
+  // accounts that failed before go to the back, so a few that never work cannot hold up the rest
+  const failed = tnBackfillFailed();
+  list.sort((a, b) => (failed[a.id] || 0) - (failed[b.id] || 0));
+  if (limit > 0) list = list.slice(0, limit);
+  Object.assign(tnBackfill, { running: true, stop: false, done: 0, total: list.length, current: null, startedAt: Date.now(), errors: [], reports: 0, rows: 0, resumed });
+  const job = { wanted: true, kinds, redoDays, limit, since: Date.now() };
+  let bad = 0, siteDown = false, okCount = 0;
+  // "No report table" means the account has nothing on file — or that the site is serving something
+  // else to everyone. One account cannot tell which; the next one that reads properly settles it.
+  let emptyRun = [];
+  const save = () => { settingSet("tnBackfillDone", JSON.stringify(done)); settingSet("tnBackfillFailed", JSON.stringify(failed)); };
+  try {
+    for (const e of list) {
+      if (tnBackfill.stop) break;
+      if (strikes[e.id] >= 2) { tnBackfill.errors.push(`${e.name}: set aside — the server stopped twice while reading this account`); tnBackfill.done++; continue; }
+      tnBackfill.current = e.name;
+      settingSet("tnBackfillJob", JSON.stringify({ ...job, at: e.id, atName: e.name }));
+      try {
+        const led = await tnLedgerData(e.id, e.name, false, 400);
+        if (/no report table found/i.test(led.note || "") && !(led.contribs || []).length) { bad++; emptyRun.push(e.id); }
+        else if (led.partial || led.note) { bad++; failed[e.id] = (failed[e.id] || 0) + 1; tnBackfill.errors.push(`${e.name}: ${led.note || "not every filed report could be read"}`); }
+        else {
+          bad = 0; okCount++; done[e.id] = Date.now(); delete failed[e.id];
+          for (const id of emptyRun) done[id] = Date.now(); // the site is answering properly: those accounts really are empty
+          emptyRun = [];
+          tnBackfill.reports += led.reportsRead || 0; tnBackfill.rows += (led.contribs || []).length;
+        }
+      } catch (err) { bad++; failed[e.id] = (failed[e.id] || 0) + 1; tnBackfill.errors.push(`${e.name}: ${err.message}`); }
+      if (tnBackfill.errors.length > 30) tnBackfill.errors.shift();
+      tnBackfill.done++;
+      if (tnBackfill.done % 10 === 0) save();
+      // four accounts in a row = the state site is down or refusing; stop rather than hammer it
+      if (bad >= 4) { siteDown = true; tnBackfill.errors.push(`Paused: the state site failed four accounts in a row. Finished accounts are kept${tries < 12 ? "; it tries again in an hour" : "; start it again later"}.`); break; }
+      await new Promise((r) => setTimeout(r, 1500));
+    }
+  } finally {
+    if (siteDown) for (const id of emptyRun) failed[id] = (failed[id] || 0) + 1; // unsettled: try them again, after the others
+    else if (okCount) for (const id of emptyRun) done[id] = Date.now();          // the list ended on empty accounts
+    save();
+    settingSet("tnBackfillLast", JSON.stringify({ at: Date.now(), done: tnBackfill.done, total: tnBackfill.total, reports: tnBackfill.reports, rows: tnBackfill.rows,
+      stopped: tnBackfill.stop, seconds: Math.round((Date.now() - tnBackfill.startedAt) / 1000), errors: tnBackfill.errors.slice(-5) }));
+    tnBackfill.running = false; tnBackfill.current = null;
+    // the state site being down is not a reason to give up on a load someone asked for
+    settingSet("tnBackfillJob", JSON.stringify(siteDown && !tnBackfill.stop && tries < 12 ? { ...job, retryAt: Date.now() + 3_600_000, tries: tries + 1 } : { wanted: false }));
+  }
+  return { ok: true };
+}
+// After a restart, or an hour after the state site failed: pick the load up again. Only a restart
+// counts a strike against the account that was being read.
+function tnBackfillResume(boot) {
+  const job = tnBackfillJob();
+  if (!job.wanted || tnBackfill.running || (job.retryAt && Date.now() < job.retryAt)) return;
+  if (boot && job.at) {
+    const strikes = tnBackfillStrikes();
+    strikes[job.at] = (strikes[job.at] || 0) + 1;
+    settingSet("tnBackfillStrikes", JSON.stringify(strikes));
+    console.warn(`[tn backfill] the server stopped while reading ${job.atName || job.at} (${strikes[job.at]} time${strikes[job.at] === 1 ? "" : "s"}); resuming the load`);
+  } else console.log(`[tn backfill] resuming the load ${boot ? "after a restart" : "after the state site failed earlier"}`);
+  runTnBackfill({ kinds: job.kinds || null, redoDays: job.redoDays ?? 30, limit: job.limit || 0, resumed: true, tries: job.retryAt ? job.tries || 0 : 0 }).catch((e) => console.warn("[tn backfill]", e.message));
+}
+// The parent process (server/run.js) writes one line to data/exits.log each time this server ends
+// without being asked to. Say so in the alert feed, once per event, with what was running.
+try {
+  const lines = fs.readFileSync(path.join(DATA_DIR, "exits.log"), "utf8").trim().split("\n");
+  const last = JSON.parse(lines[lines.length - 1] || "null");
+  if (last?.at && last.at > Number(settingGet("exitSeenAt") || 0)) {
+    settingSet("exitSeenAt", String(last.at));
+    const job = tnBackfillJob();
+    alertAdd([{ kind: "system", subject: "The app stopped unexpectedly and restarted",
+      detail: `${last.when}: ${last.signal ? `signal ${last.signal}` : `exit code ${last.code}`}.${job.wanted && job.at ? ` The filed-report load was reading ${job.atName || job.at}; it resumes by itself.` : ""} Details are in data/exits.log.`,
+      ref: `exit:${last.at}` }]);
+  }
+} catch { /* no exits.log: the server has never ended unexpectedly */ }
+setTimeout(() => tnBackfillResume(true), 45_000).unref();
+setInterval(() => tnBackfillResume(false), 600_000).unref();
+let tnCovMemo = { at: 0, v: null }; // the count walks every stored state row; polled every few seconds while a run is on
+const tnLedgerCoverageMemo = () => { if (!tnCovMemo.v || Date.now() - tnCovMemo.at > 30_000) tnCovMemo = { at: Date.now(), v: tnLedgerCoverage() }; return tnCovMemo.v; };
+app.get("/api/tn/backfill", (_req, res) => {
+  const done = tnBackfillDone(), list = tnBackfillList(), strikes = tnBackfillStrikes();
+  res.json({ running: tnBackfill.running, done: tnBackfill.done, total: tnBackfill.total, current: tnBackfill.current, startedAt: tnBackfill.startedAt,
+    reports: tnBackfill.reports, rows: tnBackfill.rows, errors: tnBackfill.errors.slice(-5), last: tnBackfillLast(), retryAt: (!tnBackfill.running && tnBackfillJob().retryAt) || null,
+    accounts: list.length, loaded: list.filter((e) => done[e.id]).length, cycle: currentCycle(), ledger: tnLedgerCoverageMemo(),
+    resumed: !!tnBackfill.resumed, setAside: list.filter((e) => strikes[e.id] >= 2).map((e) => e.name) });
+});
+app.post("/api/tn/backfill/start", (req, res) => {
+  if (tnBackfill.running) return res.json({ running: true });
+  if (!tnBackfillList().length) return res.status(400).json({ error: { message: "The directory is empty — run “Sync current cycles” first." } });
+  const kinds = (Array.isArray(req.body?.kinds) ? req.body.kinds : []).filter((k) => k === "candidate" || k === "pac");
+  settingSet("tnBackfillStrikes", "{}"); // started by hand: accounts set aside after two crashes get another try
+  runTnBackfill({ kinds, limit: Math.max(0, Number(req.body?.limit) || 0), redoDays: Math.max(0, Math.min(365, Number(req.body?.redoDays ?? 30))) })
+    .catch((e) => console.warn("[tn backfill]", e.message));
+  res.json({ started: true });
+});
+app.post("/api/tn/backfill/stop", (_req, res) => { tnBackfill.stop = true; settingSet("tnBackfillJob", JSON.stringify({ wanted: false })); res.json({ ok: true }); });
+
 // ---- Tennessee auto-check: keep the directory current and raise alerts without anyone clicking ----
 // Each run: re-sync the open election cycles + PAC roster, alert on registrations first seen since
 // the previous run, then re-read the report list of every tracked TN entity and alert on new
@@ -4680,6 +4874,39 @@ app.use((err, _req, res, _next) => {
   if (!res.headersSent) res.status(500).json({ error: { message: "Internal server error." } });
 });
 
+// ---- one-time data repairs (each runs once per version, after a backup exists) ----
+function runDataRepairs() {
+  if (!persistent) return;
+  const due = [];
+  if (Number(settingGet("tnLedgerRowV") || 0) < TN_LEDGER_ROW_V) due.push("tn-ledger");
+  if (Number(settingGet("localRepairV") || 0) < LOCAL_REPAIR_V && typeof local.repairStored === "function") due.push("local");
+  if (!due.length) return;
+  // never rewrite stored rows without a snapshot from the last two days to go back to
+  const fresh = (dbBackupList()[0]?.at || 0) > Date.now() - 48 * 3_600_000;
+  if (!fresh) {
+    const b = runBackup("before-repair");
+    if (b.error) { console.warn(`[repair] skipped (${due.join(", ")}): no backup could be made first — ${b.error}`); return; }
+  }
+  if (due.includes("tn-ledger")) {
+    const r = tnLedgerRederive(deriveTnContributor);
+    if (r.error) console.warn("[repair] Tennessee ledger rows:", r.error);
+    else {
+      settingSet("tnLedgerRowV", String(TN_LEDGER_ROW_V));
+      settingSet("tnLedgerRepair", JSON.stringify({ at: Date.now(), ...r }));
+      console.log(`[repair] Tennessee ledger rows re-derived from ${r.reports} stored reports: ${r.changed.toLocaleString()} of ${r.rows.toLocaleString()} rows updated, ${r.mismatched} left alone (name no longer matches the report)`);
+    }
+  }
+  if (due.includes("local")) {
+    try {
+      const r = local.repairStored();
+      settingSet("localRepairV", String(LOCAL_REPAIR_V));
+      settingSet("localRepair", JSON.stringify({ at: Date.now(), ...r }));
+      console.log(`[repair] local filings: ${r.rowsAttached.toLocaleString()} rows attached to a filer (${r.standIns} unlisted committees added); marked as repeats: ${r.amended} rows restated in amended reports, ${r.loans} loans listed again; carried loans: ${r.loansReleased} released from review, ${r.loansHeld || 0} held as a probable second listing`);
+    } catch (e) { console.warn("[repair] local filings:", e.message); }
+  }
+}
+try { runDataRepairs(); } catch (e) { console.warn("[repair]", e.message); }
+
 const server = app.listen(PORT, () => {
   console.log(`FEC Terminal v4 on :${PORT} | FEC key: ${FEC_API_KEY === "DEMO_KEY" ? "DEMO_KEY" : "custom"} | Ollama: ${OLLAMA_URL} (${getModel()}) | cache: ${persistent ? "sqlite" : "memory"}`);
 });
@@ -4689,6 +4916,7 @@ const server = app.listen(PORT, () => {
 for (const sig of ["SIGTERM", "SIGINT"]) {
   process.on(sig, () => {
     console.log(`${sig} received, shutting down`);
+    try { const job = tnBackfillJob(); if (job.wanted && job.at) settingSet("tnBackfillJob", JSON.stringify({ ...job, at: null, atName: null })); } catch { /* shutting down anyway */ }
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(1), 8000).unref();
   });

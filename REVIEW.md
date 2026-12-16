@@ -309,3 +309,85 @@ unrelated organizations that share a name.
 **Not built:** vendor-level state payments; county and city government spending and Comptroller
 audit findings; federal earmarks; a member's full voting record across bills (votes are per bill);
 state-office cost per vote; identity merging on the Donors tab; a faster model for typed pages.
+
+## 10. Data gaps found on the live store (December 2026)
+
+A review of what the running instance actually held, four weeks after v4.4.0.
+
+**Facts established against the live database (worth knowing before changing this code).**
+- The `cache` table's b-tree was damaged ("database disk image is malformed" on any full read). No
+  other table was affected. Effects: cached responses were not being stored, the hourly sweep and
+  Compact DB failed silently, and the file-copy backup carried the damage. Likeliest cause, not
+  proven: `PRAGMA mmap_size` on a Docker bind mount while the bulk importer (a child process) wrote
+  the same file with plain I/O — the case SQLite's documentation warns about. mmap is now off by
+  default, the cache table is checked at startup and rebuilt if unreadable, and backups are
+  `VACUUM INTO` snapshots that are integrity-checked before they are kept.
+- Never copy or `VACUUM` the live file from the host: it is inconsistent without the WAL. Use
+  Admin → Backup DB (or `GET /api/admin/backup`) and work on that copy.
+- All 61,859 stored state contribution rows said state TN with no city, ZIP or employer; they were
+  written before the contributor line was parsed. Re-derived from `tn_report_detail` (kept
+  verbatim), 46,490 turned out to be from other states. `TN_LEDGER_ROW_V` re-runs the derivation.
+- The state ledger held three accounts — only those someone had opened.
+- 13,155 portal rows ($10.7M, 392 committees) had no filer: the itemized search returns rows for
+  reports that `filer/documentsearch` never lists. Anderson County lists no filers at all.
+- An amended local report repeats the rows of the one it replaces, and an unpaid loan is listed
+  again on every later report. Read from PDFs, the same loan comes out under varying names and dates.
+- The reader read one batch and stopped; nothing restarted it. It had been idle since Nov 18 with
+  about 10,500 paper reports unread. Three of four scanned pages yield no rows, and the second
+  reader was being run on those too although its answer is only used when the first found rows.
+  With the model server down, a report was stored as read with nothing in it.
+- Local alerts only fired from the Tennessee automatic check, which is off by default; the weekly
+  sync found 40 new filings without raising one.
+- Ollama 0.40.21 on the host can no longer load `gemma4:31b` or `mistral-small3.2:latest` (both
+  pulled before the update): "Failed to load mmproj model … wrong number of tensors; expected 1189,
+  got 833". The server still lists them, so the header says the model is available while every
+  narrative, Ask AI answer and PDF read fails. `gemma4:26b-a4b` (pulled Nov 18) loads. The reader
+  now loads each model it needs with a one-token request before touching a report, and waits
+  (re-checking every 30 minutes) instead of failing reports; the rest of the app does not check.
+- Switched to installed models on 2026-12-15 (owner's choice, instead of pulling the old pair
+  again). Reader: `gemma4:26b-a4b` for scans and typed pages, `qwen3.8:27b` as the second reader;
+  both run on Ollama's MLX runner, while the two that fail are GGUF models with a separate image
+  projector. Checked against four reports the old pair had read: a 7-page scan (6 of 6 entries
+  identical), two 10-page scans (16 of 16 and 18 of 18 entries, same amounts and dates, three names
+  spelled differently, totals verified, same number of rows passing every check) and a 10-page
+  typed report (29 of 29). With thinking off, gemma4 read the 7-page scan in 86 s instead of 273 s
+  with the same result, so `ask()` sends `think: false` to models that have thinking.
+  On a 13-page handwritten report the new pair found the same 30 entries with the same amounts and
+  dates but spelled 7 names differently, and the first reader misread one summary figure by 50
+  cents (caught: totals left unverified). Five of those names were checked against the page by
+  eye: the new pair had 3 wrong ("Jandy" for Sandy, "Corriger" for Carriger, "Tra" for Ira), the
+  old pair 2 ("Pendue" for Perdue, "Phillip" for Philip), and each pair had passed one of its
+  wrong spellings as checked. Handwritten names are the weak point with either pair; thinking on
+  was not tested on handwriting. Narratives now use `gemma4:26b-a4b` and Ask AI `qwen3.8:27b`
+  (saved settings, changeable in Admin).
+- The server process died once, silently, eight minutes into the first filed-report load
+  (2026-12-15 03:30:57 UTC, Docker restart count 1, nothing in the container log, no OOM or
+  segfault line in the VM's kernel log). The load is an in-memory job, so it stopped there and
+  nothing said so. A copy of the database ran the same 60 accounts, including the one being read
+  at the time, without a crash: **cause not found**. `server/run.js` now records the signal or
+  exit code of any unexpected end, and the load resumes after a restart.
+- The host's `node_modules` is a Linux install: build and run through Docker
+  (`docker build -t fec-terminal:verify .`, then run it against a copy of the database on another port).
+
+**Built (2026-12-15).** Reader model picker on the Local page (`GET|POST
+/api/tn/local/reader/models`); "installed, but Ollama could not run it" under the Admin model
+selectors (`modelError`, `agentModelError` in `/api/ollama/health`, set by the last real failure,
+cleared by the next answer); exit logging (`server/run.js`, `data/exits.log`, a `system` alert);
+filed-report load that resumes after a restart, retries hourly when the state site fails, sets an
+account aside after two crashes on it, and treats "no report table" as an empty account once the
+next account reads properly.
+
+**Built.** Scheduled, checked backups with retention; startup repair of the cache table; one-time
+repairs that run only after a backup (state rows re-derived, unlisted committees attached, repeats
+marked); Directory → Load filed reports; background PDF reading with hours, a since-date and a
+priority lane; local alerts from every sync.
+
+**Rules for repeats** (`markRepeats` in `server/local.js`): a dated row is a repeat when the same
+filer has the identical row (kind, name, amount, date) in a later amended report; an undated row
+only when the amended report restates at least 80% of the earlier report's rows (three or more);
+a loan when the identical loan is on an earlier report. A machine-read loan whose amount is already
+counted from an earlier report is held for review rather than counted. Nothing a person ruled on
+is changed.
+
+**Not built.** Off-machine copies of the backups; delivery of alerts outside the app; alerts for
+new lobbying registrations, contracts or incentives; the remaining open asks in section 9.

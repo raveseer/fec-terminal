@@ -154,6 +154,7 @@ function Directory({ meta, onOpenEntity }) {
             <div className="tx-note">Reading {sync.current || "…"} ({sync.done} of {sync.total}) — requests are spaced out to stay polite to the state site.</div>
           </>
         )}
+        <LedgerBackfill />
         {!sync?.running && sync?.finishedAt && (
           <div className="tx-note">Last sync finished {timeAgo(sync.finishedAt)}: {fmtNum(sync.added)} rows written{sync.errors?.length ? ` · ${sync.errors.length} failed` : ""}.</div>
         )}
@@ -861,6 +862,48 @@ function FederalDollars({ meta }) {
 //  Candidate — one name in; donors, geography, employers × federal awards, spending out
 // =============================================================================================
 const post = (url, body) => getJSON(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+
+// Loads the filed reports of every account in the directory into the ledger, so state giving shows
+// up in By place, Donors and employer matches for all of them — not only the ones opened by hand.
+function LedgerBackfill() {
+  const [s, setS] = useState(null);
+  const [msg, setMsg] = useState(null);
+  const timer = useRef(null);
+  const load = async () => {
+    try { const d = await getJSON("/api/tn/backfill"); setS(d); clearTimeout(timer.current); if (d.running) timer.current = setTimeout(load, 3000); }
+    catch { /* shown on the next click */ }
+  };
+  useEffect(() => { load(); return () => clearTimeout(timer.current); /* eslint-disable-next-line */ }, []);
+  const act = async (path) => { setMsg(null); try { await post(path, {}); setTimeout(load, 700); } catch (e) { setMsg(e.message); } };
+  if (!s) return null;
+  const left = s.accounts - s.loaded;
+  return (
+    <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px solid var(--line, rgba(128,128,128,.25))" }}>
+      <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+        <div style={{ flex: 1, minWidth: 220 }}>
+          Filed reports loaded for <b>{fmtNum(s.loaded)}</b> of {fmtNum(s.accounts)} accounts
+          <span className="sub"> · {s.cycle} candidates and every PAC · {fmtNum(s.ledger?.rows ?? 0)} state gifts stored for {fmtNum(s.ledger?.accounts ?? 0)} accounts</span>
+        </div>
+        {s.running
+          ? <button className="fec-btn ghost" onClick={() => act("/api/tn/backfill/stop")}>Stop</button>
+          : <button className="fec-btn ghost" disabled={!left} onClick={() => act("/api/tn/backfill/start")}
+              title="One request per filed report, spaced out. A full pass takes a few hours. It carries on by itself after a restart, and Stop keeps what is finished.">
+              {left ? `Load filed reports (${fmtNum(left)} accounts)` : "All accounts loaded"}</button>}
+      </div>
+      {s.running && (
+        <>
+          <div className="tx-progress"><i style={{ width: `${s.total ? (s.done / s.total) * 100 : 5}%` }} /></div>
+          <div className="tx-note">Reading {s.current || "…"} ({s.done} of {s.total}) · {fmtNum(s.reports)} reports, {fmtNum(s.rows)} gifts so far — one request per report, spaced out.{s.resumed ? " Picked up again by itself after the app restarted." : ""}</div>
+        </>
+      )}
+      {!s.running && left > 0 && <div className="tx-note">Until an account’s reports are loaded, its donors are missing from By place, the Donors tab and employer matches. The Candidate page reads the reports directly and is not affected.</div>}
+      {!s.running && s.last && <div className="tx-note">Last run {timeAgo(s.last.at)}: {s.last.done} of {s.last.total} accounts{s.last.stopped ? " (stopped)" : ""}{s.last.errors?.length ? ` · ${s.last.errors[s.last.errors.length - 1]}` : ""}</div>}
+      {!s.running && s.retryAt && <div className="tx-note">The state site was failing; the load tries again by itself {s.retryAt > Date.now() ? `at ${new Date(s.retryAt).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}` : "within ten minutes"}.</div>}
+      {s.setAside?.length > 0 && <div className="tx-note" style={{ color: "var(--rose)" }}>Set aside, because the app stopped twice while reading them: {s.setAside.slice(0, 6).join("; ")}{s.setAside.length > 6 ? ` and ${s.setAside.length - 6} more` : ""}. Open the account’s page to load its reports directly.</div>}
+      {msg && <div className="tx-note" style={{ color: "var(--rose)" }}>{msg}</div>}
+    </div>
+  );
+}
 const officeName = (o) => (o === "S" ? "U.S. Senate" : o === "H" ? "U.S. House" : o === "P" ? "President" : o);
 const dateOf = (ms) => (ms ? new Date(ms).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) : "");
 

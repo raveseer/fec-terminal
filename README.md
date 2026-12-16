@@ -70,6 +70,13 @@ state-records search.
     Tennessee county or congressional district: recipients, agencies, programs, largest awards.
   Requests to the state site are serialized and rate-spaced.
 
+  State gifts reach *By place*, the Donors tab and employer matches only for accounts whose filed
+  reports have been loaded. Directory → **Load filed reports** reads them for this cycle's
+  candidates and every PAC (one request per report, a few hours for a full pass). It carries on by
+  itself after a restart and an hour after the state site fails; Stop keeps what is finished. An
+  account the app stopped on twice is set aside and named, and starting the load by hand tries it
+  again.
+
 ## Getting every federal donor: the bulk load
 
 Admin → *Load bulk data* with **TN individual donors (indiv)** ticked streams the FEC's
@@ -103,15 +110,29 @@ correct it (the machine's original reading is kept), reject it, or add a row the
 Report-level figures (receipts, disbursements, balance) are marked verified only when balance
 last report + receipts − disbursements = balance on hand.
 
-Reading needs Ollama on the host with a vision model. Defaults: `gemma4:31b` reads, `mistral-
-small3.2` reads again as the second opinion and arranges text pages; change them with
-`LOCAL_OCR_MODEL`, `LOCAL_OCR_VERIFY_MODEL`, `LOCAL_TEXT_MODEL`. A scanned page takes minutes,
-a text page seconds, so the reader runs as a background queue (Local → Counties and reader) and
-starts with your own counties. PDFs are cached under `data/local-pdf` (1.5 GB cap,
+Reading needs Ollama on the host with two models that can read images. Defaults: `gemma4:26b-a4b`
+reads scanned pages and arranges typed ones, `qwen3.8:27b` reads scanned pages again as the second
+opinion. Change them under Local → Counties and reader → **Change the reading models** (only
+installed models that read images are offered for scans), or with `LOCAL_OCR_MODEL`,
+`LOCAL_OCR_VERIFY_MODEL`, `LOCAL_TEXT_MODEL`. Before it touches a report the reader checks that each
+model actually loads; if one does not, it waits and says which. Models that "think" before
+answering are told not to (`LOCAL_OCR_THINK=1` lets them): the readings were the same and took a
+third of the time. A scanned page takes about 25 seconds with both readers, a typed page about 5,
+so the reader runs as a background queue (Local → Counties and reader) and
+starts with your own counties. Tick **Keep reading in the background** and it works through every
+waiting report, resumes by itself after a restart, and can be limited to reports filed since a date
+and to certain hours of the day (the models share the machine). A report you open and ask to be
+read goes ahead of the queue. PDFs are cached under `data/local-pdf` (1.5 GB cap,
 `LOCAL_PDF_CACHE_MB`).
 
 Counties that are not online: Local → Counties and reader → upload a PDF you obtained by records
 request; it is stored under `data/local-upload` and goes through the same reader and review.
+
+Two corrections are applied to every sync and every read. Rows whose report is missing from the
+county's filer list (all of Anderson County, and about 350 committees elsewhere) are attached to a
+stand-in filer marked *Unlisted*, so the committee and its totals appear. An entry that is listed
+twice — restated in an amended report, or an unpaid loan carried onto later reports — is marked
+*repeat* and counted once; it stays visible on its report, and **Correct** counts it again.
 
 Limits: the county search exposes names, dates and amounts only — addresses and employers arrive
 when the PDF is read. Handwriting is the weak point; expect most handwritten rows to land in
@@ -145,6 +166,9 @@ If the header shows "ollama offline":
 2. Verify from inside the container:
    `docker exec fec-terminal wget -qO- http://host.docker.internal:11434/api/tags`
 3. Header shows "(not pulled!)" → `ollama pull qwen3:8b` or change `OLLAMA_MODEL` in `.env`.
+4. Admin shows "installed, but Ollama could not run it" → Ollama lists the model but failed to load
+   it (an Ollama update can leave an older download unusable). Choose another model there, or pull
+   it again. The PDF reader has its own choice under Local → Counties and reader.
 
 `GET /api/ollama/health` reports reachability and available models.
 
@@ -165,6 +189,11 @@ If the header shows "ollama offline":
 | `CACHE_STALE_GRACE_MS` | `1209600000` (14d) | How long expired responses stay available as an outage fallback |
 | `TN_SESSION_TTL_MS` | `480000` (8m) | How long a warm TREF session is reused |
 | `DATA_DIR` | `./data` | SQLite cache + settings location |
+| `BACKUP_EVERY_HOURS` | `24` | Hours between automatic database backups; `0` turns the schedule off |
+| `BACKUP_KEEP` | `3` | How many backups to keep in `DATA_DIR/backups` |
+| `SQLITE_MMAP_MB` | `0` | Memory-mapped reads for SQLite. Off by default: unsafe on a Docker bind mount while the bulk importer writes |
+| `LOCAL_TZ` | `America/New_York` | Time zone for the PDF reader's reading hours |
+| `LOCAL_OCR_THINK` | off | `1` lets "thinking" models reason before reading a page (about three times slower, same readings in testing) |
 | `FEC_FETCH_TIMEOUT_MS` | `20000` | Upstream FEC request timeout |
 
 ## Caching & settings
@@ -188,6 +217,17 @@ exists:
 
 Admin shows cache hit rate, stale-fallback rows, reclaimable space, and has **Compact DB**
 (VACUUM). `npm test` runs the storage/search tests against a throwaway database.
+
+**Backups.** A snapshot of the whole database is written to `DATA_DIR/backups` every 24 hours
+(and by Admin → Backup DB). Each one is taken inside a single read transaction, opened and
+integrity-checked before it is kept, and the newest three are retained; a failed backup raises an
+alert under the bell. The folder is on the same disk as the database — copy it elsewhere as well.
+One-time data repairs at startup never run without a backup from the last two days.
+
+**Unexpected stops.** The server runs under a small parent process (`server/run.js`). If the server
+ends without being asked to, the parent writes the reason (a signal such as `SIGSEGV`, or an exit
+code) to the container log and to `DATA_DIR/exits.log`, Docker restarts it, and the alert feed gets
+a "stopped unexpectedly" entry. A filed-report load that was running carries on by itself.
 
 All of it lives in SQLite at `DATA_DIR/fec-terminal.db`. The cache and the model
 setting survive container rebuilds via the `./data` volume mount. Wikipedia entries live 7 days,
@@ -235,6 +275,9 @@ the initial default).
 - `/api/tn/lobby?q=`, `/api/tn/lobby/employer/:id`, `/api/tn/lobby/lobbyist/:id`
 - `/api/tn/legislature`, `/api/tn/legislature/member?chamber=H|S&district=`
 - `GET|POST /api/tn/auto`, `POST /api/tn/auto/run`
+- `GET /api/tn/backfill`, `POST /api/tn/backfill/start|stop` — load every account's filed reports
+- `POST /api/tn/local/reader/auto` — background reading: `{enabled, since, fromHour, toHour, includeEfiled, subs}`
+- `GET|POST /api/admin/backup`, `POST /api/admin/backup-schedule` (`{enabled, everyHours, keep}`)
 - `/api/tn/federal/races?cycle=` — FEC totals for every TN federal candidate, grouped by race
 - `/api/tn/federal/spending/geo|summary|awards?fy=&county=&district=&group=&q=` — USAspending
 - `/api/health`, `/api/ollama/health` — Homepage-widget friendly

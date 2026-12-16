@@ -9,24 +9,54 @@ const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), "data");
 
 let db = null;
 let stmts = null;
+let SqliteDb = null; // the DatabaseSync class, kept so a finished backup can be opened and checked
 // How long an expired cache row stays readable as a stale fallback before the sweep deletes it.
 const STALE_GRACE_MS = Number(process.env.CACHE_STALE_GRACE_MS || 14 * 86_400_000);
 
 try {
   const { DatabaseSync } = await import("node:sqlite");
+  SqliteDb = DatabaseSync;
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  db = new DatabaseSync(path.join(DATA_DIR, "fec-terminal.db"));
+  const DB_FILE = path.join(DATA_DIR, "fec-terminal.db");
+  // The cache table is the one table that can be thrown away, and the one written most often. In
+  // December 2026 its b-tree was found damaged on the live store ("database disk image is
+  // malformed" on any full read): cached responses silently stopped being stored, the hourly sweep
+  // and VACUUM failed, and every file-copy backup carried the damage. Nothing else was affected.
+  // So before anything else: if the cache table cannot be read end to end, remove it from the
+  // schema, rebuild the file without its pages, and let the CREATE below make a fresh one.
+  try {
+    const probe = new DatabaseSync(DB_FILE);
+    let damaged = false;
+    try { probe.prepare("SELECT COUNT(*) n, SUM(LENGTH(value)) b FROM cache").get(); }
+    catch (e) { damaged = /malformed|corrupt/i.test(String(e.message)); }
+    if (damaged) {
+      const t0 = Date.now();
+      console.warn("[db] the cache table is damaged — rebuilding it. Stored records are not touched; cached responses are fetched again as needed.");
+      probe.exec("PRAGMA busy_timeout = 8000; PRAGMA writable_schema = ON; DELETE FROM sqlite_master WHERE tbl_name = 'cache'; PRAGMA writable_schema = OFF;");
+      probe.close();
+      const again = new DatabaseSync(DB_FILE); // a new connection reads the edited schema
+      try { again.exec("PRAGMA busy_timeout = 8000; VACUUM;"); console.warn(`[db] cache table rebuilt and the file compacted in ${Math.round((Date.now() - t0) / 1000)}s`); }
+      catch (e) { console.warn(`[db] cache table removed, but the file could not be compacted (${e.message}); use Admin → Compact DB later`); }
+      again.close();
+    } else probe.close();
+  } catch (e) { console.warn("[db] cache-table check skipped:", e.message); }
+  db = new DatabaseSync(DB_FILE);
   // Connection tuning. WAL + synchronous=NORMAL is the durable-enough/fast pairing for a cache-
   // heavy store (a power cut can lose the last few transactions, never corrupt the file).
-  // journal_size_limit stops the -wal file ballooning after bulk imports; mmap + a 64 MB page
-  // cache keep the hot B-tree pages for the 1M+ row ledger in memory.
+  // journal_size_limit stops the -wal file ballooning after bulk imports; a 64 MB page cache keeps
+  // the hot B-tree pages for the ledger in memory.
+  // Memory-mapped reads are OFF by default (SQLITE_MMAP_MB to turn them on). SQLite only supports
+  // them where the filesystem has one unified buffer cache, and warns specifically about one
+  // process using mmap while another does not: that is this app — the server mapped the file while
+  // the bulk importer (a child process) wrote it with plain I/O, on a Docker bind mount. It is the
+  // likeliest cause of the damaged cache table above, though that was not proven.
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
     PRAGMA busy_timeout = 8000;
     PRAGMA temp_store = MEMORY;
     PRAGMA cache_size = -65536;
-    PRAGMA mmap_size = 268435456;
+    PRAGMA mmap_size = ${Math.max(0, Math.round(Number(process.env.SQLITE_MMAP_MB) || 0)) * 1048576};
     PRAGMA journal_size_limit = 67108864;
   `);
   // Prepared-statement cache: the helpers below call db.prepare() on every invocation, which
@@ -1427,20 +1457,99 @@ export function fieldNewSince(q, field, since) {
 
 // ---- maintenance ----
 // WAL-checkpoint then copy the db file — a consistent snapshot without stopping the server.
-export function dbBackup() {
-  if (!db) return { error: "No persistent database to back up." };
+// A backup is a consistent snapshot, not a file copy: VACUUM INTO reads inside one transaction, so
+// a bulk import running in its child process cannot tear it. The snapshot is written under a
+// temporary name, opened read-only and checked, and only then given its final name; a backup that
+// fails the check is deleted and reported. `keep` prunes all but the newest N.
+const BACKUP_DIR = path.join(DATA_DIR, "backups");
+const BACKUP_RE = /^fec-terminal-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}\.db$/;
+export function dbBackupList() {
   try {
-    db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
-    const src = path.join(DATA_DIR, "fec-terminal.db");
-    const dir = path.join(DATA_DIR, "backups");
-    fs.mkdirSync(dir, { recursive: true });
+    return fs.readdirSync(BACKUP_DIR).filter((f) => BACKUP_RE.test(f)).sort().reverse()
+      .map((f) => { const st = fs.statSync(path.join(BACKUP_DIR, f)); return { file: f, bytes: st.size, at: Math.round(st.mtimeMs) }; });
+  } catch { return []; }
+}
+export function dbBackup({ keep = 0 } = {}) {
+  if (!db) return { error: "No persistent database to back up." };
+  const t0 = Date.now();
+  let tmp = null;
+  try {
+    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+    for (const f of fs.readdirSync(BACKUP_DIR)) if (f.endsWith(".partial")) fs.unlinkSync(path.join(BACKUP_DIR, f)); // left by a crash mid-backup
     const stamp = new Date().toISOString().replace(/[:T]/g, "-").slice(0, 16);
-    const dest = path.join(dir, `fec-terminal-${stamp}.db`);
-    fs.copyFileSync(src, dest);
-    const bytes = fs.statSync(dest).size;
-    const list = fs.readdirSync(dir).filter((f) => f.endsWith(".db")).sort().reverse();
-    return { file: path.basename(dest), bytes, backups: list.slice(0, 10) };
-  } catch (e) { return { error: e.message }; }
+    const dest = path.join(BACKUP_DIR, `fec-terminal-${stamp}.db`);
+    tmp = `${dest}.partial`;
+    db.prepare("VACUUM INTO ?").run(tmp);
+    // open the copy and compare it with the live database before trusting it
+    const copy = new SqliteDb(tmp, { readOnly: true });
+    let problem = null;
+    try {
+      const qc = copy.prepare("PRAGMA quick_check").get();
+      if (Object.values(qc || {})[0] !== "ok") problem = `integrity check: ${Object.values(qc || {})[0]}`;
+      const tables = (h) => h.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE type = 'table'").get().n;
+      if (!problem && tables(copy) !== tables(db)) problem = "the copy has a different number of tables";
+      for (const t of ["settings", "local_item", "tn_report_detail"]) {
+        if (problem) break;
+        try {
+          const live = db.prepare(`SELECT COUNT(*) n FROM ${t}`).get().n, got = copy.prepare(`SELECT COUNT(*) n FROM ${t}`).get().n;
+          if (got < live) problem = `${t}: ${got} rows in the copy, ${live} in the live database`;
+        } catch { /* table not created yet on this install */ }
+      }
+    } finally { copy.close(); }
+    if (problem) { fs.unlinkSync(tmp); return { error: `Backup failed its check (${problem}) and was discarded.` }; }
+    fs.renameSync(tmp, dest);
+    const removed = [];
+    if (keep > 0) for (const old of dbBackupList().slice(keep)) { try { fs.unlinkSync(path.join(BACKUP_DIR, old.file)); removed.push(old.file); } catch { /* leave it */ } }
+    const list = dbBackupList();
+    return { file: path.basename(dest), bytes: fs.statSync(dest).size, seconds: Math.round((Date.now() - t0) / 1000), verified: true, removed, backups: list.slice(0, 10).map((b) => b.file) };
+  } catch (e) {
+    if (tmp) { try { fs.unlinkSync(tmp); } catch { /* nothing written */ } }
+    return { error: e.message };
+  }
+}
+
+// One-time repair for Tennessee rows stored before a report's contributor line was parsed into
+// city / state / ZIP / employer / occupation (every such row said state TN and nothing else).
+// The filed reports are kept verbatim in tn_report_detail, so this needs no request to the state:
+// each stored row `${reportId}:c${i}` is re-derived from entry i of its report. A row is only
+// touched when its stored name still matches that entry, so a re-parsed report cannot be misapplied.
+export function tnLedgerRederive(derive) {
+  if (!db) return { skipped: true };
+  const flat = (v) => String(v || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
+  const details = db.prepare("SELECT report_id, contribs_json FROM tn_report_detail").all();
+  const get = db.prepare("SELECT donor_name, donor_key, state, city, zip, employer, occupation, entity_type FROM contributions WHERE source = 'tn' AND sub_id = ?");
+  const upd = db.prepare(`UPDATE contributions SET donor_key = ?, donor_name = ?, state = ?, city = COALESCE(?, city), zip = COALESCE(?, zip),
+    employer = COALESCE(?, employer), occupation = COALESCE(?, occupation), entity_type = COALESCE(?, entity_type) WHERE source = 'tn' AND sub_id = ?`);
+  const nameStmt = db.prepare("INSERT OR IGNORE INTO donor_names (donor_key, donor_name) VALUES (?, ?)");
+  const out = { reports: details.length, rows: 0, changed: 0, mismatched: 0, unparsed: 0 };
+  db.exec("BEGIN");
+  try {
+    for (const d of details) {
+      let list = [];
+      try { list = JSON.parse(d.contribs_json || "[]") || []; } catch { out.unparsed++; continue; }
+      list.forEach((c, i) => {
+        const subId = `${d.report_id}:c${i}`;
+        const row = get.get(subId);
+        if (!row) return; // subtotal line, or a report whose rows were purged as superseded
+        out.rows++;
+        const w = derive(c);
+        if (!w?.name || flat(w.name) !== flat(row.donor_name)) { out.mismatched++; return; }
+        const zip = /^\d{5}/.test(String(w.zip || "")) ? String(w.zip).slice(0, 5) : null;
+        const same = w.donorKey === row.donor_key && w.name === row.donor_name && w.state === row.state && (w.city || row.city || null) === (row.city || null) && (zip || row.zip || null) === (row.zip || null)
+          && (w.employer || row.employer || null) === (row.employer || null) && (w.occupation || row.occupation || null) === (row.occupation || null) && (w.entityType || row.entity_type || null) === (row.entity_type || null);
+        if (same) return;
+        upd.run(w.donorKey, w.name, w.state, w.city || null, zip, w.employer || null, w.occupation || null, w.entityType || null, subId);
+        nameStmt.run(w.donorKey, w.name);
+        out.changed++;
+      });
+    }
+    db.exec("COMMIT");
+  } catch (e) {
+    try { db.exec("ROLLBACK"); } catch { /* already rolled back */ }
+    return { ...out, error: e.message };
+  }
+  bumpWrites();
+  return out;
 }
 
 export function dbAnalyze() {
@@ -1726,6 +1835,24 @@ export function fecCommitteesIn(state) {
 }
 
 // Directory rows first stored after `since` (new registrations seen by a sync).
+// Accounts whose filed reports the state-ledger backfill reads: candidates registered for the
+// current or a later election year, and every PAC on the roster.
+export function tnEntityBackfillList({ minYear = "", kinds = ["candidate", "pac"] } = {}) {
+  if (!db) return [];
+  try {
+    return db.prepare("SELECT tn_id AS id, MAX(name) AS name, MAX(kind) AS kind, MAX(year) AS year FROM tn_entity GROUP BY tn_id ORDER BY kind, name").all()
+      .filter((e) => kinds.includes(e.kind) && (e.kind === "pac" || !minYear || String(e.year) >= String(minYear)));
+  } catch { return []; }
+}
+export function tnLedgerCoverage() {
+  if (!db) return { accounts: 0, rows: 0, reports: 0 };
+  try {
+    const a = db.prepare("SELECT COUNT(DISTINCT recipient_id) accounts, COUNT(*) rows FROM contributions WHERE source = 'tn' AND kind = 'contribution'").get();
+    const r = db.prepare("SELECT COUNT(*) n FROM tn_report_detail").get();
+    return { accounts: a.accounts, rows: a.rows, reports: r.n };
+  } catch { return { accounts: 0, rows: 0, reports: 0 }; }
+}
+
 export function tnEntityNewSince(since, limit = 200) {
   if (!db) return [];
   try {

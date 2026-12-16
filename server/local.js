@@ -19,7 +19,7 @@ import express from "express";
 import path from "node:path";
 import { rawDb, settingGet, settingSet, alertAdd } from "./db.js";
 import { TN_COUNTIES } from "./tnx.js";
-import { readDocument, renderPage, toolsAvailable } from "./localread.js";
+import { readDocument, renderPage, toolsAvailable, ollamaUp, inReadingHours, modelLoads, installedModels } from "./localread.js";
 
 const API = "https://ecf-api.easyvoteapp.com";
 const UA = "fec-terminal/4.2 (personal campaign-finance research)";
@@ -107,6 +107,7 @@ export function registerLocal(app) {
     CREATE INDEX IF NOT EXISTS idx_local_item_filer ON local_item(filer_id, kind);
     CREATE INDEX IF NOT EXISTS idx_local_item_norm ON local_item(norm);
     CREATE INDEX IF NOT EXISTS idx_local_item_review ON local_item(review) WHERE review = 'pending';
+    CREATE INDEX IF NOT EXISTS idx_local_item_match ON local_item(filer_id, kind, norm, amount);
   `);
   const seed = db.prepare("INSERT OR IGNORE INTO local_source (sub, customer_id, county) VALUES (?, ?, ?)");
   for (const [sub, cid, county] of KNOWN_SOURCES) seed.run(sub, cid, county);
@@ -124,6 +125,140 @@ export function registerLocal(app) {
   // =====================================================================================
   //  Sync — three requests per county
   // =====================================================================================
+  // ---- rows whose report is missing from the county's filer list ----
+  // The itemized search returns rows for reports that the filer/document list never mentions
+  // (all of Anderson County; 351 committees statewide, about $10M). Those rows had no filer, so the
+  // committee was missing from the filers list and its totals appeared nowhere. Each group of such
+  // rows (same committee name and office) is attached to the listed filer of that exact name and
+  // office when there is exactly one, and otherwise to a stand-in filer marked "Unlisted". The
+  // stand-in's id is derived from the names, so it is the same on every sync.
+  const standInId = (sub, recipient, office) => `LOCAL-${crypto.createHash("sha1").update(`${sub}|${normName(recipient)}|${up(office)}`).digest("hex").slice(0, 24).toUpperCase()}`;
+  function adoptOrphans(sub, now = Date.now()) {
+    const src = sourceOf(sub);
+    const groups = db.prepare("SELECT recipient, COALESCE(office, '') office, COUNT(*) n FROM local_item WHERE sub = ? AND filer_id IS NULL AND source = 'portal' AND COALESCE(recipient, '') != '' GROUP BY recipient, COALESCE(office, '')").all(sub);
+    if (!groups.length) return { groups: 0, rows: 0, standIns: 0 };
+    const listed = db.prepare("SELECT filer_id, display, first, last, office FROM local_filer WHERE sub = ? AND filer_id NOT LIKE 'LOCAL-%'").all(sub);
+    const byName = new Map();
+    for (const f of listed) for (const key of new Set([normName(f.display), normName(`${f.first || ""} ${f.last || ""}`)])) {
+      if (!key) continue;
+      const k = `${key}|${up(f.office)}`;
+      byName.set(k, byName.has(k) && byName.get(k) !== f.filer_id ? null : f.filer_id); // null = two listed filers share it: do not guess
+    }
+    const upF = db.prepare(`INSERT INTO local_filer (filer_id, sub, county, first, middle, last, committee, display, office, filer_type, status, norm, first_seen, fetched_at)
+      VALUES (?, ?, ?, NULL, NULL, NULL, ?, ?, ?, 'Not in the county''s filer list', 'Unlisted', ?, ?, ?)
+      ON CONFLICT(filer_id) DO UPDATE SET display = excluded.display, office = excluded.office, norm = excluded.norm, fetched_at = excluded.fetched_at`);
+    const setItems = db.prepare("UPDATE local_item SET filer_id = ? WHERE sub = ? AND filer_id IS NULL AND source = 'portal' AND recipient = ? AND COALESCE(office, '') = ?");
+    const out = { groups: groups.length, rows: 0, standIns: 0 };
+    for (const g of groups) {
+      let id = byName.get(`${normName(g.recipient)}|${up(g.office)}`) || null;
+      if (!id) {
+        // some counties' rows name no committee at all ("N/A"): say so rather than list a filer called N/A
+        const shown = /^(n\/?a|none|unknown|-+)$/i.test(g.recipient.trim()) ? `Committee not named in the county’s data${g.office ? ` (${g.office})` : ""}` : g.recipient;
+        id = standInId(sub, g.recipient, g.office); upF.run(id, sub, src?.county || null, shown, shown, g.office || null, normName(shown), now, now); out.standIns++;
+      }
+      out.rows += Number(setItems.run(id, sub, g.recipient, g.office).changes) || 0;
+    }
+    // the reports those rows came from: known only by id, so they are listed without a name or date
+    db.prepare(`INSERT OR IGNORE INTO local_doc (doc_id, filer_id, sub, name, doc_type, kind, submitted, efiled, first_seen)
+      SELECT DISTINCT i.doc_id, i.filer_id, i.sub, 'Report filed online (not in the county''s document list)', 'Campaign Financial Disclosure', 'cfd', NULL, 1, ?
+      FROM local_item i WHERE i.sub = ? AND i.source = 'portal' AND i.filer_id LIKE 'LOCAL-%' AND COALESCE(i.doc_id, '') != ''`).run(now, sub);
+    // a stand-in whose rows have since found a listed filer is dropped
+    db.prepare("DELETE FROM local_doc WHERE sub = ? AND filer_id LIKE 'LOCAL-%' AND NOT EXISTS (SELECT 1 FROM local_item i WHERE i.doc_id = local_doc.doc_id)").run(sub);
+    db.prepare("DELETE FROM local_filer WHERE sub = ? AND filer_id LIKE 'LOCAL-%' AND NOT EXISTS (SELECT 1 FROM local_item i WHERE i.filer_id = local_filer.filer_id) AND NOT EXISTS (SELECT 1 FROM local_doc d WHERE d.filer_id = local_filer.filer_id)").run(sub);
+    return out;
+  }
+
+  // ---- the same entry listed in more than one report ----
+  // Two cases were being added up twice: (1) an amended report repeats the rows of the report it
+  // replaces; (2) an unpaid loan is listed again, under its original date, on every later report.
+  // The earlier copy of an amended row, and every later copy of a loan, is marked 'repeat': it stays
+  // visible on its report, but is left out of totals and searches like anything else outside COUNTED.
+  // Only an exact match counts (same filer, kind, name, amount and date) and nothing a person has
+  // ruled on is touched; "Correct" on a repeat row counts it again.
+  // A row with no date (the county's search gives expenditures none) cannot be matched that way: the
+  // same $50 to the same vendor in two different quarters is two payments. Those are marked only
+  // when the amended report restates the earlier one as a whole — at least 80% of the earlier
+  // report's rows (three or more) are in it.
+  function markRestated(docScope, arg) {
+    const key = (r) => `${r.kind}|${r.norm}|${r.amount}|${r.date || ""}`;
+    const amended = db.prepare(`SELECT d.doc_id, d.filer_id, COALESCE(d.submitted, '') submitted FROM local_doc d
+      WHERE ${docScope} AND d.filer_id IS NOT NULL AND d.name LIKE '%amend%' AND EXISTS (SELECT 1 FROM local_item i WHERE i.doc_id = d.doc_id)`).all(arg);
+    const rowsOf = db.prepare("SELECT id, kind, norm, amount, date, review FROM local_item WHERE doc_id = ?");
+    const others = db.prepare("SELECT doc_id, COALESCE(submitted, '') submitted, COALESCE(name, '') name FROM local_doc WHERE filer_id = ? AND doc_id != ?");
+    const mark = db.prepare(`UPDATE local_item SET review = 'repeat', flags = '["repeated_in_amended_report"]' WHERE id = ? AND review IN ('ok','pending')`);
+    let n = 0;
+    for (const B of amended) {
+      const bRows = rowsOf.all(B.doc_id).filter((r) => ["ok", "pending", "approved", "edited"].includes(r.review));
+      if (!bRows.length) continue;
+      const inB = new Map();
+      for (const r of bRows) inB.set(key(r), (inB.get(key(r)) || 0) + 1);
+      for (const A of others.all(B.filer_id, B.doc_id)) {
+        if (!(A.submitted < B.submitted || (A.submitted === B.submitted && !/amend/i.test(A.name)))) continue;
+        const aRows = rowsOf.all(A.doc_id).filter((r) => r.review !== "rejected");
+        if (aRows.length < 3) continue;
+        const left = new Map(inB), hits = [];
+        for (const r of aRows) { const c = left.get(key(r)) || 0; if (c > 0) { left.set(key(r), c - 1); hits.push(r); } }
+        if (hits.length / aRows.length < 0.8) continue;
+        for (const r of hits) if (!r.date && (r.review === "ok" || r.review === "pending")) n += Number(mark.run(r.id).changes) || 0;
+      }
+    }
+    return n;
+  }
+  function markRepeats({ sub = null, filerId = null } = {}) {
+    const scope = filerId ? "a.filer_id = ?" : "a.sub = ?", arg = filerId || sub;
+    if (!arg) return { amended: 0, loans: 0 };
+    const amended = db.prepare(`UPDATE local_item SET review = 'repeat', flags = '["repeated_in_amended_report"]' WHERE id IN (
+        SELECT a.id FROM local_item a
+        JOIN local_doc da ON da.doc_id = a.doc_id
+        JOIN local_item b ON b.filer_id = a.filer_id AND b.kind = a.kind AND b.norm = a.norm AND b.amount = a.amount AND COALESCE(b.date, '') = COALESCE(a.date, '') AND b.doc_id != a.doc_id
+        JOIN local_doc dn ON dn.doc_id = b.doc_id
+        WHERE ${scope} AND a.filer_id IS NOT NULL AND a.date IS NOT NULL AND a.review IN ('ok','pending') AND b.review IN ('ok','pending','approved','edited')
+          AND dn.name LIKE '%amend%'
+          AND (COALESCE(da.submitted, '') < COALESCE(dn.submitted, '') OR (COALESCE(da.submitted, '') = COALESCE(dn.submitted, '') AND COALESCE(da.name, '') NOT LIKE '%amend%')))`).run(arg);
+    const loans = db.prepare(`UPDATE local_item SET review = 'repeat', flags = '["loan_listed_in_earlier_report"]' WHERE id IN (
+        SELECT a.id FROM local_item a
+        JOIN local_doc da ON da.doc_id = a.doc_id
+        JOIN local_item b ON b.filer_id = a.filer_id AND b.kind = 'loan' AND b.norm = a.norm AND b.amount = a.amount AND b.date = a.date AND b.doc_id != a.doc_id
+        JOIN local_doc de ON de.doc_id = b.doc_id
+        WHERE ${scope} AND a.kind = 'loan' AND a.filer_id IS NOT NULL AND a.date IS NOT NULL AND a.review IN ('ok','pending') AND b.review != 'rejected'
+          AND (COALESCE(de.submitted, '') < COALESCE(da.submitted, '') OR (COALESCE(de.submitted, '') = COALESCE(da.submitted, '') AND b.id < a.id)))`).run(arg);
+    // A loan read from a PDF often comes out under a slightly different name or date each time it is
+    // listed ("STOREY, RICK" / "Committee to Elect Rick Storey", 03/16 / 03/26), so the exact match
+    // above misses it and one $14,000 loan was counted four times. A machine-read loan whose amount
+    // already appears as a counted loan on an earlier report of the same filer is therefore held for
+    // a person to decide, not counted. (Two real loans of the same amount: press "Correct" on the second.)
+    const held = db.prepare(`UPDATE local_item SET review = 'pending', flags = '["same_amount_loan_on_earlier_report"]', confidence = 0.5 WHERE id IN (
+        SELECT a.id FROM local_item a
+        JOIN local_doc da ON da.doc_id = a.doc_id
+        JOIN local_item b ON b.filer_id = a.filer_id AND b.kind = 'loan' AND b.amount = a.amount AND b.doc_id != a.doc_id
+        JOIN local_doc de ON de.doc_id = b.doc_id
+        WHERE ${scope} AND a.kind = 'loan' AND a.source != 'portal' AND a.filer_id IS NOT NULL AND a.review = 'ok' AND b.review IN ('ok','approved','edited')
+          AND (COALESCE(de.submitted, '') < COALESCE(da.submitted, '') OR (COALESCE(de.submitted, '') = COALESCE(da.submitted, '') AND b.id < a.id)))`).run(arg);
+    const restated = markRestated(filerId ? "d.filer_id = ?" : "d.sub = ?", arg);
+    return { amended: (Number(amended.changes) || 0) + restated, loans: Number(loans.changes) || 0, loansHeld: Number(held.changes) || 0 };
+  }
+
+  // ---- alerts for new filings in the user's own counties ----
+  // Raised by every sync (weekly, or "Fetch all again"), not only by the Tennessee automatic check:
+  // that check is off unless switched on, and with it off the weekly sync found new filings for a
+  // month without telling anyone. Refs are stable, so a filing never alerts twice.
+  function alertsForNewDocs(newDocs, giftThreshold = 5000) {
+    const alerts = [], usd = (v) => `$${Math.round(v).toLocaleString()}`;
+    const fresh = (newDocs || []).filter((d) => d.kind === "cfd" || d.kind === "interim");
+    for (const d of fresh.slice(0, 15)) {
+      const rows = db.prepare(`SELECT name, amount FROM local_item WHERE doc_id = ? AND kind IN ('contribution','inkind') AND review IN ${COUNTED} ORDER BY amount DESC`).all(d.docId);
+      const total = rows.reduce((a, x) => a + x.amount, 0);
+      alerts.push({ kind: "local", subject: d.filer, amount: total || null, ref: `local-doc:${d.docId}`,
+        detail: `New ${d.county} County filing: ${d.name || "report"}${d.office ? ` — ${d.office}` : ""}${rows.length ? ` · ${rows.length} itemized gifts, ${usd(total)}` : " · scanned or not itemized; read it from Tennessee → Local"}` });
+      const big = rows.filter((x) => x.amount >= giftThreshold);
+      if (big.length) alerts.push({ kind: "local", subject: d.filer, amount: big.reduce((a, x) => a + x.amount, 0), ref: `local-big:${d.docId}`,
+        detail: `${big.length} gift${big.length === 1 ? "" : "s"} of ${usd(giftThreshold)}+: ${big.slice(0, 5).map((x) => `${x.name} ${usd(x.amount)}`).join(" · ")}` });
+    }
+    if (fresh.length > 15) alerts.push({ kind: "local", subject: "Local filings", ref: `local-more:${new Date().toISOString().slice(0, 10)}`, detail: `${fresh.length - 15} more new local filings — see Tennessee → Local` });
+    return alerts;
+  }
+  const giftThreshold = () => { try { return Number(JSON.parse(settingGet("tnAuto") || "null")?.giftThreshold) || 5000; } catch { return 5000; } };
+
   const state = { running: false, at: null, done: 0, total: 0, current: null, errors: [], newDocs: [] };
   async function syncSource(src) {
     const now = Date.now();
@@ -186,8 +321,11 @@ export function registerLocal(app) {
         ins.run(did, src.sub, docFiler.get(did) || null, "expenditure", name, normName(name), (d.CandidateCommitteeName || "").trim() || [d.CandidateFirstName, d.CandidateLastName].filter(Boolean).join(" "), d.OfficeName || null,
           (d.DistributionDate || "").slice(0, 10) || null, Number(d.DistributionAmount) || 0, null, null, null, null, null, null);
       }
+      adoptOrphans(src.sub, now);
+      markRepeats({ sub: src.sub });
+      const n = db.prepare("SELECT (SELECT COUNT(*) FROM local_filer WHERE sub = ?) filers, (SELECT COUNT(*) FROM local_doc WHERE sub = ?) docs").get(src.sub, src.sub);
       db.prepare("UPDATE local_source SET synced_at = ?, error = NULL, filers = ?, docs = ?, contribs = ?, dists = ? WHERE sub = ?")
-        .run(now, filers.length, docFiler.size, contribs.length, dists.length, src.sub);
+        .run(now, n.filers, n.docs, contribs.length, dists.length, src.sub);
     });
     return fresh;
   }
@@ -204,6 +342,8 @@ export function registerLocal(app) {
         await sleep(800);
       }
       settingSet("localSyncAt", String(Date.now()));
+      try { const home = new Set(homeSubs()); alertAdd(alertsForNewDocs(state.newDocs.filter((d) => home.has(d.sub)), giftThreshold())); }
+      catch (e) { console.warn("[local alerts]", e.message); }
       return { ok: true, synced: state.done, errors: state.errors, newDocs: state.newDocs };
     } finally { state.running = false; state.current = null; }
   }
@@ -260,9 +400,23 @@ export function registerLocal(app) {
   const models = () => {
     let saved = {};
     try { saved = JSON.parse(settingGet("localRead") || "null") || {}; } catch { /* defaults */ }
-    return { vision: process.env.LOCAL_OCR_MODEL || "gemma4:31b", verify: process.env.LOCAL_OCR_VERIFY_MODEL || "mistral-small3.2:latest", text: process.env.LOCAL_TEXT_MODEL || "mistral-small3.2:latest", ...saved };
+    // Defaults changed in December 2026: an Ollama update left the first pair (gemma4:31b and
+    // mistral-small3.2) unable to load. These two load, read images, and come from different
+    // families, which is what makes the second reading worth having. Choose others on the Local page.
+    return { vision: process.env.LOCAL_OCR_MODEL || "gemma4:26b-a4b", verify: process.env.LOCAL_OCR_VERIFY_MODEL || "qwen3.8:27b", text: process.env.LOCAL_TEXT_MODEL || "gemma4:26b-a4b", ...saved };
   };
-  const reader = { running: false, stop: false, done: 0, total: 0, current: null, startedAt: null, errors: [], last: null };
+  const reader = { running: false, stop: false, done: 0, total: 0, current: null, startedAt: null, errors: [], last: null, auto: false, note: null, priority: [], modelDown: null };
+  // Background reading (off until switched on under Local → Counties and reader). The reader used to
+  // read one batch and stop, and nothing started it again — so after the first evening it sat idle
+  // for weeks. With this on it keeps going until nothing is left, resumes after a restart, and can be
+  // limited to certain hours because the models share the machine with everything else.
+  const autoCfg = () => {
+    let saved = {};
+    try { saved = JSON.parse(settingGet("localReaderAuto") || "null") || {}; } catch { /* defaults */ }
+    return { enabled: false, subs: [], since: "", includeEfiled: false, fromHour: null, toHour: null, ...saved };
+  };
+  const localHour = () => Number(new Intl.DateTimeFormat("en-US", { timeZone: process.env.LOCAL_TZ || "America/New_York", hour: "numeric", hourCycle: "h23" }).format(new Date()));
+  const autoOpts = (cfg = autoCfg()) => ({ auto: true, subs: cfg.subs?.length ? cfg.subs : null, includeEfiled: !!cfg.includeEfiled, since: cfg.since || "" });
 
   function storeReading(doc, out) {
     tx(() => {
@@ -314,6 +468,7 @@ export function registerLocal(app) {
       const out = await readDocument(file, { models: models(), isStopped: () => reader.stop });
       if (out.stopped) { db.prepare("UPDATE local_doc SET extract_status = 'none' WHERE doc_id = ?").run(doc.doc_id); return null; }
       storeReading(doc, out);
+      if (doc.filer_id) { try { markRepeats({ filerId: doc.filer_id }); } catch (e) { console.warn("[local repeats]", e.message); } }
       return out;
     } catch (e) {
       db.prepare("UPDATE local_doc SET extract_status = 'failed', error = ? WHERE doc_id = ?").run(String(e.message).slice(0, 300), doc.doc_id);
@@ -322,30 +477,113 @@ export function registerLocal(app) {
   }
   // Order: reports with no structured data first (their contents exist nowhere else), newest first;
   // then e-filed reports, where the PDF only adds addresses, employers and totals.
-  function pickDocs({ subs, filerId, docIds, limit = 50, includeEfiled = true, retryFailed = false }) {
-    if (docIds?.length) return db.prepare(`SELECT * FROM local_doc WHERE doc_id IN (${docIds.map(() => "?").join(",")})`).all(...docIds);
+  // Within each group the user's own counties come first.
+  function docFilter({ subs, filerId, includeEfiled = true, retryFailed = false, since = "" }) {
     const where = ["kind IN ('cfd','interim')", retryFailed ? "extract_status IN ('none','failed')" : "extract_status = 'none'"], args = [];
     if (filerId) { where.push("filer_id = ?"); args.push(filerId); }
     else if (subs?.length) { where.push(`sub IN (${subs.map(() => "?").join(",")})`); args.push(...subs); }
     if (!includeEfiled) where.push("efiled = 0");
-    return db.prepare(`SELECT * FROM local_doc WHERE ${where.join(" AND ")} ORDER BY efiled ASC, submitted DESC LIMIT ?`).all(...args, Math.max(1, Math.min(5000, limit)));
+    if (/^\d{4}-\d{2}-\d{2}$/.test(since)) { where.push("submitted >= ?"); args.push(since); }
+    return { where: where.join(" AND "), args };
   }
+  function pickDocs(o) {
+    if (o.docIds?.length) return db.prepare(`SELECT * FROM local_doc WHERE doc_id IN (${o.docIds.map(() => "?").join(",")})`).all(...o.docIds);
+    const { where, args } = docFilter(o), home = homeSubs();
+    const rank = home.length ? `CASE WHEN sub IN (${home.map(() => "?").join(",")}) THEN 0 ELSE 1 END` : "0";
+    return db.prepare(`SELECT * FROM local_doc WHERE ${where} ORDER BY efiled ASC, ${rank}, submitted DESC LIMIT ?`).all(...args, ...home, Math.max(1, Math.min(5000, o.limit ?? 50)));
+  }
+  const waitingCount = (o) => { const { where, args } = docFilter(o); return db.prepare(`SELECT COUNT(*) n FROM local_doc WHERE ${where}`).get(...args).n; };
+  const failCount = new Map(); // docId → failures since the app started: a report that keeps failing is left as failed
   async function runReader(opts) {
     if (reader.running) return;
-    const docs = pickDocs(opts);
-    Object.assign(reader, { running: true, stop: false, done: 0, total: docs.length, current: null, startedAt: Date.now(), errors: [], last: null });
+    const auto = !!opts.auto;
+    Object.assign(reader, { running: true, stop: false, done: 0, total: 0, current: null, startedAt: Date.now(), errors: [], last: null, auto, note: null });
+    let streak = []; // reports that failed one after another
+    const one = async (doc) => {
+      reader.current = { docId: doc.doc_id, name: doc.name, sub: doc.sub };
+      try { await readOne(doc); streak = []; }
+      catch (e) {
+        reader.errors.push(`${doc.name || doc.doc_id}: ${e.message}`.slice(0, 200)); if (reader.errors.length > 30) reader.errors.shift();
+        const model = /reading model did not answer/i.test(e.message); // the model's failure is never held against the report
+        if (!model) failCount.set(doc.doc_id, (failCount.get(doc.doc_id) || 0) + 1);
+        streak.push({ id: doc.doc_id, model });
+      }
+      reader.done++;
+    };
+    // Three in a row is the machine (model unloaded, portal down, disk), not three bad reports: stop,
+    // and put them back so they are read later instead of sitting in "failed".
+    const machineTrouble = () => {
+      if (streak.length < 3) return false;
+      const back = db.prepare("UPDATE local_doc SET extract_status = 'none', error = NULL WHERE doc_id = ? AND extract_status = 'failed'");
+      for (const x of streak) if (x.model || (failCount.get(x.id) || 0) < 3) back.run(x.id);
+      reader.note = "Stopped: three reports in a row failed, which points at the model or the portal rather than the reports. They are back in the queue.";
+      if (streak.every((x) => x.model)) reader.modelDown = { at: Date.now(), model: null, error: reader.errors[reader.errors.length - 1] || "" };
+      return true;
+    };
+    // Before a background run touches any report: do the models it needs actually load?
+    const modelsReady = async () => {
+      const m = models();
+      for (const name of [...new Set([m.vision, m.verify, m.text].filter(Boolean))]) {
+        const r = await modelLoads(name);
+        if (!r.ok) {
+          reader.modelDown = { at: Date.now(), model: name, error: r.error };
+          reader.note = `The model ${name} does not load in Ollama (${r.error}). Nothing was read. Fix it there (for example: ollama pull ${name}) or choose another model; the reader checks again every 30 minutes.`;
+          return false;
+        }
+      }
+      reader.modelDown = null;
+      return true;
+    };
+    // a report someone asked for by hand goes ahead of the background queue
+    const asked = async () => {
+      while (reader.priority.length && !reader.stop) {
+        const d = db.prepare("SELECT * FROM local_doc WHERE doc_id = ?").get(reader.priority.shift());
+        if (d) { reader.total++; await one(d); }
+      }
+    };
     try {
-      for (const doc of docs) {
-        if (reader.stop) break;
-        reader.current = { docId: doc.doc_id, name: doc.name, sub: doc.sub };
-        try { await readOne(doc); } catch (e) { reader.errors.push(`${doc.name || doc.doc_id}: ${e.message}`.slice(0, 200)); if (reader.errors.length > 30) reader.errors.shift(); }
-        reader.done++;
+      if (!auto) {
+        const docs = pickDocs(opts);
+        reader.total = docs.length;
+        for (const doc of docs) { if (reader.stop) break; await one(doc); if (machineTrouble()) break; }
+        await asked();
+      } else {
+        if (!(await ollamaUp())) reader.note = "The model server (Ollama) is not answering; it tries again in ten minutes.";
+        else if (await modelsReady()) for (;;) {
+          if (reader.stop) break;
+          await asked();
+          if (!inReadingHours(autoCfg(), localHour())) { reader.note = "Outside the reading hours; it starts again by itself."; break; }
+          if (!(await ollamaUp())) { reader.note = "The model server (Ollama) is not answering; it tries again in ten minutes."; break; }
+          const docs = pickDocs({ ...opts, limit: 10 });
+          if (!docs.length) { reader.note = "Nothing left to read with these settings."; break; }
+          reader.total = reader.done + waitingCount(opts);
+          let halt = false;
+          for (const doc of docs) {
+            if (reader.stop) break;
+            await asked();
+            await one(doc);
+            if (machineTrouble() || !inReadingHours(autoCfg(), localHour())) { halt = true; break; }
+          }
+          if (halt) { reader.note ||= "Outside the reading hours; it starts again by itself."; break; }
+        }
       }
     } finally {
-      reader.last = { at: Date.now(), done: reader.done, total: reader.total, stopped: reader.stop, seconds: Math.round((Date.now() - reader.startedAt) / 1000) };
+      reader.last = { at: Date.now(), done: reader.done, total: reader.total, stopped: reader.stop, seconds: Math.round((Date.now() - reader.startedAt) / 1000), auto, note: reader.note };
       reader.running = false; reader.current = null;
     }
   }
+  // started 90 seconds after boot and re-checked every ten minutes: this is what makes it resume
+  function kickReader() {
+    const cfg = autoCfg();
+    if (!cfg.enabled || reader.running || !toolsAvailable().pdftotext || !inReadingHours(cfg, localHour())) return false;
+    if (reader.modelDown && Date.now() - reader.modelDown.at < 30 * 60_000) return false; // a model that does not load is re-checked every half hour, not every ten minutes
+    const opts = autoOpts(cfg);
+    if (!waitingCount(opts) && !reader.priority.length) return false;
+    runReader(opts).catch((e) => console.warn("[local read]", e.message));
+    return true;
+  }
+  setTimeout(() => { try { kickReader(); } catch (e) { console.warn("[local read]", e.message); } }, 90_000).unref();
+  setInterval(() => { try { kickReader(); } catch (e) { console.warn("[local read]", e.message); } }, 600_000).unref();
 
   // =====================================================================================
   //  Routes
@@ -360,7 +598,7 @@ export function registerLocal(app) {
         reports: read[s.sub]?.reports || 0, paper: read[s.sub]?.paper || 0, read: read[s.sub]?.done || 0, failed: read[s.sub]?.failed || 0, pending: pending[s.sub] || 0, reviewDocs: pendingDocs[s.sub] || 0,
         url: s.customer_id ? `https://${s.sub}.easyvotecampaignfinance.com/home/publicfilings` : null, uploads: !s.customer_id })),
       sync: { running: state.running, done: state.done, total: state.total, current: state.current, errors: state.errors.slice(0, 5), at: Number(settingGet("localSyncAt") || 0) || null },
-      reader: { ...reader, tools: toolsAvailable(), models: models() },
+      reader: { ...reader, tools: toolsAvailable(), models: models(), autoCfg: autoCfg(), hourNow: localHour(), inHours: inReadingHours(autoCfg(), localHour()), waitingAuto: waitingCount(autoOpts()) },
       home: homeSubs(),
     });
   });
@@ -388,7 +626,7 @@ export function registerLocal(app) {
     if (sub) { where.push("f.sub = ?"); args.push(sub); }
     if (q) { for (const tok of q.split(" ").slice(0, 4)) { where.push("(f.norm LIKE ? OR UPPER(f.office) LIKE ?)"); args.push(`%${tok}%`, `%${tok}%`); } }
     if (office) { where.push("f.office = ?"); args.push(office); }
-    if (active) where.push("f.status = 'Active'");
+    if (active) where.push("f.status IN ('Active','Unlisted')");
     const w = where.length ? `WHERE ${where.join(" AND ")}` : "";
     const rows = db.prepare(`
       SELECT f.filer_id id, f.sub, f.county, f.display name, f.office, f.filer_type type, f.status,
@@ -416,12 +654,13 @@ export function registerLocal(app) {
     const payees = db.prepare(`SELECT MAX(name) name, SUM(amount) total, COUNT(*) n, MAX(purpose) purpose FROM local_item WHERE filer_id = ? AND kind = 'expenditure' AND review IN ${COUNTED} GROUP BY norm ORDER BY total DESC LIMIT 500`).all(id);
     const loans = db.prepare(`SELECT name, date, amount, source FROM local_item WHERE filer_id = ? AND kind = 'loan' AND review IN ${COUNTED} ORDER BY date DESC LIMIT 100`).all(id);
     const sums = db.prepare(`SELECT SUM(CASE WHEN kind IN ('contribution','inkind') AND review IN ${COUNTED} THEN amount END) raised, SUM(CASE WHEN kind = 'expenditure' AND review IN ${COUNTED} THEN amount END) spent,
-      SUM(CASE WHEN kind = 'loan' AND review IN ${COUNTED} THEN amount END) loans, SUM(review = 'pending') pending, SUM(CASE WHEN review = 'pending' THEN amount END) pendingAmt FROM local_item WHERE filer_id = ?`).get(id);
+      SUM(CASE WHEN kind = 'loan' AND review IN ${COUNTED} THEN amount END) loans, SUM(review = 'pending') pending, SUM(CASE WHEN review = 'pending' THEN amount END) pendingAmt,
+      SUM(review = 'repeat') repeats, SUM(CASE WHEN review = 'repeat' THEN amount END) repeatAmt FROM local_item WHERE filer_id = ?`).get(id);
     const reports = docs.filter((d) => d.kind === "cfd" || d.kind === "interim");
     res.json({
       filer: { id: f.filer_id, sub: f.sub, county: f.county, name: f.display, first: f.first, last: f.last, office: f.office, type: f.filer_type, status: f.status,
         url: f.sub === UPLOADS ? null : `https://${f.sub}.easyvotecampaignfinance.com/home/publicfilings` },
-      totals: { raised: sums.raised || 0, spent: sums.spent || 0, loans: sums.loans || 0, pending: sums.pending || 0, pendingAmt: sums.pendingAmt || 0 },
+      totals: { raised: sums.raised || 0, spent: sums.spent || 0, loans: sums.loans || 0, pending: sums.pending || 0, pendingAmt: sums.pendingAmt || 0, repeats: sums.repeats || 0, repeatAmt: sums.repeatAmt || 0 },
       coverage: { reports: reports.length, structured: reports.filter((d) => d.efiled).length, read: reports.filter((d) => d.status === "done").length,
         unread: reports.filter((d) => !d.efiled && d.status !== "done").length },
       docs, donors, payees, loans,
@@ -473,13 +712,17 @@ export function registerLocal(app) {
   app.post("/api/tn/local/doc/:id/read", (req, res) => {
     const id = up(req.params.id);
     if (!db.prepare("SELECT 1 FROM local_doc WHERE doc_id = ?").get(id)) return fail(res, 404, "No such document.");
-    if (reader.running) return res.json({ running: true, message: "The reader is busy — this document was not queued." });
+    if (reader.running) {
+      if (!reader.auto) return res.json({ running: true, message: "The reader is busy — this document was not queued." });
+      if (!reader.priority.includes(id)) reader.priority.push(id);
+      return res.json({ started: true, queued: true, message: "Queued next: the background reader takes it as soon as the current report is finished." });
+    }
     runReader({ docIds: [id] }).catch((e) => console.warn("[local read]", e.message));
     res.json({ started: true });
   });
 
   // ---- reader queue ----
-  app.get("/api/tn/local/reader", (_req, res) => res.json({ ...reader, tools: toolsAvailable(), models: models(),
+  app.get("/api/tn/local/reader", (_req, res) => res.json({ ...reader, tools: toolsAvailable(), models: models(), autoCfg: autoCfg(), hourNow: localHour(), inHours: inReadingHours(autoCfg(), localHour()), waitingAuto: waitingCount(autoOpts()),
     waiting: db.prepare("SELECT sub, SUM(efiled = 0) paper, SUM(efiled = 1) efiled FROM local_doc WHERE kind IN ('cfd','interim') AND extract_status = 'none' GROUP BY sub").all() }));
   app.post("/api/tn/local/reader/start", (req, res) => {
     if (reader.running) return res.json({ running: true });
@@ -492,12 +735,41 @@ export function registerLocal(app) {
     runReader(opts).catch((e) => console.warn("[local read]", e.message));
     res.json({ started: true });
   });
-  app.post("/api/tn/local/reader/stop", (_req, res) => { reader.stop = true; res.json({ ok: true }); });
-  app.post("/api/tn/local/reader/models", (req, res) => {
+  // Stop also switches background reading off — otherwise it would start again within ten minutes.
+  app.post("/api/tn/local/reader/stop", (_req, res) => {
+    reader.stop = true;
+    const cfg = autoCfg();
+    if (cfg.enabled) settingSet("localReaderAuto", JSON.stringify({ ...cfg, enabled: false }));
+    res.json({ ok: true, auto: false });
+  });
+  app.post("/api/tn/local/reader/auto", (req, res) => {
+    const valid = new Set(sources().map((s) => s.sub)), b = req.body || {};
+    const hour = (v) => (v === null || v === "" || v === undefined || !Number.isInteger(Number(v)) || Number(v) < 0 || Number(v) > 23 ? null : Number(v));
+    const cfg = { enabled: !!b.enabled, subs: (Array.isArray(b.subs) ? b.subs : []).filter((x) => valid.has(x)).slice(0, 40),
+      since: /^\d{4}-\d{2}-\d{2}$/.test(String(b.since || "")) ? String(b.since) : "", includeEfiled: !!b.includeEfiled, fromHour: hour(b.fromHour), toHour: hour(b.toHour) };
+    settingSet("localReaderAuto", JSON.stringify(cfg));
+    reader.modelDown = null;
+    const started = cfg.enabled ? kickReader() : false;
+    res.json({ ok: true, autoCfg: cfg, started, waiting: waitingCount(autoOpts(cfg)), inHours: inReadingHours(cfg, localHour()) });
+  });
+  app.get("/api/tn/local/reader/models", async (_req, res) => {
+    try { res.json({ models: models(), installed: await installedModels() }); }
+    catch (e) { res.json({ models: models(), installed: [], error: `Ollama is not answering (${e.message}).` }); }
+  });
+  app.post("/api/tn/local/reader/models", async (req, res) => {
     const clean = (v) => (typeof v === "string" && /^[\w.:\-/]{1,80}$/.test(v) ? v : undefined);
     const next = { ...models(), ...Object.fromEntries(Object.entries({ vision: clean(req.body?.vision), verify: req.body?.verify === "" ? "" : clean(req.body?.verify), text: clean(req.body?.text) }).filter(([, v]) => v !== undefined)) };
+    // a scanned page is an image: refuse a model Ollama says cannot read one
+    let installed = [];
+    try { installed = await installedModels(); } catch { /* cannot check: save as asked */ }
+    for (const role of ["vision", "verify"]) {
+      const m = installed.find((x) => x.name === next[role]);
+      if (m?.caps && !m.caps.includes("vision")) return fail(res, 400, `${next[role]} cannot read images, so it cannot read scanned pages.`);
+    }
     settingSet("localRead", JSON.stringify(next));
-    res.json({ ok: true, models: next });
+    reader.modelDown = null; // a different model may load where the old one did not
+    const started = autoCfg().enabled ? kickReader() : false;
+    res.json({ ok: true, models: next, started });
   });
 
   // ---- review queue ----
@@ -596,8 +868,9 @@ export function registerLocal(app) {
       ON CONFLICT(filer_id) DO UPDATE SET fetched_at = excluded.fetched_at`).run(filerId, UPLOADS, county, parts?.[1] || null, parts?.[0] || null, filer, office || null, normName(filer), now, now);
     db.prepare("INSERT INTO local_doc (doc_id, filer_id, sub, name, doc_type, kind, submitted, efiled, first_seen) VALUES (?, ?, ?, ?, 'Uploaded PDF', 'cfd', ?, 0, ?)").run(docId, filerId, UPLOADS, name, filed, now);
     db.prepare("UPDATE local_source SET filers = (SELECT COUNT(*) FROM local_filer WHERE sub = ?), docs = (SELECT COUNT(*) FROM local_doc WHERE sub = ?), synced_at = ? WHERE sub = ?").run(UPLOADS, UPLOADS, now, UPLOADS);
-    const queued = !reader.running;
+    let queued = !reader.running;
     if (queued) runReader({ docIds: [docId] }).catch((e) => console.warn("[local read]", e.message));
+    else if (reader.auto) { reader.priority.push(docId); queued = true; }
     res.json({ ok: true, docId, filerId, reading: queued });
   });
 
@@ -626,7 +899,7 @@ export function registerLocal(app) {
 
   // weekly re-sync so the section is never stale when opened
   setInterval(() => {
-    if (state.running || reader.running) return;
+    if (state.running) return; // not held up by the reader: each writes in its own synchronous transaction
     if (Date.now() - Number(settingGet("localSyncAt") || 0) > 7 * DAY && Number(settingGet("localSyncAt") || 0) > 0) sync().catch((e) => console.warn("[local sync]", e.message));
   }, 6 * 3_600_000).unref();
 
@@ -636,20 +909,30 @@ export function registerLocal(app) {
     if (!subs.length || state.running) return { alerts: [], notes: [] };
     const hadSync = new Set(sources().filter((s) => s.synced_at).map((s) => s.sub));
     const r = await sync({ subs });
-    const alerts = [], usd = (v) => `$${Math.round(v).toLocaleString()}`;
-    const fresh = (r.newDocs || []).filter((d) => hadSync.has(d.sub) && (d.kind === "cfd" || d.kind === "interim"));
-    for (const d of fresh.slice(0, 15)) {
-      const rows = db.prepare("SELECT name, amount FROM local_item WHERE doc_id = ? AND kind IN ('contribution','inkind') ORDER BY amount DESC").all(d.docId);
-      const total = rows.reduce((a, x) => a + x.amount, 0);
-      alerts.push({ kind: "local", subject: d.filer, amount: total || null, ref: `local-doc:${d.docId}`,
-        detail: `New ${d.county} County filing: ${d.name || "report"}${d.office ? ` — ${d.office}` : ""}${rows.length ? ` · ${rows.length} itemized gifts, ${usd(total)}` : " · scanned or not itemized; read it from Tennessee → Local"}` });
-      const big = rows.filter((x) => x.amount >= giftThreshold);
-      if (big.length) alerts.push({ kind: "local", subject: d.filer, amount: big.reduce((a, x) => a + x.amount, 0), ref: `local-big:${d.docId}`,
-        detail: `${big.length} gift${big.length === 1 ? "" : "s"} of ${usd(giftThreshold)}+: ${big.slice(0, 5).map((x) => `${x.name} ${usd(x.amount)}`).join(" · ")}` });
-    }
-    if (fresh.length > 15) alerts.push({ kind: "local", subject: "Local filings", ref: `local-more:${Date.now()}`, detail: `${fresh.length - 15} more new local filings — see Tennessee → Local` });
+    const alerts = alertsForNewDocs((r.newDocs || []).filter((d) => hadSync.has(d.sub)), giftThreshold);
     return { alerts, notes: r.errors || [] };
   }
 
-  return { sync, state, checkHome, alertAdd };
+  // What is already stored gets the same two passes a sync applies, once (index.js calls this after
+  // making sure a backup exists). Returns the counts for the log.
+  function repairStored() {
+    const out = { subs: 0, rowsAttached: 0, standIns: 0, amended: 0, loans: 0, loansReleased: 0 };
+    // Loans read from PDFs were held for review only because their date is earlier than the report's
+    // period — which is how an unpaid loan is always listed. The reader no longer flags that; release
+    // the ones already stored (the repeat pass below then keeps the first listing and sets aside the rest).
+    out.loansReleased = Number(db.prepare(`UPDATE local_item SET review = 'ok', flags = '[]', confidence = CASE source WHEN 'ocr' THEN 0.9 ELSE 0.98 END
+      WHERE source != 'portal' AND kind = 'loan' AND review = 'pending' AND flags = '["date_outside_period"]' AND date IS NOT NULL
+        AND EXISTS (SELECT 1 FROM local_doc d WHERE d.doc_id = local_item.doc_id AND d.period_start IS NOT NULL AND local_item.date < d.period_start)`).run().changes) || 0;
+    for (const src of sources()) {
+      tx(() => {
+        const a = adoptOrphans(src.sub), m = markRepeats({ sub: src.sub });
+        const n = db.prepare("SELECT (SELECT COUNT(*) FROM local_filer WHERE sub = ?) filers, (SELECT COUNT(*) FROM local_doc WHERE sub = ?) docs").get(src.sub, src.sub);
+        db.prepare("UPDATE local_source SET filers = ?, docs = ? WHERE sub = ?").run(n.filers, n.docs, src.sub);
+        out.subs++; out.rowsAttached += a.rows; out.standIns += a.standIns; out.amended += m.amended; out.loans += m.loans; out.loansHeld = (out.loansHeld || 0) + m.loansHeld;
+      });
+    }
+    return out;
+  }
+
+  return { sync, state, checkHome, alertAdd, repairStored };
 }

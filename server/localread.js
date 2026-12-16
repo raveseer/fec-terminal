@@ -25,6 +25,39 @@ const READ_TIMEOUT = Number(process.env.LOCAL_OCR_TIMEOUT_MS || 600_000);
 const MAX_PAGES = Number(process.env.LOCAL_OCR_MAX_PAGES || 60);
 
 let tools = null;
+// Does this model actually load? The server can be up and list a model that it cannot run (in
+// December 2026 an Ollama update left gemma4:31b and mistral-small3.2 unloadable: "Failed to load
+// mmproj model … wrong number of tensors"). One token is enough to find out.
+export async function modelLoads(model) {
+  try {
+    const r = await fetch(`${OLLAMA_URL}/api/generate`, { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model, prompt: "OK", stream: false, options: { num_predict: 1 } }), signal: AbortSignal.timeout(240_000) });
+    const text = await r.text();
+    if (r.ok) return { ok: true };
+    let msg = text; try { msg = JSON.parse(text).error || text; } catch { /* plain text */ }
+    return { ok: false, error: String(msg).replace(/\s+/g, " ").slice(0, 260) };
+  } catch (e) { return { ok: false, error: e.message }; }
+}
+// The models Ollama has, with what each can do where Ollama says ("vision", "tools", "thinking").
+// Older Ollama versions do not list capabilities: caps is then null and nothing is ruled out.
+export async function installedModels() {
+  const r = await fetch(`${OLLAMA_URL}/api/tags`, { signal: AbortSignal.timeout(5000) });
+  if (!r.ok) throw new Error(`Ollama answered HTTP ${r.status}`);
+  return ((await r.json())?.models || [])
+    .filter((m) => m.size > 1e6) // cloud stubs have no local weights
+    .map((m) => ({ name: m.name, caps: Array.isArray(m.capabilities) ? m.capabilities : null, gb: Math.round(m.size / 1e8) / 10 }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+export async function ollamaUp() {
+  try { const r = await fetch(`${OLLAMA_URL}/api/tags`, { signal: AbortSignal.timeout(4000) }); return r.ok; } catch { return false; }
+}
+// Reading hours: fromHour..toHour on a 24-hour clock, wrapping past midnight (22 → 7). No hours set, or
+// the same hour twice, means any time.
+export function inReadingHours(cfg, hour) {
+  const a = cfg?.fromHour, b = cfg?.toHour;
+  if (a == null || b == null || a === "" || b === "" || Number(a) === Number(b)) return true;
+  return Number(a) < Number(b) ? hour >= Number(a) && hour < Number(b) : hour >= Number(a) || hour < Number(b);
+}
 export function toolsAvailable() {
   if (tools) return tools;
   const dirs = (process.env.PATH || "").split(path.delimiter);
@@ -147,7 +180,9 @@ export function checkRows(rows, { scanned, text = "", second = null, prior = nul
     if (totalChecked && !totalOk) flags.push("page_total_mismatch");
     if (scanned && !totalChecked) flags.push("no_page_total_to_check");
     if (!r.date) flags.push("no_date");
-    else if ((periodStart && r.date < periodStart) || (periodEnd && r.date > periodEnd)) flags.push("date_outside_period");
+    // an outstanding loan is listed again on every later report under its original date, so only a
+    // loan dated AFTER the period is out of place
+    else if ((periodStart && r.date < periodStart && r.kind !== "loan") || (periodEnd && r.date > periodEnd)) flags.push("date_outside_period");
     const blocking = flags.filter((f) => f !== "no_date" || scanned);
     const review = blocking.length ? "pending" : "ok";
     const confidence = review === "ok" ? (scanned ? 0.9 : 0.98) : Math.max(0.2, 0.7 - 0.15 * blocking.length);
@@ -197,8 +232,26 @@ Rules: one row per filled-in contribution, loan or expenditure entry; skip blank
 const TEXT_PROMPT = (text) => `Below is the text of ONE page of a Tennessee Campaign Financial Disclosure Statement, extracted from a PDF. It is a blank form with the filer's answers printed over it, so each answer usually sits on the line just ABOVE (or beside) the label or blank it belongs to, and a number may be split across two lines.\n\n${SCHEMA}\n\n--- PAGE TEXT ---\n${text.slice(0, 14000)}`;
 const IMAGE_PROMPT = `This image is ONE page of a Tennessee Campaign Financial Disclosure Statement, a scanned paper form that may be filled in by hand. Read it carefully.\n\n${SCHEMA}`;
 
+// What a model can do, as Ollama reports it ("vision", "tools", "thinking"…). Asked once per model.
+const caps = new Map();
+export async function modelCaps(model) {
+  if (caps.has(model)) return caps.get(model);
+  let list = [];
+  try {
+    const r = await fetch(`${OLLAMA_URL}/api/show`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model }), signal: AbortSignal.timeout(8000) });
+    if (r.ok) { list = (await r.json())?.capabilities || []; caps.set(model, list); }
+  } catch { /* not cached: asked again next time */ }
+  return list;
+}
+// Copying a form is not a reasoning task. A model that "thinks" first (gemma4, qwen3) read the same
+// test report with the same result in a third of the time with thinking off: 12 s a scanned page
+// instead of 39. Thinking is only switched off for models that have it — Ollama refuses the
+// option for one that does not. LOCAL_OCR_THINK=1 lets them think again.
+const THINK = /^(1|true|yes)$/i.test(process.env.LOCAL_OCR_THINK || "");
+
 async function ask(model, prompt, image = null) {
-  const body = { model, stream: false, format: "json", keep_alive: "30m", options: { temperature: 0, num_ctx: 8192 }, messages: [{ role: "user", content: prompt, ...(image ? { images: [image.toString("base64")] } : {}) }] };
+  const noThink = !THINK && (await modelCaps(model)).includes("thinking");
+  const body = { model, stream: false, ...(noThink ? { think: false } : {}), format: "json", keep_alive: "30m", options: { temperature: 0, num_ctx: 8192 }, messages: [{ role: "user", content: prompt, ...(image ? { images: [image.toString("base64")] } : {}) }] };
   const r = await fetch(`${OLLAMA_URL}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(READ_TIMEOUT) });
   if (!r.ok) throw new Error(`Ollama (${model}) answered HTTP ${r.status}: ${(await r.text()).slice(0, 160)}`);
   const content = (await r.json())?.message?.content || "";
@@ -248,12 +301,19 @@ export async function readDocument(file, { models, isStopped = () => false }) {
     try { w.parsed = await ask(models.text, TEXT_PROMPT(w.text)); } catch (e) { flags.push(`page ${w.i + 1}: ${e.message}`); }
   }
   if (models.verify && models.verify !== models.vision) {
-    for (const w of work.filter((x) => x.scanned && x.parsed && x.type !== "other")) {
+    // The second reading is only ever compared against rows the first reader found, or against a
+    // summary page's figures. A scanned page the first reader found empty (most are: unused schedule
+    // pages) was being read a second time and the answer thrown away — about a fifth of all model time.
+    for (const w of work.filter((x) => x.scanned && x.parsed && x.type !== "other" && (x.type === "summary" || cleanRows(x.parsed.rows, x.type, x.i + 1).length > 0))) {
       if (isStopped()) return { stopped: true };
       try { const b = await ask(models.verify, IMAGE_PROMPT, w.png); w.second = { rows: cleanRows(b?.rows, w.type, w.i + 1), summary: b?.summary || null }; }
       catch (e) { flags.push(`page ${w.i + 1}: second reader failed (${e.message})`); }
     }
   }
+
+  // Not one page was answered: the model is down or unloaded. Fail the document (it stays in the
+  // queue's "failed" list and is retried) rather than store an empty reading as if it were done.
+  if (work.length && !work.some((w) => w.parsed)) throw new Error(`The reading model did not answer (${(flags[0] || "no reply").replace(/^page \d+: /, "")}).`);
 
   for (const w of work) {
     const { i, parsed, type } = w;

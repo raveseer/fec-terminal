@@ -6972,7 +6972,7 @@ function AdminPanel({ onClose, onMembersRefreshed }) {
   };
 
   const changeAgentModel = async (model) => {
-    setOll((o) => ({ ...o, agentModel: model, agentModelAvailable: (o?.models || []).includes(model) }));
+    setOll((o) => ({ ...o, agentModel: model, agentModelAvailable: (o?.models || []).includes(model), agentModelError: null }));
     try {
       const res = await fetch("/api/settings/agent-model", {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model }),
@@ -6983,7 +6983,7 @@ function AdminPanel({ onClose, onMembersRefreshed }) {
 
   const [narrSaved, setNarrSaved] = useState(false);
   const changeNarrModel = async (model) => { // moved here from the header — Admin owns model choice now
-    setOll((o) => ({ ...o, configuredModel: model, modelAvailable: (o?.models || []).includes(model) }));
+    setOll((o) => ({ ...o, configuredModel: model, modelAvailable: (o?.models || []).includes(model), modelError: null }));
     try {
       const res = await fetch("/api/settings/model", {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model }),
@@ -7099,7 +7099,7 @@ function AdminPanel({ onClose, onMembersRefreshed }) {
           </button>
           <button className="fec-btn ghost" style={{ fontSize: 11, padding: "3px 12px" }}
             onClick={runBackup} disabled={backingUp}
-            title="WAL-checkpoint + timestamped copy of the whole database into data/backups">
+            title="Checked snapshot of the whole database into data/backups (also runs on a schedule)">
             {backingUp ? "Backing up…" : "💾 Backup DB"}
           </button>
           <button className="fec-btn ghost" style={{ fontSize: 11, padding: "3px 12px" }}
@@ -7122,6 +7122,17 @@ function AdminPanel({ onClose, onMembersRefreshed }) {
 
       {membersMsg && <div style={{ fontSize: 11, color: membersMsg.startsWith("Failed") ? "var(--rose)" : "var(--olive)", marginBottom: 10 }}>{membersMsg}</div>}
       {backupMsg && <div style={{ fontSize: 11, color: backupMsg.startsWith("Backup failed") ? "var(--rose)" : "var(--olive)", marginBottom: 10 }}>{backupMsg}</div>}
+      {status?.backup && (
+        <div style={{ fontSize: 11, color: status.backup.overdue ? "var(--rose)" : "var(--muted)", marginBottom: 10 }}>
+          {status.backup.newestAt
+            ? <>Last backup {timeAgo(status.backup.newestAt)} · {status.backup.count} kept ({(status.backup.bytes / 1e9).toFixed(1)} GB in data/backups)</>
+            : <>No backup yet</>}
+          {status.backup.enabled ? <> · automatic every {status.backup.everyHours} h, newest {status.backup.keep} kept</> : <> · automatic backups are off</>}
+          {status.backup.last && !status.backup.last.ok ? <> · last attempt failed: {status.backup.last.error}</> : null}
+          {status.backup.overdue ? <> · overdue</> : null}
+          <> · same disk as the database — copy the folder elsewhere as well</>
+        </div>
+      )}
       {statusLoading && <span className="fec-spin" style={{ fontSize: 11 }}>Loading…</span>}
       {status && !statusLoading && (
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 16, marginBottom: scriptLog != null ? 14 : 0 }}>
@@ -7165,8 +7176,8 @@ function AdminPanel({ onClose, onMembersRefreshed }) {
                     <option key={m} value={m}>{m}</option>
                   ))}
                 </select>
-                <div style={{ fontSize: 11, color: oll.modelAvailable === false ? "#C8723A" : "var(--muted)" }}>
-                  {oll.modelAvailable === false ? "not pulled — run ollama pull" : "narrative model"}
+                <div style={{ fontSize: 11, color: oll.modelAvailable === false || oll.modelError ? "#C8723A" : "var(--muted)" }} title={oll.modelError || undefined}>
+                  {oll.modelAvailable === false ? "not pulled — run ollama pull" : oll.modelError ? "installed, but Ollama could not run it — choose another" : "narrative model"}
                   {narrSaved && <span style={{ color: "var(--olive)" }}> saved ✓</span>}
                 </div>
               </>
@@ -7182,8 +7193,8 @@ function AdminPanel({ onClose, onMembersRefreshed }) {
                     <option key={m} value={m}>{m}</option>
                   ))}
                 </select>
-                <div style={{ fontSize: 11, color: oll.agentModelAvailable === false ? "#C8723A" : "var(--muted)" }}>
-                  {oll.agentModelAvailable === false ? "not pulled — run ollama pull" : "tool-calling model"}
+                <div style={{ fontSize: 11, color: oll.agentModelAvailable === false || oll.agentModelError ? "#C8723A" : "var(--muted)" }} title={oll.agentModelError || undefined}>
+                  {oll.agentModelAvailable === false ? "not pulled — run ollama pull" : oll.agentModelError ? "installed, but Ollama could not run it — choose another" : "tool-calling model"}
                   {agentSaved && <span style={{ color: "var(--olive)" }}> saved ✓</span>}
                 </div>
               </>

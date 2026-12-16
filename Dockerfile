@@ -24,4 +24,4 @@ COPY --from=build --chown=node:node /app/dist ./dist
 RUN mkdir -p /app/data && chown node:node /app/data
 EXPOSE 3000
 USER node
-CMD ["node", "server/index.js"]
+CMD ["node", "server/run.js"]

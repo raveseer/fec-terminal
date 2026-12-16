@@ -111,3 +111,26 @@ test("donor identity: conflicting middle initials at one ZIP stay separate", () 
   ], { weight: (g) => g.total, combine: (a, b) => { a.total += b.total; } });
   assert.equal(out.length, 3, "two different initials → the bare name cannot be assigned to either");
 });
+
+test("stored Tennessee rows are re-derived from the kept report, and only when the name still matches", () => {
+  db.tnReportDetailSave("900001", "777", { totals: {}, meta: {}, expenditures: [], contribs: [
+    { name: "AAGARD , JERRY", contributor: "AAGARD , JERRY | 822 HWY 32 | POWELL , WY 82435 | Retired | Retired", amount: 1.75, date: "05/15/2026" },
+    { name: "SOMEONE , ELSE", contributor: "SOMEONE , ELSE | 1 MAIN ST | JOHNSON CITY , TN 37601 | Nurse | Ballad Health", amount: 50, date: "05/16/2026" },
+  ] });
+  // as stored before the contributor line was parsed: state TN, nothing else
+  db.contribUpsertMany([
+    { source: "tn", subId: "900001:c0", donorKey: "AAGARD JERRY|TN", donorName: "AAGARD , JERRY", state: "TN", recipientId: "777", cycle: "2026", date: "2026-05-15", amount: 1.75 },
+    { source: "tn", subId: "900001:c1", donorKey: "A DIFFERENT PERSON|TN", donorName: "A DIFFERENT PERSON", state: "TN", recipientId: "777", cycle: "2026", date: "2026-05-16", amount: 50 },
+  ]);
+  const derive = (c) => {
+    const seg = c.contributor.split("|").map((x) => x.trim()), m = seg[2].match(/^(.*?)\s*,\s*([A-Z]{2})\s+(\d{5})/);
+    const name = c.name.replace(/\s+,/g, ",");
+    return { name, state: m[2], city: m[1], zip: m[3], occupation: seg[3], employer: seg[4], entityType: "IND", donorKey: `${name.replace(/[^A-Z ]/g, "")}|${m[2]}` };
+  };
+  const r = db.tnLedgerRederive(derive);
+  assert.equal(r.changed, 1);
+  assert.equal(r.mismatched, 1, "a row whose name no longer matches entry i of the report is left alone");
+  const place = db.contribPlace({ zips: ["82435"], state: "", limit: 10 });
+  assert.ok(JSON.stringify(place).includes("AAGARD"), "the Wyoming donor is now found by ZIP");
+  assert.equal(db.tnLedgerRederive(derive).changed, 0, "running it again changes nothing");
+});

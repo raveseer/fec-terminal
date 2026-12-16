@@ -6,12 +6,84 @@ import { fmtUSD, fmtNum, timeAgo, downloadCSV, getJSON } from "./lib.js";
 
 const post = (url, body) => getJSON(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
 const inputStyle = { background: "var(--ink)", color: "var(--bone)", border: "1px solid var(--line)", padding: "7px 10px", fontSize: 13, borderRadius: "var(--radius-sm)", minWidth: 0 };
+
+// Background reading: once switched on the reader works through every waiting report, resumes by
+// itself after a restart, and can be kept to certain hours (the models share this machine).
+function AutoReader({ r, reload, onErr }) {
+  const [draft, setDraft] = useState(null);
+  const v = draft || r.autoCfg || {};
+  const save = async (patch) => {
+    const next = { ...v, ...patch };
+    setDraft(next);
+    try { await post("/api/tn/local/reader/auto", next); await reload(); setDraft(null); } catch (e) { onErr(e.message); }
+  };
+  const hh = (n) => `${n % 12 || 12} ${n < 12 ? "am" : "pm"}`;
+  const hourSelect = (key) => (
+    <select style={inputStyle} value={v[key] ?? ""} onChange={(e) => save({ [key]: e.target.value === "" ? null : Number(e.target.value) })} aria-label={key === "fromHour" ? "Start hour" : "End hour"}>
+      <option value="">any time</option>{[...Array(24).keys()].map((n) => <option key={n} value={n}>{hh(n)}</option>)}
+    </select>
+  );
+  return (
+    <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid var(--line)", fontSize: 13 }}>
+      <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+        <label style={{ fontWeight: 500 }}><input type="checkbox" checked={!!v.enabled} onChange={(e) => save({ enabled: e.target.checked })} /> Keep reading in the background</label>
+        <label style={{ color: "var(--muted)" }}>reports filed since <input type="date" style={inputStyle} value={v.since || ""} onChange={(e) => save({ since: e.target.value })} /></label>
+        <label style={{ color: "var(--muted)" }}>between {hourSelect("fromHour")} and {hourSelect("toHour")}</label>
+        <label style={{ color: "var(--muted)" }}><input type="checkbox" checked={!!v.includeEfiled} onChange={(e) => save({ includeEfiled: e.target.checked })} /> also reports filed online</label>
+      </div>
+      <div className="tx-note">
+        {fmtNum(r.waitingAuto ?? 0)} reports are waiting with these settings, in every county, your own counties first.
+        {v.enabled
+          ? (r.running ? " Reading now." : r.inHours ? " It starts within ten minutes and resumes by itself after a restart." : " Outside the reading hours now; it starts by itself when they begin.")
+          : " Off: reports are only read when you start a batch above."}
+        {r.note || r.last?.note ? <> {r.note || r.last.note}</> : null}
+      </div>
+      {r.modelDown && <div className="tx-note warn">The reader is waiting on Ollama: {r.modelDown.model ? <><b>{r.modelDown.model}</b> does not load</> : "the model did not answer"} ({r.modelDown.error}). It checks again every 30 minutes, or at once when you change a setting here.</div>}
+    </div>
+  );
+}
+// Which Ollama models read the reports. They break when Ollama is updated (December 2026: both
+// defaults stopped loading), so the choice is here rather than in a settings file.
+function ReaderModels({ r, reload, onErr }) {
+  const [d, setD] = useState(null);
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => { if (open && !d) getJSON("/api/tn/local/reader/models").then(setD).catch((e) => onErr(e.message)); }, [open, d, onErr]);
+  const set = async (patch) => {
+    setBusy(true);
+    try { await post("/api/tn/local/reader/models", patch); await reload(); } catch (e) { onErr(e.message); } finally { setBusy(false); }
+  };
+  const m = r.models;
+  const pick = (role, { imagesOnly, none }) => {
+    const list = (d?.installed || []).filter((x) => !imagesOnly || !x.caps || x.caps.includes("vision"));
+    const names = [...new Set([m[role], ...list.map((x) => x.name)].filter(Boolean))];
+    return (
+      <select style={inputStyle} disabled={busy} value={m[role] || ""} onChange={(e) => set({ [role]: e.target.value })} aria-label={`${role} model`}>
+        {none && <option value="">no second reading</option>}
+        {names.map((n) => { const x = list.find((y) => y.name === n); return <option key={n} value={n}>{n}{x ? ` · ${x.gb} GB` : " · not installed"}</option>; })}
+      </select>
+    );
+  };
+  if (!open) return <div className="tx-note"><button className="fec-btn ghost sm" onClick={() => setOpen(true)}>Change the reading models</button></div>;
+  return (
+    <div className="tx-note" style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+      {!d ? <span className="fec-spin">Asking Ollama</span> : <>
+        <label>Scanned pages {pick("vision", { imagesOnly: true })}</label>
+        <label>second reading {pick("verify", { imagesOnly: true, none: true })}</label>
+        <label>typed pages {pick("text", {})}</label>
+        <span>{d.error || "Only models that can read images are offered for scanned pages. The second reading is only useful from a different model."}</span>
+      </>}
+    </div>
+  );
+}
 const FLAG_TEXT = {
   amount_not_in_text: "amount not found in the page text", name_not_in_text: "name not found in the page text",
   amount_single_reader: "amount read by one reader only", name_single_reader: "name read by one reader only",
   amount_not_confirmed: "second reader did not confirm the amount", name_not_confirmed: "second reader did not confirm the name",
   page_total_mismatch: "rows do not add up to the page total", no_page_total_to_check: "no page total to check against",
   no_date: "no date", date_outside_period: "date is outside the reporting period", not_in_portal_data: "not in the county's structured data",
+  repeated_in_amended_report: "the same entry is in a later amended report, so this copy is not counted", loan_listed_in_earlier_report: "the same loan is listed on an earlier report, so this copy is not counted",
+  same_amount_loan_on_earlier_report: "a loan of the same amount is already counted from an earlier report — probably the same loan listed again",
   document_total_mismatch: "report's itemized total does not match", entered_by_hand: "entered by hand",
 };
 const flagText = (f) => (f.startsWith("readers_disagree_on_name:") ? `second reader read the name as “${f.split(":").slice(1).join(":")}”` : FLAG_TEXT[f] || f.replace(/_/g, " "));
@@ -123,11 +195,11 @@ function DocReview({ docId, onClose, onChanged }) {
                     </form>
                   </td></tr>
                 ) : (
-                  <tr key={it.id} style={it.review === "rejected" ? { opacity: 0.45 } : undefined} onMouseEnter={() => it.page && setPage(it.page)}>
+                  <tr key={it.id} style={it.review === "rejected" || it.review === "repeat" ? { opacity: 0.45 } : undefined} onMouseEnter={() => it.page && setPage(it.page)}>
                     <td>
                       <div style={{ fontWeight: 500 }}>{it.name} {it.kind !== "contribution" && <span className="tx-pill">{it.kind === "inkind" ? "in-kind" : it.kind}</span>}</div>
                       <div className="sub">{[[it.address, it.city, it.state, it.zip].filter(Boolean).join(", "), [it.occupation, it.employer].filter(Boolean).join(" · "), it.purpose].filter(Boolean).join(" — ")}</div>
-                      {it.flags.length > 0 && it.review === "pending" && <div style={{ fontSize: 12, color: "var(--warn)" }}>{it.flags.map(flagText).join("; ")}</div>}
+                      {it.flags.length > 0 && (it.review === "pending" || it.review === "repeat") && <div style={{ fontSize: 12, color: "var(--warn)" }}>{it.flags.map(flagText).join("; ")}</div>}
                       {it.original && <div className="sub">machine read: {it.original.name} · {it.original.date || "no date"} · {fmtUSD(it.original.amount)}</div>}
                     </td>
                     <td style={{ whiteSpace: "nowrap" }}>{it.date || "—"}{it.page ? <div className="sub">p. {it.page}</div> : null}</td>
@@ -140,7 +212,7 @@ function DocReview({ docId, onClose, onChanged }) {
                           {it.review !== "rejected" && <button className="fec-btn ghost sm" disabled={busy} onClick={() => setEdit({ id: it.id, f: Object.fromEntries(["name", "date", "amount", "address", "city", "state", "zip", "employer", "occupation", "purpose"].map((k) => [k, it[k] ?? ""])) })}>Fix</button>}
                           {it.review !== "rejected" ? <button className="fec-btn ghost sm" disabled={busy} onClick={() => item(it.id, { action: "reject" })}>Not a row</button>
                             : <button className="fec-btn ghost sm" disabled={busy} onClick={() => item(it.id, { action: "reopen" })}>Restore</button>}
-                          {it.review !== "pending" && it.review !== "rejected" && <span className="sub" style={{ alignSelf: "center" }}>{it.review === "ok" ? "passed every check" : it.review === "edited" ? "corrected by you" : "confirmed by you"}</span>}
+                          {it.review !== "pending" && it.review !== "rejected" && <span className="sub" style={{ alignSelf: "center" }}>{it.review === "repeat" ? "listed in another report — counted once" : it.review === "ok" ? "passed every check" : it.review === "edited" ? "corrected by you" : "confirmed by you"}</span>}
                         </div>
                       )}
                     </td>
@@ -191,7 +263,7 @@ function FilerPage({ id, onClose, onOpenDoc, refreshKey }) {
           <div className="tx-kpi"><span>Itemized contributions</span><b>{fmtUSD(totals.raised)}</b><small>{fmtNum(donors.length)} donors</small></div>
           <div className="tx-kpi"><span>Itemized spending</span><b>{fmtUSD(totals.spent)}</b><small>{fmtNum(payees.length)} payees</small></div>
           <div className="tx-kpi"><span>Loans</span><b>{fmtUSD(totals.loans)}</b></div>
-          <div className="tx-kpi"><span>Waiting for review</span><b>{fmtNum(totals.pending)}</b><small>{totals.pending ? `${fmtUSD(totals.pendingAmt)} not counted yet` : "nothing held back"}</small></div>
+          <div className="tx-kpi"><span>Waiting for review</span><b>{fmtNum(totals.pending)}</b><small>{totals.pending ? `${fmtUSD(totals.pendingAmt)} not counted yet` : "nothing held back"}{totals.repeats ? ` · ${fmtNum(totals.repeats)} repeated entries (${fmtUSD(totals.repeatAmt)}) counted once` : ""}</small></div>
         </div>
         <div className="tx-note" style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
           <span>{coverage.reports} financial report{coverage.reports === 1 ? "" : "s"}: {coverage.structured} filed online, {coverage.read} read from the PDF, <b style={{ color: coverage.unread ? "var(--warn)" : undefined }}>{coverage.unread} PDF-only report{coverage.unread === 1 ? "" : "s"} not read yet</b>.</span>
@@ -431,7 +503,7 @@ export default function Local({ seed }) {
                 <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
                   {r.running ? <>
                     <span className="fec-spin">{r.done} of {r.total} read{r.current ? ` · now: ${r.current.name || "report"}` : ""}</span>
-                    <button className="fec-btn ghost sm" onClick={() => post("/api/tn/local/reader/stop").then(loadSrc)}>Stop after this report</button>
+                    <button className="fec-btn ghost sm" onClick={() => post("/api/tn/local/reader/stop").then(loadSrc)} title="Also switches background reading off">Stop after this report</button>
                   </> : <>
                     <label style={{ fontSize: 13, color: "var(--muted)" }}>Read the next <select style={inputStyle} value={limit} onChange={(e) => setLimit(Number(e.target.value))}>{[10, 25, 100, 500, 5000].map((n) => <option key={n} value={n}>{n === 5000 ? "all" : n}</option>)}</select> reports in</label>
                     <button className="fec-btn" onClick={() => startReader({ subs: sub ? [sub] : src.home, limit, includeEfiled: false })}>{sub ? `${county?.county} County` : `my counties (${src.home.length})`} — PDF-only reports</button>
@@ -439,11 +511,13 @@ export default function Local({ seed }) {
                   </>}
                 </div>
                 <div className="tx-note">
-                  Reports that exist only as a PDF (paper filings, and online filings the county’s search does not itemize) come first, newest first. A scanned page takes one to three minutes on this machine: it is read by <b>{r.models.vision}</b>, read again by <b>{r.models.verify || "no second model"}</b>, and printed text is cross-checked with Tesseract{r.tools.tesseract ? "" : " (not installed)"}.
-                  Pages with a text layer take seconds ({r.models.text}). The reader stops if the app is restarted; start it again and it continues where it left off.
+                  Reports that exist only as a PDF (paper filings, and online filings the county’s search does not itemize) come first, newest first. A scanned page takes from a quarter of a minute to a minute on this machine: it is read by <b>{r.models.vision}</b>, read again by <b>{r.models.verify || "no second model"}</b>, and printed text is cross-checked with Tesseract{r.tools.tesseract ? "" : " (not installed)"}.
+                  Pages with a text layer take seconds ({r.models.text}). A batch started here stops if the app is restarted; background reading (below) resumes by itself.
                   {r.last && !r.running && <> Last run: {r.last.done} of {r.last.total} in {Math.round(r.last.seconds / 60)} min{r.last.stopped ? " (stopped)" : ""}.</>}
                 </div>
+                <ReaderModels r={r} reload={loadSrc} onErr={setErr} />
                 {r.errors.length > 0 && <ul className="tx-note warn" style={{ paddingLeft: 18 }}>{r.errors.slice(-5).map((e, i) => <li key={i}>{e}</li>)}</ul>}
+                <AutoReader r={r} reload={loadSrc} onErr={setErr} />
               </>
             )}
           </div>

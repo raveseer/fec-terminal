@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { parseBillVotes } from "../server/tnstate.js";
 import { csvRows, excelDate } from "../server/xlsx.js";
-import { textHasAmount, textHasName, namesAgree, checkRows, checkTotals, repairTotals, pageType } from "../server/localread.js";
+import { textHasAmount, textHasName, namesAgree, checkRows, checkTotals, repairTotals, pageType, inReadingHours } from "../server/localread.js";
 
 test("amount confirmation is literal and does not accept a near miss", () => {
   const t = "Amount of Contribution: $1,800.0\n 0   Date 4/17/2024   $250.00  $1,800.75";
@@ -83,4 +83,27 @@ test("bill votes: committee and floor blocks parse into counts and names", () =>
 test("csv and excel helpers", () => {
   assert.deepEqual(csvRows('a,b\n"x, y","1,980,000"\n'), [["a", "b"], ["x, y", "1,980,000"]]);
   assert.equal(excelDate("44302.208333333336"), "2021-04-16");
+});
+
+test("reading hours: plain range, range across midnight, and no limit", () => {
+  assert.ok(inReadingHours({ fromHour: 9, toHour: 17 }, 9));
+  assert.ok(!inReadingHours({ fromHour: 9, toHour: 17 }, 17), "the end hour is not included");
+  assert.ok(inReadingHours({ fromHour: 22, toHour: 7 }, 23));
+  assert.ok(inReadingHours({ fromHour: 22, toHour: 7 }, 3));
+  assert.ok(!inReadingHours({ fromHour: 22, toHour: 7 }, 12));
+  assert.ok(inReadingHours({ fromHour: null, toHour: null }, 12), "no hours set means any time");
+  assert.ok(inReadingHours({ fromHour: 5, toHour: 5 }, 12), "the same hour twice means any time");
+  assert.ok(inReadingHours({}, 0));
+});
+
+test("a loan dated before the reporting period is not held for review; a gift is", () => {
+  const text = "STOREY, RICK 14,000.00 03/16/2018\nSMITH, JANE 250.00 03/16/2018";
+  const period = { scanned: false, text, periodStart: "2022-01-16", periodEnd: "2022-03-31" };
+  const loan = checkRows([{ kind: "loan", name: "STOREY, RICK", amount: 14000, date: "2018-03-16" }], period).rows[0];
+  assert.equal(loan.review, "ok", "an unpaid loan is listed again under its original date");
+  const gift = checkRows([{ kind: "contribution", name: "SMITH, JANE", amount: 250, date: "2018-03-16" }], period).rows[0];
+  assert.equal(gift.review, "pending");
+  assert.ok(gift.flags.includes("date_outside_period"));
+  const late = checkRows([{ kind: "loan", name: "STOREY, RICK", amount: 14000, date: "2022-06-01" }], { ...period, text: text + " 06/01/2022" }).rows[0];
+  assert.ok(late.flags.includes("date_outside_period"), "a loan dated after the period is still out of place");
 });
