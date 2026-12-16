@@ -3,9 +3,15 @@
 // Node still works; the container always has it.
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
-const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), "data");
+// Under `node --test` the default is a throwaway folder, never ./data. A test file that reached this
+// module without setting DATA_DIR opened the live store from the Mac while the container had it
+// open. File locks do not cross that boundary, so the test took itself for the last connection and
+// deleted the -wal and -shm files the running server was using (REVIEW.md section 10).
+const DATA_DIR = process.env.DATA_DIR
+  || (process.env.NODE_TEST_CONTEXT ? fs.mkdtempSync(path.join(os.tmpdir(), "fec-test-")) : path.join(process.cwd(), "data"));
 
 let db = null;
 let stmts = null;
@@ -48,8 +54,8 @@ try {
   // Memory-mapped reads are OFF by default (SQLITE_MMAP_MB to turn them on). SQLite only supports
   // them where the filesystem has one unified buffer cache, and warns specifically about one
   // process using mmap while another does not: that is this app — the server mapped the file while
-  // the bulk importer (a child process) wrote it with plain I/O, on a Docker bind mount. It is the
-  // likeliest cause of the damaged cache table above, though that was not proven.
+  // the bulk importer (a child process) wrote it with plain I/O, on a Docker bind mount. It is one
+  // possible cause of the damaged cache table above; the other is the test run described at DATA_DIR.
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;

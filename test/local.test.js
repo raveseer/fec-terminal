@@ -1,8 +1,14 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { parseBillVotes } from "../server/tnstate.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { csvRows, excelDate } from "../server/xlsx.js";
 import { textHasAmount, textHasName, namesAgree, checkRows, checkTotals, repairTotals, pageType, inReadingHours } from "../server/localread.js";
+
+// tnstate.js opens the database when it loads: give it a throwaway folder first.
+process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "fec-test-"));
+const { parseBillVotes } = await import("../server/tnstate.js");
 
 test("amount confirmation is literal and does not accept a near miss", () => {
   const t = "Amount of Contribution: $1,800.0\n 0   Date 4/17/2024   $250.00  $1,800.75";

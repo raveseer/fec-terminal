@@ -317,12 +317,14 @@ A review of what the running instance actually held, four weeks after v4.4.0.
 **Facts established against the live database (worth knowing before changing this code).**
 - The `cache` table's b-tree was damaged ("database disk image is malformed" on any full read). No
   other table was affected. Effects: cached responses were not being stored, the hourly sweep and
-  Compact DB failed silently, and the file-copy backup carried the damage. Likeliest cause, not
-  proven: `PRAGMA mmap_size` on a Docker bind mount while the bulk importer (a child process) wrote
-  the same file with plain I/O — the case SQLite's documentation warns about. mmap is now off by
+  Compact DB failed silently, and the file-copy backup carried the damage. Two candidate causes,
+  neither proven: `npm test` opening the live file from the Mac (from v4.4.0 until 2026-12-16, see
+  below), and `PRAGMA mmap_size` on a Docker bind mount while the bulk importer (a child process)
+  wrote the same file with plain I/O — the case SQLite's documentation warns about. mmap is now off by
   default, the cache table is checked at startup and rebuilt if unreadable, and backups are
   `VACUUM INTO` snapshots that are integrity-checked before they are kept.
-- Never copy or `VACUUM` the live file from the host: it is inconsistent without the WAL. Use
+- Never open, copy or `VACUUM` the live file from the host: it is inconsistent without the WAL, and
+  file locks do not cross between the Mac and the container. Use
   Admin → Backup DB (or `GET /api/admin/backup`) and work on that copy.
 - All 61,859 stored state contribution rows said state TN with no city, ZIP or employer; they were
   written before the contributor line was parsed. Re-derived from `tn_report_detail` (kept
@@ -360,12 +362,19 @@ A review of what the running instance actually held, four weeks after v4.4.0.
   wrong spellings as checked. Handwritten names are the weak point with either pair; thinking on
   was not tested on handwriting. Narratives now use `gemma4:26b-a4b` and Ask AI `qwen3.8:27b`
   (saved settings, changeable in Admin).
-- The server process died once, silently, eight minutes into the first filed-report load
-  (2026-12-15 03:30:57 UTC, Docker restart count 1, nothing in the container log, no OOM or
-  segfault line in the VM's kernel log). The load is an in-memory job, so it stopped there and
-  nothing said so. A copy of the database ran the same 60 accounts, including the one being read
-  at the time, without a crash: **cause not found**. `server/run.js` now records the signal or
-  exit code of any unexpected end, and the load resumes after a restart.
+- The server process died twice: 2026-12-15 03:30:57 UTC (eight minutes into the first filed-report
+  load, nothing logged) and 14:01:19 UTC, when `server/run.js` had been added and recorded
+  `SIGBUS` — the signal for a memory-mapped file that goes away underneath a process. Both came
+  about two minutes after `npm test` was run on the Mac. `test/local.test.js` imported
+  `server/tnstate.js`, which opens the database, without setting `DATA_DIR`, so each run opened the
+  live file in `./data`. Locks do not cross the bind mount, so on exit the test took itself for the
+  last connection and deleted the `-wal` and `-shm` files the server had open.
+  **Proven:** the deletion, on the live folder and on a throwaway database. **Not proven:** that it
+  caused the two stops; a throwaway writer survived the deletion for five minutes. On 2026-12-16
+  the server was restarted to reopen its files; the full integrity check passed and every table
+  matched the morning backup apart from rows the PDF reader had added since.
+  Fixed: the test sets a throwaway folder, and under `node --test` `server/db.js` never defaults to
+  `./data`. The load, which is an in-memory job, now also resumes after a restart.
 - The host's `node_modules` is a Linux install: build and run through Docker
   (`docker build -t fec-terminal:verify .`, then run it against a copy of the database on another port).
 
