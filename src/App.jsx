@@ -6949,6 +6949,66 @@ function BulkImportSection() {
   );
 }
 
+const fmtWhen = (t) => new Date(t).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
+
+// Nightly database check, weekly test restore and alert email (server/upkeep.js)
+function UpkeepStatus({ initial }) {
+  const [u, setU] = useState(initial);
+  const [msg, setMsg] = useState(null); // { bad, text }
+  const [sending, setSending] = useState(false);
+  useEffect(() => setU(initial), [initial]);
+  const load = () => fetch("/api/admin/upkeep").then((r) => r.json()).then(setU).catch(() => {});
+  useEffect(() => { // follow a running check to its end
+    if (!u?.running) return;
+    const t = setInterval(load, 4000);
+    return () => clearInterval(t);
+  }, [u?.running]);
+  const post = async (url, body) => {
+    const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
+    const d = await r.json().catch(() => null);
+    if (!r.ok) throw new Error(d?.error?.message || `HTTP ${r.status}`);
+    return d;
+  };
+  const run = async (job) => { setMsg(null); try { setU(await post("/api/admin/upkeep/run", { job })); } catch (e) { setMsg({ bad: true, text: e.message }); } };
+  const testMail = async () => {
+    setSending(true); setMsg(null);
+    try { const d = await post("/api/admin/mail/test"); setMsg({ text: `Test email sent to ${d.accepted} address${d.accepted === 1 ? "" : "es"}.` }); load(); }
+    catch (e) { setMsg({ bad: true, text: `Test email failed: ${e.message}` }); }
+    finally { setSending(false); }
+  };
+  const btn = { fontSize: 11, padding: "1px 8px", marginLeft: 8 };
+  const line = (bad) => ({ fontSize: 11, color: bad ? "var(--rose)" : "var(--muted)", marginBottom: 6 });
+  const i = u.integrity?.last, r = u.restore?.last, m = u.mail || {};
+  return (
+    <div style={{ marginBottom: 10 }}>
+      <div style={line(i && (i.ok === false || i.error))}>
+        {u.running === "integrity" ? <>Checking the database…</>
+          : i?.at ? (i.ok ? <>Database check passed {timeAgo(i.at)} ({i.seconds}s)</> : <>Database check FAILED {timeAgo(i.at)}: {(i.problems || []).slice(0, 2).join(" · ")}</>)
+          : <>Database not checked yet</>}
+        {i?.error ? <> · last attempt could not run: {i.error}</> : null}
+        {u.integrity?.nextAt ? <> · next {fmtWhen(u.integrity.nextAt)}</> : null}
+        <button className="fec-btn ghost" style={btn} disabled={!!u.running} onClick={() => run("integrity")} title="Reads every table and index of the live database. The app keeps working meanwhile.">Check now</button>
+      </div>
+      <div style={line(r && !r.ok)}>
+        {u.running === "restore" ? <>Starting the app on a copy of the newest backup…</>
+          : r ? (r.ok ? <>Test restore passed {timeAgo(r.at)} ({r.file}, {Number(r.rows || 0).toLocaleString()} contributions)</> : <>Test restore FAILED {timeAgo(r.at)}: {r.error}</>)
+          : <>No backup has been test-restored yet</>}
+        {u.restore?.nextAt ? <> · next {fmtWhen(u.restore.nextAt)}</> : null}
+        <button className="fec-btn ghost" style={btn} disabled={!!u.running} onClick={() => run("restore")} title="Copies the newest backup aside, starts the app on it and compares every record count and dollar total, then deletes the copy.">Test now</button>
+      </div>
+      <div style={line(m.problem || (m.last && !m.last.ok))}>
+        {m.ready ? <>Email alerts are on ({m.recipients} recipient{m.recipients === 1 ? "" : "s"})</>
+          : m.problem ? <>Email alerts are off: {m.problem}</>
+          : <>Email alerts are off: {(m.missing || []).join(" and ")} not set in .env</>}
+        {m.last?.sentAt ? <> · last alert sent {timeAgo(m.last.sentAt)}</> : null}
+        {m.ready && m.last && !m.last.ok ? <> · last try failed: {m.last.error}</> : null}
+        {m.ready && <button className="fec-btn ghost" style={btn} disabled={sending} onClick={testMail}>{sending ? "Sending…" : "Send a test email"}</button>}
+      </div>
+      {msg && <div style={{ fontSize: 11, color: msg.bad ? "var(--rose)" : "var(--olive)" }}>{msg.text}</div>}
+    </div>
+  );
+}
+
 function AdminPanel({ onClose, onMembersRefreshed }) {
   const [status, setStatus] = useState(null);
   const [statusLoading, setStatusLoading] = useState(true);
@@ -7127,12 +7187,13 @@ function AdminPanel({ onClose, onMembersRefreshed }) {
           {status.backup.newestAt
             ? <>Last backup {timeAgo(status.backup.newestAt)} · {status.backup.count} kept ({(status.backup.bytes / 1e9).toFixed(1)} GB in data/backups)</>
             : <>No backup yet</>}
-          {status.backup.enabled ? <> · automatic every {status.backup.everyHours} h, newest {status.backup.keep} kept</> : <> · automatic backups are off</>}
+          {status.backup.enabled ? <> · automatic every {status.backup.everyHours} h{status.backup.nextAt ? <> (next {fmtWhen(status.backup.nextAt)})</> : null}, newest {status.backup.keep} kept</> : <> · automatic backups are off</>}
           {status.backup.last && !status.backup.last.ok ? <> · last attempt failed: {status.backup.last.error}</> : null}
           {status.backup.overdue ? <> · overdue</> : null}
           <> · same disk as the database — copy the folder elsewhere as well</>
         </div>
       )}
+      {status?.upkeep && <UpkeepStatus initial={status.upkeep} />}
       {statusLoading && <span className="fec-spin" style={{ fontSize: 11 }}>Loading…</span>}
       {status && !statusLoading && (
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 16, marginBottom: scriptLog != null ? 14 : 0 }}>

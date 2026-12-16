@@ -24,6 +24,7 @@ import { readDocument, renderPage, toolsAvailable, ollamaUp, inReadingHours, mod
 const API = "https://ecf-api.easyvoteapp.com";
 const UA = "fec-terminal/4.2 (personal campaign-finance research)";
 const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), "data");
+const REHEARSAL = process.env.RESTORE_TEST === "1"; // started by the weekly test restore: no background work
 const PDF_DIR = path.join(DATA_DIR, "local-pdf");
 const UPLOAD_DIR = path.join(DATA_DIR, "local-upload"); // reports a person supplied; never pruned
 const UPLOADS = "uploads";
@@ -582,8 +583,8 @@ export function registerLocal(app) {
     runReader(opts).catch((e) => console.warn("[local read]", e.message));
     return true;
   }
-  setTimeout(() => { try { kickReader(); } catch (e) { console.warn("[local read]", e.message); } }, 90_000).unref();
-  setInterval(() => { try { kickReader(); } catch (e) { console.warn("[local read]", e.message); } }, 600_000).unref();
+  if (!REHEARSAL) setTimeout(() => { try { kickReader(); } catch (e) { console.warn("[local read]", e.message); } }, 90_000).unref();
+  if (!REHEARSAL) setInterval(() => { try { kickReader(); } catch (e) { console.warn("[local read]", e.message); } }, 600_000).unref();
 
   // =====================================================================================
   //  Routes
@@ -898,7 +899,7 @@ export function registerLocal(app) {
   });
 
   // weekly re-sync so the section is never stale when opened
-  setInterval(() => {
+  if (!REHEARSAL) setInterval(() => {
     if (state.running) return; // not held up by the reader: each writes in its own synchronous transaction
     if (Date.now() - Number(settingGet("localSyncAt") || 0) > 7 * DAY && Number(settingGet("localSyncAt") || 0) > 0) sync().catch((e) => console.warn("[local sync]", e.message));
   }, 6 * 3_600_000).unref();

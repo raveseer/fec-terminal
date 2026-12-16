@@ -12,6 +12,7 @@ import { registerCandidate } from "./candidate.js";
 import { registerStatehouse } from "./statehouse.js";
 import { registerLocal } from "./local.js";
 import { registerTnState } from "./tnstate.js";
+import { registerUpkeep, jobDue, nextDue, hourAt, nightHour } from "./upkeep.js";
 import { cacheGet, cacheSet, cacheGetWithAge, cacheGetStale, cacheCount, cacheFlush, settingGet, settingSet, persistent,
          dbStorageStats, dbCompact, tnEntityUpsertMany, tnEntityNewSince,
          tnReportListGet, tnReportListSave, tnReportDetailGet, tnReportDetailSave, tnReportCount,
@@ -23,7 +24,7 @@ import { cacheGet, cacheSet, cacheGetWithAge, cacheGetStale, cacheCount, cacheFl
          tnWatchAdd, tnWatchRemove, tnWatchHas, tnWatchList, tnWatchMarkSeen,
          candWatchAdd, candWatchRemove, candWatchHas, candWatchRows, candWatchMarkSeen,
          fecMasterFind, candidateTotalsList, candidateTotalsForMany, dbBackup, dbBackupList, tnLedgerRederive, tnEntityBackfillList, tnLedgerCoverage,
-         alertAdd, alertList, ssAdd, ssRemove, ssList, ssMarkSeen, ieNewSince, donorNewRecipSince, fieldNewSince,
+         rawDb, alertAdd, alertList, ssAdd, ssRemove, ssList, ssMarkSeen, ieNewSince, donorNewRecipSince, fieldNewSince,
          watchAdd, watchRemove, watchHas, watchList, watchMarkSeen, probeGet, probeSet } from "./db.js";
 import { webSearch, searchConfigured, searchProvider } from "./search.js";
 import { looksLikeNonAnswer, cleanAnswer, usableAnswerOrEmpty } from "./deferral.js";
@@ -66,6 +67,9 @@ process.on("unhandledRejection", (err) => { console.error("[unhandledRejection]"
 const qstr = (v, d = "") => (typeof v === "string" ? v : d);
 
 const PORT = process.env.PORT || 3000;
+// Set by the weekly test restore (server/upkeep.js), which starts this server on a copy of a
+// backup: answer requests, but run none of the background work.
+const REHEARSAL = process.env.RESTORE_TEST === "1";
 const FEC_API_KEY = process.env.FEC_API_KEY || "DEMO_KEY";
 const FEC_BASE = "https://api.open.fec.gov/v1";
 
@@ -1913,7 +1917,7 @@ app.post("/api/searches", (req, res) => {
 app.delete("/api/searches", (req, res) => { ssRemove(qstr(req.query.id)); res.json({ ok: true }); });
 
 // piggyback: scheduled bulk imports end with a scan, so the feed fills itself weekly
-setInterval(() => {
+if (!REHEARSAL) setInterval(() => {
   const last = bulkLastGet();
   if (last?.ok && last.trigger === "schedule" && Date.now() - last.at < 11 * 60e3
     && Number(settingGet("alertScanAt") || 0) < last.at) {
@@ -3310,7 +3314,7 @@ function spawnDownloadScript(label = "auto") {
   child.on("close", () => { scriptRunning = false; console.log(`[${label}] download script finished.`); });
   child.on("error", (e) => { scriptRunning = false; console.error(`[${label}] script error: ${e.message}`); });
 }
-setTimeout(() => {
+if (!REHEARSAL) setTimeout(() => {
   try {
     const legFile = path.join(DATA_DIR, "legislators-current.json");
     const stat = fs.statSync(legFile);
@@ -3503,7 +3507,7 @@ function startBulkImport({ cycles, oth, indiv, trigger }) {
 }
 
 // scheduler sweep: every 10 minutes, start a run if one is due
-setInterval(() => {
+if (!REHEARSAL) setInterval(() => {
   try {
     const sched = bulkSchedGet();
     if (!sched.enabled || bulkJob.running) return;
@@ -3631,7 +3635,9 @@ function runBackup(trigger = "manual") {
   if (backupState.running) return { error: "A backup is already running." };
   backupState.running = true;
   try {
-    const r = dbBackup({ keep: backupCfg().keep });
+    // while the live file fails its integrity check, no older backup is deleted: one of them may be
+    // the last good copy
+    const r = dbBackup({ keep: upkeep.integrityFailed() ? 0 : backupCfg().keep });
     settingSet("backupLast", JSON.stringify({ at: Date.now(), ok: !r.error, trigger,
       ...(r.error ? { error: r.error } : { file: r.file, bytes: r.bytes, seconds: r.seconds, removed: r.removed }) }));
     if (r.error) {
@@ -3644,7 +3650,7 @@ function runBackup(trigger = "manual") {
 const backupStatus = () => {
   const cfg = backupCfg(), list = dbBackupList(), newestAt = list[0]?.at || null;
   return { ...cfg, running: backupState.running, last: backupLast(), count: list.length, newestAt, bytes: list.reduce((a, b) => a + b.bytes, 0),
-    backups: list.slice(0, 10), nextAt: cfg.enabled ? (newestAt || Date.now()) + cfg.everyHours * 3_600_000 : null,
+    backups: list.slice(0, 10), nextAt: cfg.enabled ? nextDue({ now: Date.now(), lastAt: newestAt, everyHours: cfg.everyHours, atHour: nightHour }) : null,
     overdue: Boolean(persistent && cfg.enabled && (!newestAt || Date.now() - newestAt > (cfg.everyHours + 24) * 3_600_000)) };
 };
 app.get("/api/admin/backup", (_req, res) => res.json(backupStatus()));
@@ -3658,17 +3664,18 @@ app.post("/api/admin/backup-schedule", (req, res) => {
   settingSet("backupSchedule", JSON.stringify(cfg));
   res.json(backupStatus());
 });
-// sweep every 10 minutes; never during a bulk import (both are heavy on the disk)
-setInterval(() => {
-  try {
-    const cfg = backupCfg();
-    if (!persistent || !cfg.enabled || backupState.running || bulkJob.running) return;
-    const newest = dbBackupList()[0]?.at || 0, lastTry = backupLast()?.at || 0;
-    if (Date.now() - newest < cfg.everyHours * 3_600_000) return;
-    if (Date.now() - lastTry < 3_600_000) return; // a failed attempt is retried hourly, not every sweep
-    runBackup("schedule");
-  } catch (e) { console.warn("[backup-schedule]", e.message); }
-}, 600_000).unref();
+// Run from the upkeep sweep, after the nightly integrity check. A backup taken daily or less often
+// waits for the night: the app stands still for the ~15 seconds it takes.
+function backupDue() {
+  const cfg = backupCfg();
+  if (!persistent || !cfg.enabled || backupState.running || bulkJob.running) return false;
+  const last = backupLast();
+  if (last && !last.ok && Date.now() - last.at < 3_600_000) return false; // a failed attempt is retried hourly, not every sweep
+  return jobDue({ now: Date.now(), lastAt: dbBackupList()[0]?.at || 0, everyHours: cfg.everyHours, atHour: nightHour, hourNow: hourAt() });
+}
+// ---- integrity check, test restore, email (server/upkeep.js) ----
+const upkeep = registerUpkeep(app, { dataDir: DATA_DIR, persistent, db: rawDb, settingGet, settingSet, alertAdd, rehearsal: REHEARSAL,
+  backup: { list: dbBackupList, due: backupDue, run: runBackup }, busy: () => bulkJob.running || backupState.running });
 
 // ---- admin: clear cache ----
 app.post("/api/admin/clear-cache", (_req, res) => {
@@ -3700,6 +3707,7 @@ app.get("/api/admin/status", (_req, res) => {
     districts: { files: districtFiles },
     storage: dbStorageStats(),
     backup: backupStatus(),
+    upkeep: upkeep.status(),
     fecGateway: { ...fecStats, inflight: fecInflight.size, blockedForSec: Math.max(0, Math.ceil((fecBlockedUntil - Date.now()) / 1000)) },
   });
 });
@@ -4746,8 +4754,10 @@ try {
       ref: `exit:${last.at}` }]);
   }
 } catch { /* no exits.log: the server has never ended unexpectedly */ }
-setTimeout(() => tnBackfillResume(true), 45_000).unref();
-setInterval(() => tnBackfillResume(false), 600_000).unref();
+if (!REHEARSAL) {
+  setTimeout(() => tnBackfillResume(true), 45_000).unref();
+  setInterval(() => tnBackfillResume(false), 600_000).unref();
+}
 let tnCovMemo = { at: 0, v: null }; // the count walks every stored state row; polled every few seconds while a run is on
 const tnLedgerCoverageMemo = () => { if (!tnCovMemo.v || Date.now() - tnCovMemo.at > 30_000) tnCovMemo = { at: Date.now(), v: tnLedgerCoverage() }; return tnCovMemo.v; };
 app.get("/api/tn/backfill", (_req, res) => {
@@ -4833,7 +4843,7 @@ async function runTnAuto(trigger = "manual") {
     return last;
   } finally { tnAuto.running = false; }
 }
-setInterval(() => {
+if (!REHEARSAL) setInterval(() => {
   const cfg = tnAutoCfg();
   if (!cfg.enabled || tnAuto.running) return;
   const lastAt = tnAutoLast()?.at || 0;
@@ -4905,7 +4915,7 @@ function runDataRepairs() {
     } catch (e) { console.warn("[repair] local filings:", e.message); }
   }
 }
-try { runDataRepairs(); } catch (e) { console.warn("[repair]", e.message); }
+if (!REHEARSAL) try { runDataRepairs(); } catch (e) { console.warn("[repair]", e.message); }
 
 const server = app.listen(PORT, () => {
   console.log(`FEC Terminal v4 on :${PORT} | FEC key: ${FEC_API_KEY === "DEMO_KEY" ? "DEMO_KEY" : "custom"} | Ollama: ${OLLAMA_URL} (${getModel()}) | cache: ${persistent ? "sqlite" : "memory"}`);
@@ -4916,6 +4926,7 @@ const server = app.listen(PORT, () => {
 for (const sig of ["SIGTERM", "SIGINT"]) {
   process.on(sig, () => {
     console.log(`${sig} received, shutting down`);
+    try { upkeep.markCleanStop(); } catch { /* shutting down anyway */ }
     try { const job = tnBackfillJob(); if (job.wanted && job.at) settingSet("tnBackfillJob", JSON.stringify({ ...job, at: null, atName: null })); } catch { /* shutting down anyway */ }
     server.close(() => process.exit(0));
     setTimeout(() => process.exit(1), 8000).unref();

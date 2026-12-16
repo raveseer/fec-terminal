@@ -1494,7 +1494,7 @@ export function dbBackup({ keep = 0 } = {}) {
       if (Object.values(qc || {})[0] !== "ok") problem = `integrity check: ${Object.values(qc || {})[0]}`;
       const tables = (h) => h.prepare("SELECT COUNT(*) n FROM sqlite_master WHERE type = 'table'").get().n;
       if (!problem && tables(copy) !== tables(db)) problem = "the copy has a different number of tables";
-      for (const t of ["settings", "local_item", "tn_report_detail"]) {
+      for (const t of ["settings", "local_item", "tn_report_detail", "contributions"]) {
         if (problem) break;
         try {
           const live = db.prepare(`SELECT COUNT(*) n FROM ${t}`).get().n, got = copy.prepare(`SELECT COUNT(*) n FROM ${t}`).get().n;

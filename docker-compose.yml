@@ -21,6 +21,14 @@ services:
       - OLLAMA_TIMEOUT_MS=${OLLAMA_TIMEOUT_MS:-600000}
       # FEC /elections/ (Senate especially) is slow — 60s default
       - FEC_FETCH_TIMEOUT_MS=${FEC_FETCH_TIMEOUT_MS:-60000}
+      # Email when the app stops unexpectedly or a backup/check fails (blank = off). Same names as the
+      # other apps; see .env.example
+      - SMTP_USER=${SMTP_USER:-}
+      - SMTP_PASSWORD=${SMTP_PASSWORD:-}
+      - ALERT_EMAIL_TO=${ALERT_EMAIL_TO:-}
+      - ALERT_EMAIL_FROM=${ALERT_EMAIL_FROM:-}
+      - SMTP_HOST=${SMTP_HOST:-}
+      - SMTP_PORT=${SMTP_PORT:-}
     volumes:
       # persists the sqlite cache + settings (model choice) across rebuilds
       - ./data:/app/data

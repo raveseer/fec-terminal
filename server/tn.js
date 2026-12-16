@@ -75,8 +75,12 @@ function polite(fn) {
 // Hard cap per TREF request — without it one stalled socket blocks the entire
 // single-flight `polite` chain forever.
 const TN_FETCH_TIMEOUT_MS = Number(process.env.TN_FETCH_TIMEOUT_MS || 30000);
+// A filed report comes as one page, however long. The site took between 19 seconds and more than 32
+// to send one with 34,114 contributions, so at 30 seconds it failed most times and the account was
+// left $956,587 short. Everything else is small and keeps the shorter limit.
+const TN_REPORT_TIMEOUT_MS = Number(process.env.TN_REPORT_TIMEOUT_MS || 180000);
 
-async function tnFetch(path, { method = "GET", cookie = "", body = null, referer = "" } = {}) {
+async function tnFetch(path, { method = "GET", cookie = "", body = null, referer = "", timeout = TN_FETCH_TIMEOUT_MS } = {}) {
   const headers = {
     "user-agent": UA,
     accept: "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -85,14 +89,14 @@ async function tnFetch(path, { method = "GET", cookie = "", body = null, referer
   if (cookie) headers.cookie = cookie;
   if (referer) headers.referer = referer;
   if (body) headers["content-type"] = "application/x-www-form-urlencoded";
-  let res;
+  let res, buf;
   try {
-    res = await fetch(`${TN_BASE}${path}`, { method, headers, body, redirect: "manual", signal: AbortSignal.timeout(TN_FETCH_TIMEOUT_MS) });
+    res = await fetch(`${TN_BASE}${path}`, { method, headers, body, redirect: "manual", signal: AbortSignal.timeout(timeout) });
+    buf = Buffer.from(await res.arrayBuffer()); // a long page can run out of time here, after it has started
   } catch (e) {
-    if (e.name === "TimeoutError" || e.name === "AbortError") throw new Error(`TREF request timed out after ${TN_FETCH_TIMEOUT_MS}ms (${path})`);
+    if (e.name === "TimeoutError" || e.name === "AbortError") throw new Error(`TREF request timed out after ${Math.round(timeout / 1000)} seconds (${path.split("?")[0]})`);
     throw e;
   }
-  const buf = Buffer.from(await res.arrayBuffer());
   return {
     status: res.status,
     location: res.headers.get("location"),
@@ -405,9 +409,9 @@ export async function fetchReportDetail(reportId) {
     // report_full needs a warm session (its entity context comes from URL params, not session state).
     // Try /search/pub/ first (confirmed URL pattern from TREF UI), fall back to /public/
     const attempt = async (s) => {
-      let pg = await s.step(`/search/pub/report_full.htm?reportId=${encodeURIComponent(reportId)}`, { referer: `${TN_BASE}/public/replist.htm` });
+      let pg = await s.step(`/search/pub/report_full.htm?reportId=${encodeURIComponent(reportId)}`, { referer: `${TN_BASE}/public/replist.htm`, timeout: TN_REPORT_TIMEOUT_MS });
       if (pg.status !== 200 || looksLikeTnHome(pg.text)) {
-        pg = await s.step(`/public/report_full.htm?reportId=${encodeURIComponent(reportId)}`, { referer: `${TN_BASE}/public/replist.htm` });
+        pg = await s.step(`/public/report_full.htm?reportId=${encodeURIComponent(reportId)}`, { referer: `${TN_BASE}/public/replist.htm`, timeout: TN_REPORT_TIMEOUT_MS });
       }
       return pg;
     };

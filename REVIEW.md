@@ -386,6 +386,19 @@ filed-report load that resumes after a restart, retries hourly when the state si
 account aside after two crashes on it, and treats "no report table" as an empty account once the
 next account reads properly.
 
+**Built (2026-12-16): reliability** (`server/upkeep.js`, `server/verify.js`, `server/mail.js`).
+Nightly full integrity check of the live file, weekly test restore, email for `system` alerts, a
+"cut off" alert when the last run never shut down, and 180 seconds instead of 30 for a filed report.
+- Justin Jones's account stayed incomplete because one report (110318, Early Mid-Year Supplemental
+  2023) has 34,114 contributions, $956,587, and the state site took between 19 and more than 32
+  seconds to send it. It was the only account of 704 that failed.
+- Tried on a copy: with one damaged index page the app still answered and a new backup passed its
+  own check, and only the check of the live file noticed. Hence the live file is what is checked.
+- `fs.copyFile` spins for ever, on a full core, when the source is shorter than the size the
+  container has cached; the test restore copies through a stream instead and compares sizes.
+- The test restore starts the real server with `RESTORE_TEST=1`. Any new background timer must be
+  skipped when that is set, or a rehearsal would do live work from a copy.
+
 **Built.** Scheduled, checked backups with retention; startup repair of the cache table; one-time
 repairs that run only after a backup (state rows re-derived, unlisted committees attached, repeats
 marked); Directory → Load filed reports; background PDF reading with hours, a since-date and a
@@ -398,5 +411,5 @@ a loan when the identical loan is on an earlier report. A machine-read loan whos
 counted from an earlier report is held for review rather than counted. Nothing a person ruled on
 is changed.
 
-**Not built.** Off-machine copies of the backups; delivery of alerts outside the app; alerts for
+**Not built.** Off-machine copies of the backups; email for ordinary alerts (gifts, filings); alerts for
 new lobbying registrations, contracts or incentives; the remaining open asks in section 9.

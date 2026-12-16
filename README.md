@@ -191,8 +191,13 @@ If the header shows "ollama offline":
 | `DATA_DIR` | `./data` | SQLite cache + settings location |
 | `BACKUP_EVERY_HOURS` | `24` | Hours between automatic database backups; `0` turns the schedule off |
 | `BACKUP_KEEP` | `3` | How many backups to keep in `DATA_DIR/backups` |
+| `UPKEEP_HOUR` | `3` | Hour of the night (`LOCAL_TZ`) for the database check, the backup and the weekly test restore |
+| `SMTP_USER`, `SMTP_PASSWORD` | — | Account and app password that alert emails are sent from; blank = no email |
+| `ALERT_EMAIL_TO`, `ALERT_EMAIL_FROM` | `SMTP_USER` | Who gets alert emails (comma separated), and the sender shown |
+| `SMTP_HOST`, `SMTP_PORT` | `smtp.gmail.com`, `465` | Mail server; 465 = TLS, any other port = STARTTLS |
+| `TN_REPORT_TIMEOUT_MS` | `180000` | How long to wait for one filed state report (the largest take over half a minute) |
 | `SQLITE_MMAP_MB` | `0` | Memory-mapped reads for SQLite. Off by default: unsafe on a Docker bind mount while the bulk importer writes |
-| `LOCAL_TZ` | `America/New_York` | Time zone for the PDF reader's reading hours |
+| `LOCAL_TZ` | `America/New_York` | Time zone for the PDF reader's reading hours and the night jobs |
 | `LOCAL_OCR_THINK` | off | `1` lets "thinking" models reason before reading a page (about three times slower, same readings in testing) |
 | `FEC_FETCH_TIMEOUT_MS` | `20000` | Upstream FEC request timeout |
 
@@ -218,16 +223,31 @@ exists:
 Admin shows cache hit rate, stale-fallback rows, reclaimable space, and has **Compact DB**
 (VACUUM). `npm test` runs the storage/search tests against a throwaway database.
 
-**Backups.** A snapshot of the whole database is written to `DATA_DIR/backups` every 24 hours
-(and by Admin → Backup DB). Each one is taken inside a single read transaction, opened and
+**Backups.** A snapshot of the whole database is written to `DATA_DIR/backups` every night at 3 am
+(and by Admin → Backup DB); a missed night is made up once it is twelve hours late. Each one is taken inside a single read transaction, opened and
 integrity-checked before it is kept, and the newest three are retained; a failed backup raises an
 alert under the bell. The folder is on the same disk as the database — copy it elsewhere as well.
 One-time data repairs at startup never run without a backup from the last two days.
 
+**Nightly check and test restore.** Before the nightly backup a separate process reads every table
+and index of the live database (about 45 seconds; the app keeps answering). The live file is checked
+and not the backup, because a backup is written afresh and would hide a damaged index. While a check
+fails, no older backup is deleted. Once a week the newest backup is copied aside, the app is started
+on the copy with its background work switched off, every record count and dollar total is compared,
+and the copy is deleted (about 12 seconds). Admin shows both results and can run either at once.
+
+**Email.** With `SMTP_USER` and `SMTP_PASSWORD` set, trouble with the app itself is emailed: an
+unexpected stop, a failed backup, a failed database check or a failed test restore. The first goes
+out within a minute; after that they are gathered, at most one email every 15 minutes, and one that
+cannot be sent is tried again. Ordinary alerts (new gifts, filings) stay in the app. Admin → **Send a
+test email** tries the settings. An app that is down cannot send email: have something outside it,
+such as Uptime Kuma, watch `/api/health`.
+
 **Unexpected stops.** The server runs under a small parent process (`server/run.js`). If the server
 ends without being asked to, the parent writes the reason (a signal such as `SIGSEGV`, or an exit
 code) to the container log and to `DATA_DIR/exits.log`, Docker restarts it, and the alert feed gets
-a "stopped unexpectedly" entry. A filed-report load that was running carries on by itself.
+a "stopped unexpectedly" entry. If the container itself was ended with no chance to shut down (a
+power cut, a Mac restart), the entry says it was cut off, and when it was last seen. A filed-report load that was running carries on by itself.
 
 All of it lives in SQLite at `DATA_DIR/fec-terminal.db`. The cache and the model
 setting survive container rebuilds via the `./data` volume mount. Wikipedia entries live 7 days,
@@ -278,6 +298,7 @@ the initial default).
 - `GET /api/tn/backfill`, `POST /api/tn/backfill/start|stop` — load every account's filed reports
 - `POST /api/tn/local/reader/auto` — background reading: `{enabled, since, fromHour, toHour, includeEfiled, subs}`
 - `GET|POST /api/admin/backup`, `POST /api/admin/backup-schedule` (`{enabled, everyHours, keep}`)
+- `GET /api/admin/upkeep`, `POST /api/admin/upkeep/run` (`{job: "integrity" | "restore"}`), `POST /api/admin/mail/test`
 - `/api/tn/federal/races?cycle=` — FEC totals for every TN federal candidate, grouped by race
 - `/api/tn/federal/spending/geo|summary|awards?fy=&county=&district=&group=&q=` — USAspending
 - `/api/health`, `/api/ollama/health` — Homepage-widget friendly
