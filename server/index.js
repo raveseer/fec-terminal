@@ -2839,7 +2839,7 @@ function parseTnContributor(c) {
 // report is read AND by the one-time repair of rows stored before these fields were parsed
 // (tnLedgerRederive) — bump TN_LEDGER_ROW_V whenever this changes so stored rows are re-derived.
 const TN_LEDGER_ROW_V = 1;
-const LOCAL_REPAIR_V = 1; // stored local rows: unlisted committees attached to a filer, repeated rows marked
+const LOCAL_REPAIR_V = 2; // stored local rows: unlisted committees attached to a filer, repeated rows marked (1); rows two readings agree on counted without a page total, reports with a lost page read again (2)
 function deriveTnContributor(c) {
   const who = parseTnContributor(c);
   const state = who.state || "TN";
@@ -4911,7 +4911,7 @@ function runDataRepairs() {
       const r = local.repairStored();
       settingSet("localRepairV", String(LOCAL_REPAIR_V));
       settingSet("localRepair", JSON.stringify({ at: Date.now(), ...r }));
-      console.log(`[repair] local filings: ${r.rowsAttached.toLocaleString()} rows attached to a filer (${r.standIns} unlisted committees added); marked as repeats: ${r.amended} rows restated in amended reports, ${r.loans} loans listed again; carried loans: ${r.loansReleased} released from review, ${r.loansHeld || 0} held as a probable second listing`);
+      console.log(`[repair] local filings: ${r.rowsAttached.toLocaleString()} rows attached to a filer (${r.standIns} unlisted committees added); marked as repeats: ${r.amended} rows restated in amended reports, ${r.loans} loans listed again; carried loans: ${r.loansReleased} released from review, ${r.loansHeld || 0} held as a probable second listing; confirmed twice on a page without a total: ${r.confirmed.toLocaleString()} now counted, ${r.confirmedOver} held because they exceed the report's own figure; ${r.reread} reports with a lost page queued again`);
     } catch (e) { console.warn("[repair] local filings:", e.message); }
   }
 }

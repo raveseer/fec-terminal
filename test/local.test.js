@@ -4,11 +4,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { csvRows, excelDate } from "../server/xlsx.js";
-import { textHasAmount, textHasName, namesAgree, checkRows, checkTotals, repairTotals, pageType, inReadingHours } from "../server/localread.js";
+import { textHasAmount, textHasName, namesAgree, checkRows, checkTotals, repairTotals, pageType, inReadingHours, holdOverReport, NO_TOTAL } from "../server/localread.js";
 
 // tnstate.js opens the database when it loads: give it a throwaway folder first.
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "fec-test-"));
 const { parseBillVotes } = await import("../server/tnstate.js");
+const { queueDates, registerLocal } = await import("../server/local.js");
+const { rawDb, settingSet } = await import("../server/db.js");
 
 test("amount confirmation is literal and does not accept a near miss", () => {
   const t = "Amount of Contribution: $1,800.0\n 0   Date 4/17/2024   $250.00  $1,800.75";
@@ -47,7 +49,11 @@ test("scanned page: only two agreeing readers plus a matching total pass", () =>
   const agree = checkRows(a, { scanned: true, text: "", second: [{ name: "Mary Jones", amount: 500 }, { name: "ACME PAVING", amount: 1000 }], pageTotal: 1500 });
   assert.deepEqual(agree.rows.map((r) => r.review), ["ok", "ok"]);
   const noTotal = checkRows(a, { scanned: true, text: "", second: [{ name: "Mary Jones", amount: 500 }, { name: "ACME PAVING", amount: 1000 }], pageTotal: null });
-  assert.ok(noTotal.rows.every((r) => r.review === "pending"), "no running total to check → a person looks");
+  assert.ok(noTotal.rows.every((r) => r.review === "ok" && r.flags.includes(NO_TOTAL)), "no running total on the page: two agreeing readings are enough, and the row says so");
+  const noTotalAlone = checkRows(a, { scanned: true, text: "", second: [{ name: "Mary Jones", amount: 500 }], pageTotal: null });
+  assert.deepEqual(noTotalAlone.rows.map((r) => r.review), ["ok", "pending"], "a row only one reader saw still waits for a person");
+  const noDate = checkRows([{ ...a[0], date: null }], { scanned: true, text: "", second: [{ name: "Mary Jones", amount: 500 }], pageTotal: null });
+  assert.equal(noDate.rows[0].review, "pending", "any other doubt still holds it");
   const differ = checkRows(a, { scanned: true, text: "", second: [{ name: "Mary Jones", amount: 800 }, { name: "ACME PAVING", amount: 1000 }, { name: "EXTRA ROW", amount: 75 }], pageTotal: 1500 });
   assert.equal(differ.rows[0].review, "pending");
   assert.ok(differ.rows[0].flags.includes("amount_not_confirmed"));
@@ -112,4 +118,77 @@ test("a loan dated before the reporting period is not held for review; a gift is
   assert.ok(gift.flags.includes("date_outside_period"));
   const late = checkRows([{ kind: "loan", name: "STOREY, RICK", amount: 14000, date: "2022-06-01" }], { ...period, text: text + " 06/01/2022" }).rows[0];
   assert.ok(late.flags.includes("date_outside_period"), "a loan dated after the period is still out of place");
+});
+
+test("rows counted without a page total may not exceed what the report states", () => {
+  const row = (kind, amount, flags = [NO_TOTAL], review = "ok") => ({ kind, amount, flags, review });
+  const fits = [row("contribution", 600), row("contribution", 300, [])];
+  assert.equal(holdOverReport(fits, { receipts: 1000, disbursements: 50 }).length, 0, "a report that comes up short is missing rows, not wrong ones");
+  const over = [row("expenditure", 900), row("expenditure", 400, []), row("contribution", 10)];
+  assert.equal(holdOverReport(over, { receipts: 1000, disbursements: 1000 }).length, 1);
+  assert.deepEqual(over.map((r) => r.review), ["pending", "ok", "ok"], "only the side that is over, and only rows without a page total");
+  assert.ok(over[0].flags.includes("more_than_report_total"));
+  assert.equal(holdOverReport([row("expenditure", 900)], null).length, 0, "no stated figure: nothing to compare with");
+});
+
+test("queue dates: followed first, each county done when its last report is", () => {
+  const now = Date.UTC(2026, 11, 16), day = 86_400_000;
+  const q = [{ sub: "b", filer_id: "F1", followed: true }, { sub: "a", filer_id: "X" }, { sub: "b", filer_id: "Y" }, { sub: "a", filer_id: "Z" }];
+  const d = queueDates(q, 2, now);
+  assert.equal(d.followed, now + day / 2);
+  assert.equal(d.filers.F1, now + day / 2);
+  assert.equal(d.subs.b, now + 1.5 * day);
+  assert.equal(d.all, now + 2 * day);
+  assert.equal(queueDates(q, null, now).all, null, "no pace known: no date");
+});
+
+// the routes themselves, on a throwaway database, with a stand-in for express
+test("following a candidate or a race changes the reading order and the filer list", async () => {
+  const routes = {};
+  const app = new Proxy({}, { get: (_t, m) => (p, ...h) => { routes[`${m} ${p}`] = h[h.length - 1]; } });
+  const local = registerLocal(app);
+  const call = async (route, req = {}) => { let out, code = 200; const res = { status: (c) => { code = c; return res; }, json: (x) => { out = x; return res; } }; await routes[route]({ query: {}, params: {}, body: {}, ...req }, res); return { code, ...out }; };
+  const db = rawDb(), now = Date.now();
+  const filer = db.prepare("INSERT INTO local_filer (filer_id, sub, county, first, last, display, office, status, norm, first_seen, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'Active', ?, ?, ?)");
+  const doc = db.prepare("INSERT INTO local_doc (doc_id, filer_id, sub, name, kind, submitted, efiled, extract_status, first_seen, extracted_at, totals, flags) VALUES (?, ?, ?, ?, 'cfd', ?, 0, ?, ?, ?, ?, ?)");
+  for (const [id, sub, first, last, office] of [["F1", "knoxcountytn", "Ann", "Lee", "Mayor"], ["F2", "knoxcountytn", "Bob", "Ray", "MAYOR "], ["F3", "shelbycountytn", "Cal", "Orr", "Sheriff"], ["F4", "washingtoncountytn", "Dee", "Fox", "Clerk"]])
+    filer.run(id, sub, sub, first, last, `${last}, ${first}`, office, `${last} ${first}`.toUpperCase(), now, now);
+  doc.run("D1", "F1", "knoxcountytn", "old", "2019-01-01", "none", now, null, null, null);
+  doc.run("D2", "F2", "knoxcountytn", "older", "2018-01-01", "none", now, null, null, null);
+  doc.run("D3", "F3", "shelbycountytn", "new", "2026-10-01", "none", now, null, null, null);
+  doc.run("D4", "F4", "washingtoncountytn", "home", "2020-01-01", "none", now, null, null, null);
+  const order = async () => (await call("get /api/tn/local/sources")).progress;
+  let p = await order();
+  assert.deepEqual([p.waiting, p.followedWaiting, p.follows.length], [4, 0, 0]);
+
+  assert.equal((await call("post /api/tn/local/follow", { body: { filerId: "nobody" } })).code, 404);
+  assert.equal((await call("post /api/tn/local/follow", { body: { sub: "knoxcountytn", office: "Coroner" } })).code, 404);
+  const race = await call("post /api/tn/local/follow", { body: { sub: "knoxcountytn", office: "Mayor" } });
+  assert.equal(race.follows[0].accounts, 2, "the office is matched whatever its capitals and spaces");
+  p = await order();
+  assert.equal(p.followedWaiting, 2);
+  assert.equal((await call("get /api/tn/local/filers", { query: { followed: "1" } })).filers.length, 2);
+
+  // a date limit on the background reader does not cut off someone who is followed
+  settingSet("localReaderAuto", JSON.stringify({ enabled: false, since: "2026-01-01" }));
+  await call("post /api/tn/local/follow", { body: { filerId: "F4" } });
+  p = await order();
+  assert.equal(p.waiting, 4, "D3 by date; D1, D2 and D4 because they are followed");
+  assert.deepEqual(p.follows.map((f) => [f.kind, f.waiting]), [["race", 2], ["filer", 1]]);
+  await call("post /api/tn/local/follow", { body: { sub: "knoxcountytn", office: "Mayor", on: false } });
+  p = await order();
+  assert.deepEqual([p.waiting, p.followedWaiting], [2, 1]);
+
+  // the stored rows: counted when only the page total is missing, held when the report says less
+  const item = db.prepare("INSERT INTO local_item (doc_id, sub, filer_id, kind, name, norm, date, amount, source, flags, review) VALUES (?, 'shelbycountytn', 'F3', ?, ?, ?, '2026-09-01', ?, 'ocr', ?, 'pending')");
+  doc.run("D5", "F3", "shelbycountytn", "read", "2026-09-01", "done", now, now, JSON.stringify({ receipts: 500, disbursements: 100 }), '["page 2: fetch failed"]');
+  item.run("D5", "contribution", "A", "A", 200, JSON.stringify([NO_TOTAL]));
+  item.run("D5", "contribution", "B", "B", 50, JSON.stringify([NO_TOTAL, "no_date"]));
+  item.run("D5", "expenditure", "C", "C", 900, JSON.stringify([NO_TOTAL]));
+  const r = local.repairStored();
+  assert.deepEqual([r.confirmed, r.confirmedOver, r.reread], [1, 1, 1]);
+  assert.deepEqual(db.prepare("SELECT name, review FROM local_item WHERE doc_id = 'D5' ORDER BY name").all().map((x) => `${x.name} ${x.review}`), ["A ok", "B pending", "C pending"]);
+  assert.equal(local.repairStored().confirmed, 0, "a second run finds nothing left to do");
+  const f3 = await call("get /api/tn/local/filer/:id", { params: { id: "F3" } });
+  assert.deepEqual([f3.totals.raised, f3.totals.noTotal, f3.totals.noTotalAmt], [200, 1, 200]);
 });

@@ -9,7 +9,7 @@ const inputStyle = { background: "var(--ink)", color: "var(--bone)", border: "1p
 
 // Background reading: once switched on the reader works through every waiting report, resumes by
 // itself after a restart, and can be kept to certain hours (the models share this machine).
-function AutoReader({ r, reload, onErr }) {
+function AutoReader({ r, p, reload, onErr }) {
   const [draft, setDraft] = useState(null);
   const v = draft || r.autoCfg || {};
   const save = async (patch) => {
@@ -32,7 +32,8 @@ function AutoReader({ r, reload, onErr }) {
         <label style={{ color: "var(--muted)" }}><input type="checkbox" checked={!!v.includeEfiled} onChange={(e) => save({ includeEfiled: e.target.checked })} /> also reports filed online</label>
       </div>
       <div className="tx-note">
-        {fmtNum(r.waitingAuto ?? 0)} reports are waiting with these settings, in every county, your own counties first.
+        {fmtNum(r.waitingAuto ?? 0)} reports are waiting with these settings: followed candidates and races first (whatever their date), then your own counties, then the rest, newest first.
+        {p?.perDay ? <> Pace: about {fmtNum(p.perDay)} reports a day{p.doneAt ? <>, so everything is read <b>{doneBy(p.doneAt)}</b></> : ""}.</> : ""}
         {v.enabled
           ? (r.running ? " Reading now." : r.inHours ? " It starts within ten minutes and resumes by itself after a restart." : " Outside the reading hours now; it starts by itself when they begin.")
           : " Off: reports are only read when you start a batch above."}
@@ -84,10 +85,47 @@ const FLAG_TEXT = {
   no_date: "no date", date_outside_period: "date is outside the reporting period", not_in_portal_data: "not in the county's structured data",
   repeated_in_amended_report: "the same entry is in a later amended report, so this copy is not counted", loan_listed_in_earlier_report: "the same loan is listed on an earlier report, so this copy is not counted",
   same_amount_loan_on_earlier_report: "a loan of the same amount is already counted from an earlier report — probably the same loan listed again",
+  more_than_report_total: "with these rows the report would come to more than the total it states",
   document_total_mismatch: "report's itemized total does not match", entered_by_hand: "entered by hand",
 };
 const flagText = (f) => (f.startsWith("readers_disagree_on_name:") ? `second reader read the name as “${f.split(":").slice(1).join(":")}”` : FLAG_TEXT[f] || f.replace(/_/g, " "));
 const SRC = { portal: ["filed online", "var(--olive)"], "pdf-text": ["from PDF text", "var(--muted)"], ocr: ["OCR", "var(--warn)"], manual: ["entered by hand", "var(--brass)"] };
+// counted on two matching readings although the page prints no total to check against
+const NoTotalPill = ({ n }) => <span className="tx-pill" style={{ borderColor: "var(--warn)", color: "var(--warn)" }} title="Two readings agree on the name and the amount, but the page has no printed total to check them against.">{n > 1 ? `${n} without a page total` : "no page total"}</span>;
+const fmtDay = (t) => new Date(t).toLocaleDateString([], { month: "short", day: "numeric" });
+const doneBy = (t) => { const h = (t - Date.now()) / 3_600_000; return h < 1 ? "within the hour" : h < 36 ? `in about ${Math.round(h)} hours` : `about ${fmtDay(t)}`; };
+function FollowButton({ on, via, onToggle, children, title }) {
+  const [busy, setBusy] = useState(false);
+  const click = async () => { setBusy(true); try { await onToggle(!on); } finally { setBusy(false); } };
+  return <button className={`fec-btn ${on ? "" : "ghost"} sm`} aria-pressed={!!on} disabled={busy} onClick={click} title={title || "Followed accounts are read first, and you are alerted when they file"}>{on ? "★ " : "☆ "}{children || (on ? "Following" : "Follow")}{via ? ` (${via})` : ""}</button>;
+}
+// Who is followed, how far their reports are, and when they are done
+function Follows({ p, onChange }) {
+  if (!p) return null;
+  return (
+    <div className="tx-panel" style={{ padding: 0, overflow: "hidden" }}>
+      <div style={{ padding: "12px 16px" }}>
+        <h3 className="tx-h" style={{ margin: 0 }}>Followed — read first</h3>
+        <div className="tx-note" style={{ marginTop: 4 }}>
+          {p.follows.length === 0 ? "Nobody yet. Press ☆ Follow beside a candidate, or choose a county and an office under Candidates and committees and follow the whole race."
+            : p.followedWaiting ? <>{fmtNum(p.followedWaiting)} of their reports are still waiting{p.followedDoneAt ? <>, done {doneBy(p.followedDoneAt)}</> : ""}.</> : "All of their reports have been read."}
+        </div>
+      </div>
+      {p.follows.length > 0 && <div className="fec-table-wrap"><table className="fec-table">
+        <thead><tr><th>Candidate or race</th><th>County</th><th style={{ textAlign: "right" }}>Reports read</th><th style={{ textAlign: "right" }}>Waiting</th><th>Done</th><th></th></tr></thead>
+        <tbody>{p.follows.map((f) => (
+          <tr key={f.key}>
+            <td><span style={{ fontWeight: 500 }}>{f.name}</span>{f.kind === "race" && <span className="tx-pill" style={{ marginLeft: 6 }}>race · {f.accounts} account{f.accounts === 1 ? "" : "s"}</span>}<div className="sub">{f.kind === "race" ? "" : f.office}{f.kind === "watchlist" ? " · same name as a candidate on your federal or state watchlist" : ""}</div></td>
+            <td>{f.county}</td>
+            <td style={{ textAlign: "right" }}>{fmtNum(f.read)} of {fmtNum(f.reports)}</td>
+            <td style={{ textAlign: "right" }}>{f.waiting ? fmtNum(f.waiting) : ""}</td>
+            <td className="sub">{f.waiting ? (f.doneAt ? doneBy(f.doneAt) : "") : "read"}</td>
+            <td style={{ textAlign: "right" }}>{f.kind !== "watchlist" && <button className="tx-linkbtn" onClick={() => onChange(f.kind === "race" ? { sub: f.sub, office: f.office, on: false } : { filerId: f.filerId, on: false })}>Unfollow</button>}</td>
+          </tr>
+        ))}</tbody></table></div>}
+    </div>
+  );
+}
 const SrcPill = ({ s }) => <span className="tx-pill" style={{ borderColor: SRC[s]?.[1], color: SRC[s]?.[1] }}>{SRC[s]?.[0] || s}</span>;
 
 // =============================================================================================
@@ -205,14 +243,14 @@ function DocReview({ docId, onClose, onChanged }) {
                     <td style={{ whiteSpace: "nowrap" }}>{it.date || "—"}{it.page ? <div className="sub">p. {it.page}</div> : null}</td>
                     <td style={{ textAlign: "right", fontFamily: "var(--font-num)" }}>{new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(it.amount)}</td>
                     <td style={{ whiteSpace: "nowrap" }}>
-                      <SrcPill s={it.source} />
+                      <SrcPill s={it.source} /> {it.review === "ok" && it.flags.includes("no_page_total_to_check") && <NoTotalPill n={1} />}
                       {it.source !== "portal" && (
                         <div style={{ display: "flex", gap: 4, marginTop: 4, flexWrap: "wrap" }}>
                           {it.review === "pending" && <button className="fec-btn sm" disabled={busy} onClick={() => item(it.id, { action: "approve" })}>Correct</button>}
                           {it.review !== "rejected" && <button className="fec-btn ghost sm" disabled={busy} onClick={() => setEdit({ id: it.id, f: Object.fromEntries(["name", "date", "amount", "address", "city", "state", "zip", "employer", "occupation", "purpose"].map((k) => [k, it[k] ?? ""])) })}>Fix</button>}
                           {it.review !== "rejected" ? <button className="fec-btn ghost sm" disabled={busy} onClick={() => item(it.id, { action: "reject" })}>Not a row</button>
                             : <button className="fec-btn ghost sm" disabled={busy} onClick={() => item(it.id, { action: "reopen" })}>Restore</button>}
-                          {it.review !== "pending" && it.review !== "rejected" && <span className="sub" style={{ alignSelf: "center" }}>{it.review === "repeat" ? "listed in another report — counted once" : it.review === "ok" ? "passed every check" : it.review === "edited" ? "corrected by you" : "confirmed by you"}</span>}
+                          {it.review !== "pending" && it.review !== "rejected" && <span className="sub" style={{ alignSelf: "center" }}>{it.review === "repeat" ? "listed in another report — counted once" : it.review === "ok" ? (it.flags.includes("no_page_total_to_check") ? "two readings agree" : "passed every check") : it.review === "edited" ? "corrected by you" : "confirmed by you"}</span>}
                         </div>
                       )}
                     </td>
@@ -241,13 +279,14 @@ function DocReview({ docId, onClose, onChanged }) {
 // =============================================================================================
 //  One filer
 // =============================================================================================
-function FilerPage({ id, onClose, onOpenDoc, refreshKey }) {
+function FilerPage({ id, onClose, onOpenDoc, onFollow, refreshKey }) {
   const [d, setD] = useState(null); const [err, setErr] = useState(null); const [msg, setMsg] = useState(null);
   const load = useCallback(() => getJSON(`/api/tn/local/filer/${id}`).then(setD).catch((e) => setErr(e.message)), [id]);
   useEffect(() => { setD(null); setErr(null); setMsg(null); load(); }, [id, load, refreshKey]);
   if (err) return <div className="tx-panel"><div className="fec-error">{err}</div></div>;
   if (!d) return <div className="tx-panel"><span className="fec-spin">Loading</span></div>;
   const { filer, totals, coverage, docs, donors, payees } = d;
+  const follow = async (body) => { try { await post("/api/tn/local/follow", body); await load(); onFollow?.(); } catch (e) { setMsg(e.message); } };
   const readAll = async () => { try { const r = await post("/api/tn/local/reader/start", { filerId: filer.id, limit: 200 }); setMsg(r.running ? "The reader is busy with another job." : "Reading this filer’s reports — rows appear as each one finishes."); } catch (e) { setMsg(e.message); } };
   return (
     <>
@@ -256,6 +295,8 @@ function FilerPage({ id, onClose, onOpenDoc, refreshKey }) {
           <h3 style={{ margin: 0 }}>{filer.name} <span className="sub" style={{ fontFamily: "var(--font-ui)", fontWeight: 400 }}>· {filer.office || "office not listed"} · {filer.county} County · {filer.status || ""}</span></h3>
           <span style={{ display: "flex", gap: 8, alignItems: "center" }}>
             {filer.url && <a className="fec-extlink" href={filer.url} target="_blank" rel="noopener noreferrer">County portal ↗</a>}
+            <FollowButton on={d.follow.filer} onToggle={(on) => follow({ filerId: filer.id, on })} />
+            {filer.office && <FollowButton on={d.follow.race} onToggle={(on) => follow({ sub: filer.sub, office: filer.office, on })} title={`Every account for ${filer.office} in ${filer.county} County`}>{d.follow.race ? "Following this race" : "Follow this race"}</FollowButton>}
             <button className="fec-btn ghost sm" onClick={onClose}>Close</button>
           </span>
         </div>
@@ -270,7 +311,7 @@ function FilerPage({ id, onClose, onOpenDoc, refreshKey }) {
           {coverage.unread + coverage.structured - coverage.read > 0 && <button className="fec-btn ghost sm" onClick={readAll}>Read this filer’s reports</button>}
           {msg && <span>{msg}</span>}
         </div>
-        <div className="tx-note">Totals count only itemized rows that came from the county’s data, passed every check, or were confirmed by you. Unitemized small gifts are in each report’s receipts figure, not here.</div>
+        <div className="tx-note">Totals count only itemized rows that came from the county’s data, passed every check, or were confirmed by you.{totals.noTotal > 0 ? ` ${fmtNum(totals.noTotal)} of them (${fmtUSD(totals.noTotalAmt)}) are counted on two matching readings; their pages print no total to check against.` : ""} Unitemized small gifts are in each report’s receipts figure, not here.</div>
       </div>
       <div className="tx-cols">
         <div className="tx-panel" style={{ padding: 0, overflow: "hidden" }}>
@@ -281,7 +322,7 @@ function FilerPage({ id, onClose, onOpenDoc, refreshKey }) {
           <div className="fec-table-wrap" style={{ maxHeight: 520, overflowY: "auto" }}>
             <table className="fec-table"><tbody>
               {donors.length === 0 && <tr><td className="sub">No itemized contributions on file yet.</td></tr>}
-              {donors.map((x) => <tr key={x.norm}><td><div>{x.name} {x.machine > 0 && <span className="tx-pill" title="At least one of these rows was read from a PDF by machine">machine-read</span>}</div><div className="sub">{[[x.city, x.state].filter(Boolean).join(", "), x.employer].filter(Boolean).join(" · ")}</div></td>
+              {donors.map((x) => <tr key={x.norm}><td><div>{x.name} {x.machine > 0 && <span className="tx-pill" title="At least one of these rows was read from a PDF by machine">machine-read</span>} {x.noTotal > 0 && <NoTotalPill n={x.noTotal} />}</div><div className="sub">{[[x.city, x.state].filter(Boolean).join(", "), x.employer].filter(Boolean).join(" · ")}</div></td>
                 <td className="sub" style={{ whiteSpace: "nowrap" }}>{x.n} gift{x.n === 1 ? "" : "s"}<br />{x.last}</td><td style={{ textAlign: "right", fontFamily: "var(--font-num)", color: "var(--brass)" }}>{fmtUSD(x.total)}</td></tr>)}
             </tbody></table>
           </div>
@@ -326,7 +367,7 @@ function FilerPage({ id, onClose, onOpenDoc, refreshKey }) {
 export default function Local({ seed }) {
   const [view, setView] = useState("filers");
   const [src, setSrc] = useState(null); const [err, setErr] = useState(null);
-  const [sub, setSub] = useState(""); const [q, setQ] = useState(""); const [office, setOffice] = useState(""); const [active, setActive] = useState(false);
+  const [sub, setSub] = useState(""); const [q, setQ] = useState(""); const [office, setOffice] = useState(""); const [active, setActive] = useState(false); const [mine, setMine] = useState(false);
   const [list, setList] = useState(null); const [filerId, setFilerId] = useState(null); const [docId, setDocId] = useState(null);
   const [sq, setSq] = useState(""); const [skind, setSkind] = useState("in"); const [found, setFound] = useState(null);
   const [queue, setQueue] = useState(null); const [tick, setTick] = useState(0); const [limit, setLimit] = useState(25);
@@ -354,13 +395,16 @@ export default function Local({ seed }) {
       if (!x.sync.at && !x.sync.running) post("/api/tn/local/sync").then(loadSrc).catch(() => {}); // first visit: fetch every county once
     });
   }, [loadSrc]);
+  const [followTick, setFollowTick] = useState(0);
+  const followed = () => { setFollowTick((n) => n + 1); loadSrc(); };
+  const follow = async (body) => { try { await post("/api/tn/local/follow", body); setTick((n) => n + 1); followed(); } catch (e) { setErr(e.message); } };
   const busy = src?.sync.running || src?.reader.running;
   useEffect(() => { if (!busy) return undefined; const t = setInterval(() => { loadSrc(); setTick((n) => n + 1); }, 4000); return () => clearInterval(t); }, [busy, loadSrc]);
   useEffect(() => {
     let live = true;
-    const t = setTimeout(() => { getJSON(`/api/tn/local/filers?${new URLSearchParams({ sub, q, office, ...(active ? { active: "1" } : {}) })}`).then((x) => live && setList(x)).catch((e) => live && setErr(e.message)); }, 200);
+    const t = setTimeout(() => { getJSON(`/api/tn/local/filers?${new URLSearchParams({ sub, q, office, ...(active ? { active: "1" } : {}), ...(mine ? { followed: "1" } : {}) })}`).then((x) => live && setList(x)).catch((e) => live && setErr(e.message)); }, 200);
     return () => { live = false; clearTimeout(t); };
-  }, [sub, q, office, active, src?.sync.at, src?.sync.running]);
+  }, [sub, q, office, active, mine, followTick, src?.sync.at, src?.sync.running]);
   useEffect(() => { if (view !== "review") return; getJSON(`/api/tn/local/review?${new URLSearchParams(sub ? { sub } : {})}`).then(setQueue).catch((e) => setErr(e.message)); }, [view, sub, tick]);
   useEffect(() => {
     if (sq.trim().length < 2) { setFound(null); return undefined; }
@@ -401,22 +445,27 @@ export default function Local({ seed }) {
 
       {view === "filers" && !docId && (
         <>
-          {filerId && <FilerPage id={filerId} onClose={() => setFilerId(null)} onOpenDoc={openDoc} refreshKey={tick} />}
+          {filerId && <FilerPage id={filerId} onClose={() => setFilerId(null)} onOpenDoc={openDoc} onFollow={followed} refreshKey={tick} />}
           <div className="tx-panel" style={{ padding: 0, overflow: "hidden" }}>
             <div style={{ display: "flex", gap: 10, padding: "12px 16px", flexWrap: "wrap", alignItems: "center" }}>
               <input style={{ ...inputStyle, flex: 1, minWidth: 220, maxWidth: 420 }} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Name or office — e.g. sheriff, Jonesborough" aria-label="Search local filers" />
-              {list?.offices?.length > 0 && <select style={{ ...inputStyle, maxWidth: 260 }} value={office} onChange={(e) => setOffice(e.target.value)} aria-label="Office"><option value="">Every office</option>{list.offices.map((o) => <option key={o.office} value={o.office}>{o.office} ({o.n})</option>)}</select>}
+              {list?.offices?.length > 0 && <select style={{ ...inputStyle, maxWidth: 260 }} value={office} onChange={(e) => setOffice(e.target.value)} aria-label="Office"><option value="">Every office</option>{list.offices.map((o) => <option key={o.office} value={o.office}>{o.followed ? "★ " : ""}{o.office} ({o.n})</option>)}</select>}
+              {sub && office && (() => { const on = !!list?.offices?.find((o) => o.office === office)?.followed; return <FollowButton on={on} onToggle={(v) => follow({ sub, office, on: v })} title={`Every account for ${office} in this county`}>{on ? "Following this race" : "Follow this race"}</FollowButton>; })()}
+              {(list?.following > 0 || mine) && <label style={{ fontSize: 13, color: "var(--muted)", display: "flex", gap: 6, alignItems: "center" }}><input type="checkbox" checked={mine} onChange={(e) => { setMine(e.target.checked); if (e.target.checked) { setSub(""); setOffice(""); } }} /> Followed only ({list?.following ?? 0})</label>}
               <label style={{ fontSize: 13, color: "var(--muted)", display: "flex", gap: 6, alignItems: "center" }}><input type="checkbox" checked={active} onChange={(e) => setActive(e.target.checked)} /> Active accounts only</label>
               {list && <span className="sub">{fmtNum(list.total)} filer{list.total === 1 ? "" : "s"}{list.total > list.filers.length ? ` · showing ${list.filers.length}` : ""}</span>}
             </div>
             <div className="fec-table-wrap" style={{ maxHeight: 640, overflowY: "auto" }}>
               <table className="fec-table">
-                <thead><tr><th>Candidate or committee</th><th>Office</th><th>Latest filing</th><th style={{ textAlign: "right" }}>Itemized raised</th><th style={{ textAlign: "right" }}>Itemized spent</th></tr></thead>
+                <thead><tr><th aria-label="Follow"></th><th>Candidate or committee</th><th>Office</th><th>Latest filing</th><th style={{ textAlign: "right" }}>Itemized raised</th><th style={{ textAlign: "right" }}>Itemized spent</th></tr></thead>
                 <tbody>
-                  {!list && <tr><td colSpan={5}><span className="fec-spin">Loading</span></td></tr>}
-                  {list?.filers.length === 0 && <tr><td colSpan={5} className="sub">{src?.sync.running ? "Still fetching the counties." : "No filers match."}</td></tr>}
+                  {!list && <tr><td colSpan={6}><span className="fec-spin">Loading</span></td></tr>}
+                  {list?.filers.length === 0 && <tr><td colSpan={6} className="sub">{src?.sync.running ? "Still fetching the counties." : "No filers match."}</td></tr>}
                   {list?.filers.map((f) => (
                     <tr key={f.id}>
+                      <td style={{ width: 28, paddingRight: 0 }}><button className="tx-linkbtn" style={{ fontSize: 16, lineHeight: 1, textDecoration: "none", color: f.followed ? "var(--brass)" : "var(--muted)" }} aria-pressed={f.followed === "filer"}
+                        aria-label={f.followed === "filer" ? `Unfollow ${f.name}` : `Follow ${f.name}`} title={f.followed === "race" ? "Followed through the race" : f.followed === "watchlist" ? "Same name as a candidate on your federal or state watchlist" : f.followed ? "Following: read first" : "Follow: read first, alert on new filings"}
+                        onClick={() => follow({ filerId: f.id, on: f.followed !== "filer" })}>{f.followed ? "★" : "☆"}</button></td>
                       <td><button className="tx-linkbtn" style={{ color: "var(--bone)", fontWeight: 500 }} onClick={() => { setFilerId(f.id); window.scrollTo({ top: 0, behavior: "smooth" }); }}>{f.name}</button>
                         <div className="sub">{!sub && `${f.county} County · `}{f.status}{f.pending ? <span style={{ color: "var(--warn)" }}> · {f.pending} row{f.pending === 1 ? "" : "s"} to check</span> : ""}</div></td>
                       <td>{f.office}</td>
@@ -456,7 +505,7 @@ export default function Local({ seed }) {
                       <td>{x.filerId ? <button className="tx-linkbtn" onClick={() => { setFilerId(x.filerId); setView("filers"); window.scrollTo({ top: 0, behavior: "smooth" }); }}>{x.recipient}</button> : x.recipient}<div className="sub">{x.office} · {x.county} County</div></td>
                       <td style={{ whiteSpace: "nowrap" }}>{x.date || "—"}</td>
                       <td style={{ textAlign: "right", fontFamily: "var(--font-num)", color: "var(--brass)" }}>{fmtUSD(x.amount)}</td>
-                      <td><button className="tx-linkbtn" onClick={() => openDoc(x.docId)} title="Open the report this row came from"><SrcPill s={x.source} /></button></td>
+                      <td><button className="tx-linkbtn" onClick={() => openDoc(x.docId)} title="Open the report this row came from"><SrcPill s={x.source} /></button>{x.noTotal ? <> <NoTotalPill n={1} /></> : null}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -517,10 +566,11 @@ export default function Local({ seed }) {
                 </div>
                 <ReaderModels r={r} reload={loadSrc} onErr={setErr} />
                 {r.errors.length > 0 && <ul className="tx-note warn" style={{ paddingLeft: 18 }}>{r.errors.slice(-5).map((e, i) => <li key={i}>{e}</li>)}</ul>}
-                <AutoReader r={r} reload={loadSrc} onErr={setErr} />
+                <AutoReader r={r} p={src.progress} reload={loadSrc} onErr={setErr} />
               </>
             )}
           </div>
+          <Follows p={src.progress} onChange={follow} />
           <div className="tx-panel">
             <h3>A report from a county that is not online</h3>
             <form onSubmit={upload} style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "end" }}>
@@ -549,7 +599,7 @@ export default function Local({ seed }) {
                     <td>{!s.uploads && <input type="checkbox" aria-label={`Watch ${s.county} County`} checked={src.home.includes(s.sub)} onChange={(e) => post("/api/tn/local/home", { subs: e.target.checked ? [...src.home, s.sub] : src.home.filter((x) => x !== s.sub) }).then(loadSrc)} />}</td>
                     <td><button className="tx-linkbtn" style={{ color: "var(--bone)", fontWeight: 500 }} onClick={() => { setSub(s.sub); setView("filers"); }}>{s.uploads ? "Uploaded by you" : s.county}</button> {s.url && <a className="fec-extlink" href={s.url} target="_blank" rel="noopener noreferrer">portal ↗</a>}{s.error && <div style={{ color: "var(--warn)", fontSize: 12 }}>{s.error}</div>}</td>
                     <td style={{ textAlign: "right" }}>{fmtNum(s.filers)}</td><td style={{ textAlign: "right" }}>{fmtNum(s.docs)}</td><td style={{ textAlign: "right" }}>{fmtNum(s.contribs)}</td>
-                    <td style={{ textAlign: "right" }}>{fmtNum(s.paper)}</td><td style={{ textAlign: "right" }}>{fmtNum(s.read)}{s.failed ? <span style={{ color: "var(--warn)" }}> · {s.failed} failed</span> : ""}</td><td style={{ textAlign: "right" }}>{s.reviewDocs ? fmtNum(s.reviewDocs) : ""}</td>
+                    <td style={{ textAlign: "right" }}>{fmtNum(s.paper)}</td><td style={{ textAlign: "right" }}>{fmtNum(src.progress?.subs[s.sub]?.read ?? s.read)}{s.paper > 0 && src.progress?.subs[s.sub]?.waiting > 0 ? <div className="sub">{Math.floor((src.progress.subs[s.sub].read / src.progress.subs[s.sub].paper) * 100)}%{src.progress.subs[s.sub].doneAt ? ` · done ${doneBy(src.progress.subs[s.sub].doneAt)}` : ""}</div> : ""}{s.failed ? <span style={{ color: "var(--warn)" }}> · {s.failed} failed</span> : ""}</td><td style={{ textAlign: "right" }}>{s.reviewDocs ? fmtNum(s.reviewDocs) : ""}</td>
                     <td className="sub">{s.syncedAt ? timeAgo(s.syncedAt) : "not yet"}</td>
                   </tr>
                 ))}</tbody>

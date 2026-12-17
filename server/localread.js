@@ -7,9 +7,11 @@
 //   scanned — a photographed paper form, often handwritten. A vision model reads the image; a second
 //             model reads it again independently; Tesseract supplies a third reading of anything
 //             printed or typed.
-// A row is marked `ok` only when its amount and name are each confirmed by a second source AND the
-// form's own running total adds up. Anything else is `pending` for a person to check — the caller
-// keeps pending rows out of every total.
+// A row is marked `ok` when its amount and name are each confirmed by a second source AND the form's
+// own running total adds up. Where a page prints no total, the second source is enough (the owner's
+// decision, December 2026): the row counts, keeps the flag NO_TOTAL as a label, and is held after all
+// if it would put the report above its own stated receipts or disbursements. Anything else is
+// `pending` for a person to check — the caller keeps pending rows out of every total.
 //
 // Pure helpers (amount/name confirmation, checkRows, checkTotals) are exported for the tests.
 
@@ -156,6 +158,21 @@ function cleanRows(raw, kind, page) {
   return out;
 }
 
+export const NO_TOTAL = "no_page_total_to_check";
+// Rows counted without a page total must still fit the report: when the counted rows of one side come
+// to more than the receipts or disbursements the report states, those rows go back to review.
+// Changes `review` and `flags` in place; returns the rows it held.
+export function holdOverReport(rows, totals) {
+  const held = [];
+  for (const [kind, stated] of [["contribution", totals?.receipts], ["expenditure", totals?.disbursements]]) {
+    if (stated == null) continue;
+    const counted = rows.filter((r) => r.kind === kind && ["ok", "approved", "edited"].includes(r.review));
+    if (counted.reduce((a, r) => a + r.amount, 0) <= Number(stated) + 1) continue;
+    for (const r of counted) if (r.review === "ok" && r.flags.includes(NO_TOTAL)) { r.review = "pending"; r.flags = [...r.flags, "more_than_report_total"]; r.confidence = 0.5; held.push(r); }
+  }
+  return held;
+}
+
 // Decide each row's standing. `evidence` differs by page kind:
 //   text page:    { text }                      — the exact text layer
 //   scanned page: { text (tesseract), second }  — second = rows from the independent second reader (or null)
@@ -178,14 +195,15 @@ export function checkRows(rows, { scanned, text = "", second = null, prior = nul
       if (!nameOk) flags.push("name_not_in_text");
     }
     if (totalChecked && !totalOk) flags.push("page_total_mismatch");
-    if (scanned && !totalChecked) flags.push("no_page_total_to_check");
+    if (scanned && !totalChecked) flags.push(NO_TOTAL);
     if (!r.date) flags.push("no_date");
     // an outstanding loan is listed again on every later report under its original date, so only a
     // loan dated AFTER the period is out of place
     else if ((periodStart && r.date < periodStart && r.kind !== "loan") || (periodEnd && r.date > periodEnd)) flags.push("date_outside_period");
-    const blocking = flags.filter((f) => f !== "no_date" || scanned);
+    // a missing page total alone does not hold back a row that two readings agree on: it is a label
+    const blocking = flags.filter((f) => f !== NO_TOTAL && (f !== "no_date" || scanned));
     const review = blocking.length ? "pending" : "ok";
-    const confidence = review === "ok" ? (scanned ? 0.9 : 0.98) : Math.max(0.2, 0.7 - 0.15 * blocking.length);
+    const confidence = review === "ok" ? (flags.includes(NO_TOTAL) ? 0.8 : scanned ? 0.9 : 0.98) : Math.max(0.2, 0.7 - 0.15 * blocking.length);
     return { ...r, flags, review, confidence, source: scanned ? "ocr" : "pdf-text" };
   });
   const missed = pool.filter((p) => !p.used);
@@ -249,13 +267,73 @@ export async function modelCaps(model) {
 // option for one that does not. LOCAL_OCR_THINK=1 lets them think again.
 const THINK = /^(1|true|yes)$/i.test(process.env.LOCAL_OCR_THINK || "");
 
-async function ask(model, prompt, image = null) {
+// On crowded pages (30 entries and more) the model sometimes stops making sense partway through and
+// writes blank lines for ever. Ollama does not stop it: one such request had produced 33,728 tokens
+// when Node gave up waiting after five minutes ("fetch failed"), where a good answer is about 3,000.
+// The page was lost and its report stored as read. So the answer is read as it is written: a run of
+// blanks or an impossible length ends it at once, and the same page is asked again — the next try is
+// usually fine. If every try loops, the entries written before the loop are kept and the page says so.
+const BLANK_RUN = 300, MAX_ANSWER = 60_000, TRIES = 4;
+export async function ask(model, prompt, image = null) {
+  let best = "", dropped = 0;
+  for (let t = 1; t <= TRIES; t++) {
+    let content;
+    try { content = await askOnce(model, prompt, image); }
+    catch (e) {
+      if (e.partial != null) { if (e.partial.length > best.length) best = e.partial; continue; }
+      if (!/fetch failed|terminated|cut off|ECONN|socket|due to timeout/i.test(e.message)) throw e;
+      if (dropped++) throw Object.assign(e, { network: true }); // a dropped connection gets one more try
+      await new Promise((r) => setTimeout(r, 3000));
+      continue;
+    }
+    try { return JSON.parse(content); } catch { const m = content.match(/\{[\s\S]*\}/); if (m) { try { return JSON.parse(m[0]); } catch { /* fall through */ } } throw new Error(`${model} did not return JSON`); }
+  }
+  const end = best.lastIndexOf("}");
+  if (best.includes('"rows"') && end > best.indexOf('"rows"')) { try { return { ...JSON.parse(`${best.slice(0, end + 1)}]}`), unfinished: true }; } catch { /* nothing usable */ } }
+  throw new Error(`${model} did not finish this page in ${TRIES} tries`);
+}
+// Requests carry no keep_alive: how long a model stays loaded is the server's setting (OLLAMA_KEEP_ALIVE).
+// The two reading models do not fit in memory beside another program's large one, so Ollama has to
+// unload one first — and a request for the loaded model that carries keep_alive cancels that unload
+// (ollama/ollama issue 19182, open in December 2026). The loaded model then keeps answering while no
+// other one loads, for any program; it cost an hour on 2026-12-16 when the reader still sent "30m".
+// As a guard, when the model asked for has not begun to answer after a minute, the reader unloads its
+// own other model, which clears the jam. keep_alive: 0 means "unload when idle", so it does not cut
+// off an answer in progress. Only models this reader itself used are touched.
+const STALL_MS = Number(process.env.LOCAL_OCR_STALL_MS || 60_000);
+const ours = new Set();
+const release = (model) => fetch(`${OLLAMA_URL}/api/generate`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model, keep_alive: 0 }), signal: AbortSignal.timeout(20_000) }).then((r) => r.arrayBuffer()).catch(() => { /* asked again at the next interval */ });
+async function askOnce(model, prompt, image) {
+  ours.add(model);
+  const stalled = setInterval(() => { for (const m of ours) if (m !== model) { console.log(`[local read] ${model} has not started answering; unloading ${m}`); release(m); } }, STALL_MS);
+  try { return await askStream(model, prompt, image, () => clearInterval(stalled)); } finally { clearInterval(stalled); }
+}
+async function askStream(model, prompt, image, started) {
   const noThink = !THINK && (await modelCaps(model)).includes("thinking");
-  const body = { model, stream: false, ...(noThink ? { think: false } : {}), format: "json", keep_alive: "30m", options: { temperature: 0, num_ctx: 8192 }, messages: [{ role: "user", content: prompt, ...(image ? { images: [image.toString("base64")] } : {}) }] };
-  const r = await fetch(`${OLLAMA_URL}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.timeout(READ_TIMEOUT) });
+  const body = { model, stream: true, ...(noThink ? { think: false } : {}), format: "json", options: { temperature: 0, num_ctx: 8192 }, messages: [{ role: "user", content: prompt, ...(image ? { images: [image.toString("base64")] } : {}) }] };
+  const stop = new AbortController(); // ending the request also ends the generation
+  const r = await fetch(`${OLLAMA_URL}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.any([stop.signal, AbortSignal.timeout(READ_TIMEOUT)]) });
   if (!r.ok) throw new Error(`Ollama (${model}) answered HTTP ${r.status}: ${(await r.text()).slice(0, 160)}`);
-  const content = (await r.json())?.message?.content || "";
-  try { return JSON.parse(content); } catch { const m = content.match(/\{[\s\S]*\}/); if (m) { try { return JSON.parse(m[0]); } catch { /* fall through */ } } throw new Error(`${model} did not return JSON`); }
+  let content = "", rest = "", done = false, blanks = 0;
+  const decoder = new TextDecoder();
+  for await (const chunk of r.body) { // one JSON object per line
+    started();
+    rest += decoder.decode(chunk, { stream: true });
+    for (let i; (i = rest.indexOf("\n")) >= 0;) {
+      const line = rest.slice(0, i).trim();
+      rest = rest.slice(i + 1);
+      if (!line) continue;
+      const part = JSON.parse(line);
+      if (part.error) throw new Error(`Ollama (${model}): ${String(part.error).slice(0, 160)}`);
+      const piece = part.message?.content || "";
+      content += piece;
+      blanks = piece.trim() ? piece.length - piece.trimEnd().length : blanks + piece.length;
+      done = done || !!part.done;
+    }
+    if (blanks > BLANK_RUN || content.length > MAX_ANSWER) { stop.abort(); throw Object.assign(new Error(`${model} kept writing without finishing`), { partial: content.trimEnd() }); }
+  }
+  if (!done) throw new Error(`${model}: the answer was cut off`);
+  return content;
 }
 
 // ---------- one document ----------
@@ -289,16 +367,19 @@ export async function readDocument(file, { models, isStopped = () => false }) {
       work.push({ i, scanned: true, text: ocr, png, guess });
     }
   }
+  // A page lost to the connection says nothing about the report: the whole report goes back in the
+  // queue, rather than being stored as read with a hole in it.
+  const lost = (e, w) => { if (e.network) throw new Error(`The reading model did not answer (page ${w.i + 1}: ${e.message}).`); };
   // Passes 2-4 — one model at a time across the whole document, so a large model is loaded once
   // rather than swapped in and out for every page.
   for (const w of work.filter((x) => x.scanned)) {
     if (isStopped()) return { stopped: true };
-    try { w.parsed = await ask(models.vision, IMAGE_PROMPT, w.png); } catch (e) { flags.push(`page ${w.i + 1}: ${e.message}`); }
+    try { w.parsed = await ask(models.vision, IMAGE_PROMPT, w.png); } catch (e) { lost(e, w); flags.push(`page ${w.i + 1}: ${e.message}`); }
     w.type = ["summary", "contributions", "inkind", "loans", "expenditures"].includes(w.parsed?.page_type) ? w.parsed.page_type : w.guess;
   }
   for (const w of work.filter((x) => !x.scanned)) {
     if (isStopped()) return { stopped: true };
-    try { w.parsed = await ask(models.text, TEXT_PROMPT(w.text)); } catch (e) { flags.push(`page ${w.i + 1}: ${e.message}`); }
+    try { w.parsed = await ask(models.text, TEXT_PROMPT(w.text)); } catch (e) { lost(e, w); flags.push(`page ${w.i + 1}: ${e.message}`); }
   }
   if (models.verify && models.verify !== models.vision) {
     // The second reading is only ever compared against rows the first reader found, or against a
@@ -307,7 +388,7 @@ export async function readDocument(file, { models, isStopped = () => false }) {
     for (const w of work.filter((x) => x.scanned && x.parsed && x.type !== "other" && (x.type === "summary" || cleanRows(x.parsed.rows, x.type, x.i + 1).length > 0))) {
       if (isStopped()) return { stopped: true };
       try { const b = await ask(models.verify, IMAGE_PROMPT, w.png); w.second = { rows: cleanRows(b?.rows, w.type, w.i + 1), summary: b?.summary || null }; }
-      catch (e) { flags.push(`page ${w.i + 1}: second reader failed (${e.message})`); }
+      catch (e) { lost(e, w); flags.push(`page ${w.i + 1}: second reader failed (${e.message})`); }
     }
   }
 
@@ -349,6 +430,7 @@ export async function readDocument(file, { models, isStopped = () => false }) {
       }
     }
     const cleaned = cleanRows(parsed.rows, type, i + 1);
+    if (parsed.unfinished) flags.push(`page ${i + 1}: the model did not finish this page; entries after ${cleaned[cleaned.length - 1]?.name || "the first lines"} may be missing`);
     if (type !== "summary" && cleaned.length) {
       const group = type === "expenditures" ? "expenditure" : "contribution";
       const chk = checkRows(cleaned, { ...evidence, prior: num(parsed.prior_total) ?? prior[group], pageTotal: num(parsed.page_total), periodStart, periodEnd });
@@ -363,8 +445,12 @@ export async function readDocument(file, { models, isStopped = () => false }) {
   const itemized = rows.filter((r) => r.kind === "contribution").reduce((a, r) => a + r.amount, 0);
   if (totals?.itemized != null && totals.itemized > 0 && !near(itemized, totals.itemized)) {
     flags.push(`itemized contributions read total $${(Math.round(itemized * 100) / 100).toLocaleString()}; the summary page says $${totals.itemized.toLocaleString()}`);
-    for (const r of rows) if (r.kind === "contribution" && r.source === "ocr" && r.review === "ok") { r.review = "pending"; r.flags.push("document_total_mismatch"); r.confidence = 0.5; }
+    // (rows that only lack a page total are judged by holdOverReport below: a report that comes up
+    // short is missing entries, which says nothing against the ones two readings agree on)
+    for (const r of rows) if (r.kind === "contribution" && r.source === "ocr" && r.review === "ok" && !r.flags.includes(NO_TOTAL)) { r.review = "pending"; r.flags.push("document_total_mismatch"); r.confidence = 0.5; }
   }
+  const over = holdOverReport(rows, totals);
+  if (over.length) flags.push(`${over.length} row${over.length === 1 ? "" : "s"} from pages without a printed total come to more than the report states, so they are not counted`);
   if (totals && totals.adds === false) flags.push("summary figures do not add up (balance last report + receipts − disbursements ≠ balance on hand)");
   if (totals && !totals.confirmed) flags.push(totals.second ? `the two readers disagree on the summary figures (second reading: receipts ${totals.second.receipts ?? "—"}, disbursements ${totals.second.disbursements ?? "—"}, balance ${totals.second.balance ?? "—"})` : totals.source === "ocr" ? "summary figures were read by one reader only" : "a summary figure was not found in the page text");
   return { method: anyScan ? (anyText ? "mixed" : "ocr") : "text", pages, totals, periodStart, periodEnd, rows, flags };

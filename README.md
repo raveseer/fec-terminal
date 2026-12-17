@@ -102,11 +102,13 @@ Three kinds of data, labelled on every row:
 |---|---|---|
 | filed online | the county's own structured data | counted as is |
 | from PDF text | a PDF with a text layer, arranged into rows by a local model | counted only if every amount and name is found literally in the page text and the page total adds up |
-| OCR | a scanned, often handwritten, page | counted only if two independent readers agree and the form's running total adds up |
+| OCR | a scanned, often handwritten, page | counted only if two independent readers agree and the form's running total adds up; where the page prints no total, agreement is enough and the row is labelled *no page total* |
 
 Anything that fails a check is stored as *pending*, left out of every total and search, and listed
 under Local → Review, where each row sits beside the page it was read from. You can confirm it,
 correct it (the machine's original reading is kept), reject it, or add a row the reader missed.
+Rows labelled *no page total* go back to review if counting them would put the report above the
+receipts or disbursements it states.
 Report-level figures (receipts, disbursements, balance) are marked verified only when balance
 last report + receipts − disbursements = balance on hand.
 
@@ -118,8 +120,16 @@ installed models that read images are offered for scans), or with `LOCAL_OCR_MOD
 model actually loads; if one does not, it waits and says which. Models that "think" before
 answering are told not to (`LOCAL_OCR_THINK=1` lets them): the readings were the same and took a
 third of the time. A scanned page takes about 25 seconds with both readers, a typed page about 5,
-so the reader runs as a background queue (Local → Counties and reader) and
-starts with your own counties. Tick **Keep reading in the background** and it works through every
+so the reader runs as a background queue (Local → Counties and reader).
+
+**Follow** (☆) a candidate or committee, or pick a county and an office and follow the whole race:
+their reports are read first, in full, whatever the date limit, and a new filing raises an alert
+even outside your own counties. Candidates on the federal and state watchlists who have a local
+account under the same name are included by themselves. After those come your own counties, then the
+rest, newest first. Counties and reader shows the pace over the last three days and, at that pace,
+when the followed accounts, each county and the whole backlog will be done.
+
+Tick **Keep reading in the background** and it works through every
 waiting report, resumes by itself after a restart, and can be limited to reports filed since a date
 and to certain hours of the day (the models share the machine). A report you open and ask to be
 read goes ahead of the queue. PDFs are cached under `data/local-pdf` (1.5 GB cap,
@@ -296,6 +306,7 @@ the initial default).
 - `/api/tn/legislature`, `/api/tn/legislature/member?chamber=H|S&district=`
 - `GET|POST /api/tn/auto`, `POST /api/tn/auto/run`
 - `GET /api/tn/backfill`, `POST /api/tn/backfill/start|stop` — load every account's filed reports
+- `GET /api/tn/local/follows`, `POST /api/tn/local/follow` — read first: `{filerId}` or `{sub, office}`, with `on: false` to stop
 - `POST /api/tn/local/reader/auto` — background reading: `{enabled, since, fromHour, toHour, includeEfiled, subs}`
 - `GET|POST /api/admin/backup`, `POST /api/admin/backup-schedule` (`{enabled, everyHours, keep}`)
 - `GET /api/admin/upkeep`, `POST /api/admin/upkeep/run` (`{job: "integrity" | "restore"}`), `POST /api/admin/mail/test`

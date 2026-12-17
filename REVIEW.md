@@ -386,6 +386,31 @@ filed-report load that resumes after a restart, retries hourly when the state si
 account aside after two crashes on it, and treats "no report table" as an empty account once the
 next account reads properly.
 
+**Built (2026-12-16): reading order** (`local_follow`, `queueDates` and `progress` in
+`server/local.js`). Follow a local account or a race; followed first, then home counties, then
+newest; pace and finish dates.
+- **Lost pages.** Crowded pages were failing with "fetch failed" while their report was stored as
+  read: 37 pages in 27 reports, 20 of them Washington County's. The message is Node's, which gives up
+  after five minutes without a reply; the cause is the model, which on pages of 30 and more entries
+  sometimes starts writing blank lines and never stops. Watched on one page with nothing else
+  running: 33,728 tokens in five minutes and still going, and on the next try 33 entries in 35
+  seconds. Asking for the answer as a stream does not cure it (it loops just the same, for ten
+  minutes instead of five); `ask()` in `server/localread.js` now reads the stream, stops a run of
+  blanks at once and asks again, up to four times. Both the old GGUF models and the present ones did
+  it. The 27 reports went back in the queue.
+- **Stalls.** On 2026-12-16 from 14:19 to 15:15 Ollama loaded no new model for any program on the
+  Mac; the one already loaded kept answering. Cause: ollama/ollama issue 19182 (open). Another app
+  asked for qwen4 (34.9 GB), which needs gemma4 unloaded first, and every reading request for gemma4
+  carried `keep_alive: "30m"`, which cancels that pending unload. Unloading gemma4 by hand cleared it
+  within seconds. The reader no longer sends `keep_alive` (the server's own setting, 40 minutes here,
+  applies): **do not add it back to any request.** As a guard it also unloads its own other model when
+  the one it asked for has not begun to answer after a minute (`LOCAL_OCR_STALL_MS`), and a report
+  that loses a page to the connection goes back in the queue instead of being stored as read.
+- Pause the live reader before timing anything against Ollama: a test beside it makes both wait.
+- **Pages without a printed total.** About 2,300 rows two readings agreed on were held only for that.
+  They count now and carry the label (owner's decision). 72 rows of one report would have put its
+  spending at $34,866 against the $20,983 it states; `holdOverReport` keeps such rows in review.
+
 **Built (2026-12-16): reliability** (`server/upkeep.js`, `server/verify.js`, `server/mail.js`).
 Nightly full integrity check of the live file, weekly test restore, email for `system` alerts, a
 "cut off" alert when the last run never shut down, and 180 seconds instead of 30 for a filed report.
