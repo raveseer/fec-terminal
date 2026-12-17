@@ -108,3 +108,18 @@ export function mergeDonorGroups(groups, { weight = (g) => g.total || 0, combine
   }
   return out;
 }
+
+// Canonicalize employer strings for the variants rollup: the FEC file is full of
+// "SELF" / "SELF-EMPLOYED" / "SELF EMPLOYED" fragmentation, and suffix noise (INC/LLC/CORP).
+export function normalizeEmployerName(v) {
+  let s = String(v || "").toUpperCase().replace(/[^A-Z0-9& ]/g, " ").replace(/\s+/g, " ").trim();
+  if (!s) return "(blank)";
+  if (/^(SELF|SELF EMPLOYED|SELFEMPLOYED|SELF EMP(LOYED)?|OWNER OPERATOR)$/.test(s)) return "SELF-EMPLOYED";
+  if (/^(NONE|NOT EMPLOYED|UNEMPLOYED|N A|NA|NOT APPLICABLE|NO EMPLOYER)$/.test(s)) return "NOT EMPLOYED";
+  if (/^(RETIRED|RETIREE|RETIRED RETIRED)$/.test(s)) return "RETIRED";
+  if (/^(HOMEMAKER|HOUSEWIFE|HOMEMAKER HOMEMAKER)$/.test(s)) return "HOMEMAKER";
+  if (/^(STUDENT)$/.test(s)) return "STUDENT";
+  // strip trailing corporate suffixes (repeat for "X CO INC" style doubles)
+  for (let i = 0; i < 2; i++) s = s.replace(/\s+(INCORPORATED|INC|LLC|L L C|CORPORATION|CORP|COMPANY|CO|LTD|LP|LLP|PLLC|PLC|PC|PA)$/, "").trim();
+  return s || "(blank)";
+}

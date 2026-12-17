@@ -9,6 +9,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { fmtUSD, fmtUSDshort, fmtNum, timeAgo, partyColor, downloadCSV, getJSON } from "./lib.js";
 import Local from "./Local.jsx";
 import MergeQueue, { CandidateQueue } from "./Merge.jsx";
+import StateMoney from "./StateMoney.jsx";
 import { StateDollars, Results, BillVotes, NonprofitLookup, Interests } from "./State.jsx";
 
 const SECTIONS = [
@@ -20,6 +21,7 @@ const SECTIONS = [
   ["local", "Local"],
   ["merge", "Merge queue"],
   ["state", "State dollars"],
+  ["paid", "Donors and state money"],
   ["results", "Results"],
   ["outside", "Outside spending"],
   ["place", "By place"],
@@ -1065,7 +1067,7 @@ function CandidateSpending({ body }) {
   );
 }
 
-function CandidateDonors({ onOpenDonor, seed, onOpenLocal }) {
+function CandidateDonors({ onOpenDonor, seed, onOpenLocal, onStateMoney }) {
   const [q, setQ] = useState("");
   const [finding, setFinding] = useState(false); // false | "stored" | "web"
   const [found, setFound] = useState(null);
@@ -1176,7 +1178,7 @@ function CandidateDonors({ onOpenDonor, seed, onOpenLocal }) {
     const f = filter.trim().toUpperCase();
     const isPerson = (d) => (d.type ? /^IND/i.test(d.type) : d.name.includes(","));
     return (data?.donors || []).filter((d) =>
-      (src === "all" || (src === "federal" && d.federal) || (src === "state" && d.stateAmt) || (src === "local" && d.localAmt) || (src === "both" && [d.federal, d.stateAmt, d.localAmt].filter(Boolean).length > 1) || (src === "possible" && d.possible)) &&
+      (src === "all" || (src === "federal" && d.federal) || (src === "state" && d.stateAmt) || (src === "local" && d.localAmt) || (src === "paid" && d.paid) || (src === "both" && [d.federal, d.stateAmt, d.localAmt].filter(Boolean).length > 1) || (src === "possible" && d.possible)) &&
       (who === "all" || (who === "people") === isPerson(d)) &&
       (!f || `${d.name} ${d.employer} ${d.occupation} ${d.city} ${d.st} ${d.zip}`.toUpperCase().includes(f)));
   }, [data, filter, src, who]);
@@ -1185,8 +1187,8 @@ function CandidateDonors({ onOpenDonor, seed, onOpenLocal }) {
   const incomplete = (data?.coverage || []).filter((c) => !c.complete);
   const remaining = incomplete.reduce((a, c) => a + Math.max(0, (c.available || 0) - c.stored), 0);
   const exportCsv = () => downloadCSV(`donors_${(found?.q || "candidate").replace(/\W+/g, "_")}.csv`,
-    ["donor", "city", "state", "zip", "employer", "occupation", "type", "federal_total", "state_total", "local_total", "total", "possible_match", "gifts", "first_gift", "last_gift", "also_written_as"],
-    rows.map((d) => [d.name, d.city, d.st, d.zip, d.employer, d.occupation, d.type, d.federal, d.stateAmt, d.localAmt, d.total, d.possible ? "yes" : "", d.count, d.firstDate, d.lastDate, (d.names || []).filter((n) => n !== d.name).join(" | ")]));
+    ["donor", "city", "state", "zip", "employer", "occupation", "type", "federal_total", "state_total", "local_total", "total", "possible_match", "state_contract_or_grant", "gifts", "first_gift", "last_gift", "also_written_as"],
+    rows.map((d) => [d.name, d.city, d.st, d.zip, d.employer, d.occupation, d.type, d.federal, d.stateAmt, d.localAmt, d.total, d.possible ? "yes" : "", d.paid?.name || "", d.count, d.firstDate, d.lastDate, (d.names || []).filter((n) => n !== d.name).join(" | ")]));
 
   return (
     <>
@@ -1369,7 +1371,7 @@ function CandidateDonors({ onOpenDonor, seed, onOpenLocal }) {
                   <input value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Filter by name, employer, city, ZIP…" aria-label="Filter donors"
                     style={{ background: "var(--panel)", color: "var(--bone)", border: "1px solid var(--line)", padding: "6px 10px", fontSize: 13, width: 260 }} />
                   <div className="tx-seg" role="group" aria-label="Source">
-                    {[["all", "All"], ["federal", "Federal"], ["state", "State"], ...(data.localAccounts?.length ? [["local", "Local"], ["both", "More than one"], ...(data.queue?.total ? [["possible", "Possible matches"]] : [])] : [["both", "Both"]])].map(([v, l]) => <button key={v} aria-pressed={src === v} onClick={() => setSrc(v)}>{l}</button>)}
+                    {[["all", "All"], ["federal", "Federal"], ["state", "State"], ...(data.localAccounts?.length ? [["local", "Local"], ["both", "More than one"], ...(data.queue?.total ? [["possible", "Possible matches"]] : [])] : [["both", "Both"]]), ...(data.donors.some((d) => d.paid) ? [["paid", "Paid by the state"]] : [])].map(([v, l]) => <button key={v} aria-pressed={src === v} onClick={() => setSrc(v)}>{l}</button>)}
                   </div>
                   <div className="tx-seg" role="group" aria-label="Donor kind">
                     {[["all", "Everyone"], ["people", "People"], ["orgs", "Committees and businesses"]].map(([v, l]) => <button key={v} aria-pressed={who === v} onClick={() => setWho(v)}>{l}</button>)}
@@ -1391,6 +1393,8 @@ function CandidateDonors({ onOpenDonor, seed, onOpenLocal }) {
                               title="Open this donor’s full giving history on the Donors tab">{d.name}</button>
                               {d.type && !/^IND$/i.test(d.type) && <span className="fec-badge">{d.type}</span>}
                               {d.possible > 0 && <button className="tx-pill" style={{ marginLeft: 6, background: "none", cursor: "pointer", borderColor: "var(--warn)", color: "var(--warn)" }} onClick={() => setView("merge")} title="Shares a name with another donor on this page. Not added together until you approve it in the merge queue.">possible match</button>}
+                              {d.paid && <button className="tx-pill" style={{ marginLeft: 6, background: "none", cursor: "pointer" }} onClick={() => onStateMoney?.({ company: d.paid.key })} title={`${d.paid.how === "self" ? "Has" : "Lists an employer with"} a state contract or grant: ${d.paid.name}`}>{d.paid.how === "self" ? "paid by the state" : "employer paid by the state"}</button>}
+                              {data.legislator && d.stateAmt > 0 && <button className="tx-linkbtn" style={{ marginLeft: 8, fontSize: 12 }} onClick={() => onStateMoney?.({ votes: { dk: (d.refs || []).filter((r) => r.startsWith("K|")).map((r) => r.slice(2)).slice(0, 12).join(","), name: d.name, rid: data.legislator } })} title="This donor’s gifts to this member, beside the member’s votes">votes</button>}
                               {d.approved > 0 && <span className="tx-pill" style={{ marginLeft: 6 }} title="Local gifts joined to this donor because you approved the match">merged by you</span>}
                               {d.local && <span className="sub" style={{ marginLeft: 6 }}>{d.county} County</span>}
                               {d.variants > 1 && <div className="sub" title={(d.names || []).join("\n")}>also written {d.variants - 1} other way{d.variants > 2 ? "s" : ""}</div>}</td>
@@ -1761,6 +1765,7 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
   const [section, setSection] = useState("candidate");
   const [candSeed, setCandSeed] = useState(null); // { name, t } — another section asking for a candidate page
   const [localSeed, setLocalSeed] = useState(null); // { filerId, t }
+  const [moneySeed, setMoneySeed] = useState(null); // { company } or { votes: { dk | org, name, rid } }, t
   const [visited, setVisited] = useState({ registry: true, candidate: true });
   const meta = useMeta();
   const go = (s) => { setSection(s); setVisited((v) => (v[s] ? v : { ...v, [s]: true })); };
@@ -1768,7 +1773,8 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
   // or on the candidate page or the local section, when the top search box asks for one
   useEffect(() => {
     if (!seed?.t) return;
-    if (seed.candidate) openCandidate(seed.candidate);
+    if (seed.stateMoney) openMoney(seed.stateMoney);
+    else if (seed.candidate) openCandidate(seed.candidate);
     else if (seed.filerId || seed.localDonor) { setLocalSeed({ filerId: seed.filerId, donor: seed.localDonor, t: Date.now() }); go("local"); }
     else go("registry");
     /* eslint-disable-next-line */
@@ -1776,6 +1782,7 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
   const open = (name) => { const n = String(name || "").trim(); if (n) onOpenEntity(n); };
   const show = (s) => ({ display: section === s ? undefined : "none" });
   const openLocal = (filerId) => { setLocalSeed({ filerId, t: Date.now() }); go("local"); window.scrollTo({ top: 0, behavior: "smooth" }); };
+  const openMoney = (to) => { setMoneySeed({ ...to, t: Date.now() }); go("paid"); };
   const openCandidate = (name) => { setCandSeed({ name, t: Date.now() }); go("candidate"); };
   return (
     <>
@@ -1785,7 +1792,7 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
         ))}
       </div>
       {/* sections stay mounted once opened so a search isn't lost when you look at another one */}
-      <div style={show("candidate")}><CandidateDonors onOpenDonor={onOpenDonor} seed={candSeed} onOpenLocal={openLocal} /></div>
+      <div style={show("candidate")}><CandidateDonors onOpenDonor={onOpenDonor} seed={candSeed} onOpenLocal={openLocal} onStateMoney={openMoney} /></div>
       <div style={show("registry")}>{registry}</div>
       {visited.directory && <div style={show("directory")}><Directory meta={meta} onOpenEntity={open} /></div>}
       {visited.money && <div style={show("money")}><MoneySearch meta={meta} onOpenEntity={open} /></div>}
@@ -1793,6 +1800,7 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
       {visited.local && <div style={show("local")}><Local seed={localSeed} /></div>}
       {visited.merge && <div style={show("merge")}><MergeQueue onOpenDonor={onOpenDonor} /></div>}
       {visited.state && <div style={show("state")}><StateDollars onOpenLocal={openLocal} /></div>}
+      {visited.paid && <div style={show("paid")}><StateMoney seed={moneySeed} onOpenDonor={onOpenDonor} /></div>}
       {visited.results && <div style={show("results")}><Results onCandidate={openCandidate} /></div>}
       {visited.outside && <div style={show("outside")}><OutsideSpending /></div>}
       {visited.place && <div style={show("place")}><ByPlace meta={meta} onOpenDonor={onOpenDonor} onOpenLocal={openLocal} /></div>}

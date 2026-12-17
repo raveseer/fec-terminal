@@ -14,6 +14,9 @@ import { registerLocal } from "./local.js";
 import { registerTnState } from "./tnstate.js";
 import { createNames } from "./names.js";
 import { registerMerge } from "./merge.js";
+import { normalizeEmployerName } from "./identity.js";
+import { registerPaid, isOrgName } from "./paid.js";
+import { registerBills } from "./bills.js";
 import { registerUpkeep, jobDue, nextDue, hourAt, nightHour } from "./upkeep.js";
 import { cacheGet, cacheSet, cacheGetWithAge, cacheGetStale, cacheCount, cacheFlush, settingGet, settingSet, persistent,
          dbStorageStats, dbCompact, tnEntityUpsertMany, tnEntityNewSince,
@@ -844,8 +847,17 @@ app.get("/api/donors/history", (req, res) => {
   if (!key) return res.status(400).json({ error: { message: "Missing donor key." } });
   const history = buildDonorHistory(key);
   if (!history) return res.status(404).json({ error: { message: "No stored contributions for that donor key." } });
-  res.json({ ...history, watched: watchHas(key), local: merge?.localGiftsOf([key]) || null }); // local: county and city gifts someone confirmed as this donor's
+  res.json({ ...history, watched: watchHas(key), local: merge?.localGiftsOf([key]) || null, stateMoney: stateMoneyOf(key, history) }); // local: county and city gifts someone confirmed as this donor's
 });
+
+// Companies the state pays that this donor is, or has worked for, and their gifts to sitting or past legislators
+function stateMoneyOf(key, h) {
+  if (!paid) return null;
+  const org = isOrgName(h.donor.name), found = new Map();
+  for (const e of org ? [h.donor.name] : [...new Set(h.gifts.map((g) => g.employer).filter(Boolean))].slice(0, 40)) { const p = paid.paidFor(org ? { name: e, org } : { employer: e, org }); if (p && !p.public) found.set(p.key, p); }
+  const votes = bills?.giftsToMembers(key, org ? h.donor.name : null) || null;
+  return found.size || votes ? { companies: [...found.values()].slice(0, 6), votes } : null;
+}
 
 // ---- donor watchlist ----
 
@@ -1034,21 +1046,6 @@ app.post("/api/donors/overlap", fecLimiter, async (req, res) => {
 });
 
 // ---- employer / occupation reverse lookup ----
-
-// Canonicalize employer strings for the variants rollup: the FEC file is full of
-// "SELF" / "SELF-EMPLOYED" / "SELF EMPLOYED" fragmentation, and suffix noise (INC/LLC/CORP).
-function normalizeEmployerName(v) {
-  let s = String(v || "").toUpperCase().replace(/[^A-Z0-9& ]/g, " ").replace(/\s+/g, " ").trim();
-  if (!s) return "(blank)";
-  if (/^(SELF|SELF EMPLOYED|SELFEMPLOYED|SELF EMP(LOYED)?|OWNER OPERATOR)$/.test(s)) return "SELF-EMPLOYED";
-  if (/^(NONE|NOT EMPLOYED|UNEMPLOYED|N A|NA|NOT APPLICABLE|NO EMPLOYER)$/.test(s)) return "NOT EMPLOYED";
-  if (/^(RETIRED|RETIREE|RETIRED RETIRED)$/.test(s)) return "RETIRED";
-  if (/^(HOMEMAKER|HOUSEWIFE|HOMEMAKER HOMEMAKER)$/.test(s)) return "HOMEMAKER";
-  if (/^(STUDENT)$/.test(s)) return "STUDENT";
-  // strip trailing corporate suffixes (repeat for "X CO INC" style doubles)
-  for (let i = 0; i < 2; i++) s = s.replace(/\s+(INCORPORATED|INC|LLC|L L C|CORPORATION|CORP|COMPANY|CO|LTD|LP|LLP|PLLC|PLC|PC|PA)$/, "").trim();
-  return s || "(blank)";
-}
 
 // Reverse lookup: everyone whose employer/occupation matches, grouped by recipient and by donor.
 // Tops up from the FEC first (schedule_a supports contributor_employer/contributor_occupation),
@@ -4688,8 +4685,11 @@ const local = registerLocal(app);
 // ---- the merge queue: local donors matched to state and federal ones after approval ----
 const merge = persistent ? registerMerge(app, { db: rawDb(), names }) : null;
 registerTnState(app, { normalizeEmployerName, lobbyIndex: statehouse.lobbyIndex, fecFetch, wantsRefresh });
+// ---- donors and state money: companies the state pays, and gifts around bill votes ----
+const paid = persistent ? registerPaid(app, { db: rawDb(), names, lobbyIndex: statehouse.lobbyIndex }) : null;
+const bills = persistent ? registerBills(app, { db: rawDb(), names, paid, lobbyIndex: statehouse.lobbyIndex, settingGet, settingSet, dir: path.join(DATA_DIR, "legiscan"), background: process.env.RESTORE_TEST !== "1" }) : null;
 registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh, TTL, normalizeDonorKey, normDate, ingestScheduleA,
-  tnLedgerData, parseTnContributor, normalizeEmployerName, lobbyIndex: statehouse.lobbyIndex, db: rawDb, merge, names });
+  tnLedgerData, parseTnContributor, normalizeEmployerName, lobbyIndex: statehouse.lobbyIndex, db: rawDb, merge, names, paid, bills });
 
 // ---- Tennessee filed-report backfill: put every account's itemized rows in the ledger ----
 // The ledger only ever held accounts someone had opened (three, in practice), so By place, the

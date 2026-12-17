@@ -2,7 +2,7 @@
 // spreadsheet without adding a dependency. Handles shared strings, inline strings and numbers.
 import zlib from "node:zlib";
 
-function entries(buf) {
+export function entries(buf) {
   let i = buf.length - 22;
   while (i >= 0 && buf.readUInt32LE(i) !== 0x06054b50) i--;
   if (i < 0) throw new Error("Not a zip archive.");
@@ -16,7 +16,7 @@ function entries(buf) {
   }
   return out;
 }
-function read(buf, e) {
+export function read(buf, e) {
   const start = e.local + 30 + buf.readUInt16LE(e.local + 26) + buf.readUInt16LE(e.local + 28);
   const raw = buf.subarray(start, start + e.csize);
   return (e.method === 0 ? raw : zlib.inflateRawSync(raw)).toString("utf8");

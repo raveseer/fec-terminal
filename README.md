@@ -241,6 +241,22 @@ name, how many share it), lets you approve, rule out, or approve all the strong 
 together, and undoes any of it. Approved local gifts also show in the donor's history on the Donors
 tab. Nothing changes in the filings themselves.
 
+**Donors and state money.** Tennessee → **Donors and state money** puts campaign gifts beside what the
+state pays and what legislators vote on.
+- *Companies the state pays*: every supplier with a state contract and every FastTrack grant recipient
+  whose PAC or employees gave to a state candidate, with the gifts inside a window (30 to 180 days) of a
+  contract start or a grant. An exact company name counts by itself. A looser one ("CoreCivic, Inc. PAC"
+  and "Corecivic of Tennessee LLC") waits under *Names to check* until you approve it, and can be undone.
+- *Bills and votes*: every bill in the sessions LegiScan covers, how each member voted, and who gave to the voting members
+  before and after. Needs a free LegiScan key (`LEGISCAN_API_KEY` in `.env`). All sessions load by
+  themselves, one request each, and are checked on Sundays, when LegiScan remakes its files; only a
+  session whose file changed is fetched again. The app sends at most one request a second, shows the
+  month's count on the page and stops itself at 500 of the 10,000 a free key allows. Bill, vote and
+  member data: [LegiScan](https://legiscan.com), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+- The candidate page marks donors the state pays, or whose employer it pays, and a donor's own page
+  links to both views. Everything is a fact with a date; nothing is scored, and with every bill included
+  most gifts are near some vote by coincidence.
+
 **Instant name search.** Every stored name (federal candidates and committees, state accounts, county
 and city accounts, and donors in all three) is in one full-text index with its totals worked out
 ahead. The top search box, the Donors tab and the candidate page answer from stored records and make
@@ -332,6 +348,9 @@ it they answer from stored records only.
 - `GET /api/tn/backfill`, `POST /api/tn/backfill/start|stop` — load every account's filed reports
 - `GET /api/tn/merge/queue` (`county`, `strength`, `min`, `q`, `offset`), `GET /api/tn/merge/done`
 - `POST /api/tn/merge` (`{items: [{local, donor}], decision: "same" | "different"}`), `POST /api/tn/merge/strong` (`{expect}`), `POST /api/tn/merge/undo` (`{batch}` or `{local, donor}`)
+- `GET /api/tn/paid` (`q`, `who=self|staff`, `office`, `days`, `near=1`, `public=1`, `sort`), `GET /api/tn/paid/company?key=`
+- `GET /api/tn/paid/names`, `GET /api/tn/paid/find?q=`, `POST /api/tn/paid/link` (`{org, payee, decision: "same" | "different" | "undo"}`)
+- `GET /api/tn/votes/status`, `POST /api/tn/votes/load`, `GET /api/tn/votes/bills` (`session`, `q`, `subject`, `contested=1`, `sort`, `days`), `GET /api/tn/votes/bill?id=&roll=&days=`, `GET /api/tn/votes/donor?dk=|org=`
 - `GET /api/tn/local/follows`, `POST /api/tn/local/follow` — read first: `{filerId}` or `{sub, office}`, with `on: false` to stop
 - `POST /api/tn/local/reader/auto` — background reading: `{enabled, since, fromHour, toHour, includeEfiled, subs}`
 - `GET|POST /api/admin/backup`, `POST /api/admin/backup-schedule` (`{enabled, everyHours, keep}`)

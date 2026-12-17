@@ -12,6 +12,7 @@
 import { searchCandidatesPacs } from "./tn.js";
 import { cached, usa, currentFY, TN_COUNTIES } from "./tnx.js";
 import { mergeDonorGroups, parseDonorName } from "./identity.js";
+import { isOrgName } from "./paid.js";
 import { parseLocal, nameKey, compatible, weigh, isPlaceholder } from "./merge.js";
 import { wordsOf, parseQuery, matches as wordsMatch } from "./names.js";
 import { probeGet, probeSet, settingGet, settingSet,
@@ -30,7 +31,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const GENERIC_EMPLOYER = /^(\(BLANK\)|SELF-EMPLOYED|NOT EMPLOYED|RETIRED|HOMEMAKER|STUDENT|NONE|N A|NA|INFORMATION REQUESTED.*|REQUESTED|UNKNOWN|ENTREPRENEUR|SELF|DISABLED)$/;
 
 export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh, TTL, normalizeDonorKey, normDate, ingestScheduleA,
-  tnLedgerData, parseTnContributor, normalizeEmployerName, lobbyIndex, db = () => null, merge = null, names = null }) {
+  tnLedgerData, parseTnContributor, normalizeEmployerName, lobbyIndex, db = () => null, merge = null, names = null, paid = null, bills = null }) {
   const fail = (res, code, message) => res.status(code).json({ error: { message } });
 
   // =====================================================================================
@@ -280,7 +281,7 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
   async function buildDonors(body) {
     const committees = cleanCommittees(body?.committees), cycles = cleanCycles(body?.cycles), state = cleanState(body?.state), local = cleanLocal(body?.local);
     if (!committees.length && !state.length && !local.length) throw Object.assign(new Error("Pick at least one federal committee, state account or local account."), { status: 400 });
-    const sig = JSON.stringify({ committees, cycles, state, local, merges: merge?.state.version || 0 });
+    const sig = JSON.stringify({ committees, cycles, state, local, merges: merge?.state.version || 0, paid: paid?.tag() });
     const hit = builtCache.get(sig);
     if (hit && Date.now() - hit.at < 45_000 && !pull.running && !wantsRefresh()) return hit.value;
 
@@ -379,15 +380,20 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
         for (const f of ["employer", "occupation", "city", "st", "zip", "type"]) if (!into[f] && from[f]) into[f] = from[f];
       },
     });
+    // the state has a contract with, or gave a grant to, this donor or the employer they list
+    const statePaid = (d) => {
+      const p = paid?.paidFor({ name: d.name, employer: d.employer, org: isOrgName(d.name, d.type) });
+      return p && !p.public ? { key: p.key, name: p.name, how: p.how } : null;
+    };
     const queue = localAccountsRead.length ? await possibleMatches(merged) : { items: [], total: 0, amount: 0 };
     const approved = new Set((merge?.links() || []).map(([l]) => l));
     const donors = merged.map(({ zipOnly, ...d }) => ({ ...d, federal: round2(d.federal), stateAmt: round2(d.stateAmt), localAmt: round2(d.localAmt), total: round2(d.federal + d.stateAmt + d.localAmt), count: d.fedCount + d.stateCount + d.localCount,
-      possible: queue.byRef?.get(d.refs[0]) || 0, approved: d.refs.filter((r) => approved.has(r)).length }))
+      possible: queue.byRef?.get(d.refs[0]) || 0, approved: d.refs.filter((r) => approved.has(r)).length, paid: statePaid(d) }))
       .sort((a, b) => b.total - a.total);
     delete queue.byRef;
     const systems = (d) => Number(d.federal !== 0) + Number(d.stateAmt !== 0) + Number(d.localAmt !== 0);
     const value = {
-      donors, coverage, stateAccounts, localAccounts: localAccountsRead, queue, stateSpending, committees, cycles,
+      donors, coverage, stateAccounts, legislator: state.find((a) => bills?.memberOf(a.tnId))?.tnId || null, localAccounts: localAccountsRead, queue, stateSpending, committees, cycles,
       conduits: { ...conduits, total: Math.round(conduits.total) }, transfersDropped: Math.round(transfersDropped), mergedRecords: before - donors.length,
       totals: { donors: donors.length, federal: Math.round(donors.reduce((a, d) => a + d.federal, 0)), state: Math.round(donors.reduce((a, d) => a + d.stateAmt, 0)),
         local: Math.round(donors.reduce((a, d) => a + d.localAmt, 0)), both: donors.filter((d) => systems(d) > 1).length, gifts: donors.reduce((a, d) => a + d.count, 0) },

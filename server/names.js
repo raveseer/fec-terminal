@@ -35,7 +35,7 @@ export function createNames({ db, dataDir, busy = () => false }) {
   const fresh = new Map(); // donors first seen since the index was built: key → { name, words, at }
 
   // changes when records are added; cheap enough to ask every minute
-  const signature = () => ["donor_names", "fec_candidate", "fec_committee", "tn_entity", "local_filer", "local_item"]
+  const signature = () => ["donor_names", "fec_candidate", "fec_committee", "tn_entity", "local_filer", "local_item", "tn_contract", "tn_incentive"]
     .map((t) => { try { return db.prepare(`SELECT COUNT(*) n FROM ${t}`).get().n; } catch { return 0; } }).join("|");
 
   function open(file, info) {
@@ -73,7 +73,7 @@ export function createNames({ db, dataDir, busy = () => false }) {
           open(file, info);
           sig = was;
           for (const [k, v] of fresh) if (v.at < started) fresh.delete(k); // those are in the new index
-          console.log(`[names] ${info.names.toLocaleString()} names indexed, ${info.pairs.toLocaleString()} local donors with a possible match, in ${info.seconds}s`);
+          console.log(`[names] ${info.names.toLocaleString()} names indexed, ${info.pairs.toLocaleString()} local donors with a possible match, ${(info.gifts || 0).toLocaleString()} state gifts, in ${info.seconds}s`);
           done(null);
         } catch (e) { done(e.message); }
       });
@@ -106,6 +106,7 @@ export function createNames({ db, dataDir, busy = () => false }) {
   return {
     state, build, sweep, find, dir,
     ready: () => !!ix,
+    handle: () => ix?.d || null, // the index itself, read-only, for tables other modules put in it
     // a donor name seen for the first time, so it can be found before the next build
     note(key, name) { if (!ix && !state.building) return; if (fresh.size >= FRESH_MAX) { state.soon = true; return; } const v = fresh.get(key); fresh.set(key, { name, words: wordsOf([name, String(key).split("|")[0], v?.words]), at: Date.now() }); },
     // donor keys for a search, biggest givers first, new ones included; null = no index yet

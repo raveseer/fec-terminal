@@ -3900,7 +3900,7 @@ function SimilarDonors({ donorKey, name, onSearch }) {
   );
 }
 
-function DonorsPanel({ onDrillTn, seed }) {
+function DonorsPanel({ onDrillTn, seed, onStateMoney }) {
   // watchlist
   const [watch, setWatch] = useState({ loading: true, donors: [] });
   const [stats, setStats] = useState(null); // {rows, donors, recipients}
@@ -4205,6 +4205,14 @@ function DonorsPanel({ onDrillTn, seed }) {
                 <div className="fec-table-wrap" style={{ maxHeight: 260, overflowY: "auto" }}><table className="fec-table"><tbody>
                   {hist.data.local.gifts.map((g, i) => <tr key={i}><td style={{ whiteSpace: "nowrap" }}>{g.date || "—"}</td><td>{g.recipient}<div className="sub">{[g.office, `${g.county} County`].filter(Boolean).join(" · ")}{g.kind === "inkind" ? " · in-kind" : ""}</div></td><td className="amt">{fmtUSD(g.amount)}</td></tr>)}
                 </tbody></table></div>
+              </div>
+            )}
+
+            {hist.data.stateMoney && (
+              <div style={{ padding: "12px 16px", borderBottom: "1px solid var(--line)" }}>
+                <div className="fec-ai-label">State money</div>
+                {hist.data.stateMoney.companies.map((c) => <div key={c.key} style={{ fontSize: 13, marginBottom: 4 }}>{c.how === "self" ? "On the state’s lists as " : "Has listed an employer the state pays: "}<button className="tx-linkbtn" onClick={() => onStateMoney?.({ company: c.key })}>{c.name}</button> <span className="sub">{[c.contracts ? `${c.contracts} contract${c.contracts === 1 ? "" : "s"}` : "", c.incentives ? `${c.incentives} grant${c.incentives === 1 ? "" : "s"}` : ""].filter(Boolean).join(", ")}</span></div>)}
+                {hist.data.stateMoney.votes && <div style={{ fontSize: 13 }}>{fmtUSD(hist.data.stateMoney.votes.total)} to {hist.data.stateMoney.votes.members} state legislator{hist.data.stateMoney.votes.members === 1 ? "" : "s"}. <button className="tx-linkbtn" onClick={() => onStateMoney?.({ votes: { dk: hist.data.stateMoney.votes.dk, org: hist.data.stateMoney.votes.org, name: donor.name } })}>See the votes around those gifts</button></div>}
               </div>
             )}
 
@@ -8283,7 +8291,7 @@ export default function App() {
 
         {visited.donors && (
           <div style={{ display: view === "donors" ? undefined : "none" }}>
-            <DonorsPanel seed={donorSeed} onDrillTn={(name) => { setTnSeed({ name, t: Date.now() }); setView("tn"); }} />
+            <DonorsPanel seed={donorSeed} onDrillTn={(name) => { setTnSeed({ name, t: Date.now() }); setView("tn"); }} onStateMoney={(to) => { setTnSeed({ stateMoney: to, t: Date.now() }); setView("tn"); }} />
           </div>
         )}
 

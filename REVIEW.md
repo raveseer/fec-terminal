@@ -386,6 +386,29 @@ filed-report load that resumes after a restart, retries hourly when the state si
 account aside after two crashes on it, and treats "no report table" as an empty account once the
 next account reads properly.
 
+**Built (2026-12-16): donors and state money** (`server/paid.js`, `server/bills.js`, `src/StateMoney.jsx`).
+- Owner's decisions: every bill rather than chosen ones; facts and dates, no score.
+- Bill votes are not read from capitol.tn.gov in bulk: its robots.txt shuts out every tool but a few
+  named search engines. LegiScan's dataset files hold every bill, roll call and member per session.
+  Open States has session files too, also behind an account.
+- LegiScan's rules for a free key (owner's request, 2026-12-17) are kept in `server/legiscan.js`, the only
+  code that contacts it: Sunday list, one download per `dataset_hash` with the ZIP kept in
+  `data/legiscan`, one request a second, a monthly count in `ls_ask`, a day's rest after a refusal.
+  Per-bill requests (`getMasterListRaw`, `change_hash`, `getBill`) are not used: one request per
+  changed bill could use up the month in a busy session, and the session's file holds them all for one.
+- First real load 2026-12-17: 10 sessions (2009 on), 84,070 bills, about 100,000 roll calls, 11 requests. All
+  wordings were then checked against `isFloor` and `isPassage`. 2009-2010 has almost no House floor votes.
+  LegiScan files seven votes of earlier years under a later bill of the same number; they are skipped.
+  `passed` is 0 on most 2017-2018 votes that passed, so the pages show the count, not the outcome.
+- Only gifts to candidates' own accounts count. Staff pay into their company's PAC every payday
+  (General Motors: $8.5M), which is not a gift to a candidate. Leadership PACs and caucuses are not
+  traced to a member.
+- A name match is exact after dropping suffixes, "the" and "and"; one word left over from a PAC's name
+  is never exact ("Stand for Tennessee PAC" is not the supplier Stand). The rest are suggestions, and
+  `org_link` holds the decisions. Two state names approved for one donor become one company.
+- Gifts by account and date are a table in the name index, so nothing here adds up the ledger live.
+- The state's list holds contracts now on file, so companies whose contracts ended are missing.
+
 **Built (2026-12-16): one page per candidate, merge queue** (`server/merge.js`, `src/Merge.jsx`).
 - Facts: 97% of counted local gifts have no ZIP. Of 48,600 local donors (one name in one county),
   about 19,300 share a first and last name with a state or federal donor and 900 of them also a ZIP.
