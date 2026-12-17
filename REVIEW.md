@@ -386,6 +386,16 @@ filed-report load that resumes after a restart, retries hourly when the state si
 account aside after two crashes on it, and treats "no report table" as an empty account once the
 next account reads properly.
 
+**Built (2026-12-16): one page per candidate, merge queue** (`server/merge.js`, `src/Merge.jsx`).
+- Facts: 97% of counted local gifts have no ZIP. Of 48,600 local donors (one name in one county),
+  about 19,300 share a first and last name with a state or federal donor and 900 of them also a ZIP.
+- Owner's decision: a name alone is a *possible* match, counted only after approval. `donor_link`
+  holds the decisions; `mergeDonorGroups` takes the approved ones as `links`, and `zipOnly` keeps
+  local records from joining on name and state.
+- A local donor is keyed by county and name, because the same name in two counties is two questions.
+- The pairs for every county are worked out with the name index, in its process, so the queue is as
+  fresh as the index; decisions apply at once.
+
 **Built (2026-12-16): instant name search** (`server/names.js`, `server/names-build.js`).
 - The donor, employer and candidate searches asked the FEC on every press. They now read stored
   records; `web=1` (the Check the FEC button) is the only way they go out.

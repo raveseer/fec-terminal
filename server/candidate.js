@@ -12,6 +12,8 @@
 import { searchCandidatesPacs } from "./tn.js";
 import { cached, usa, currentFY, TN_COUNTIES } from "./tnx.js";
 import { mergeDonorGroups, parseDonorName } from "./identity.js";
+import { parseLocal, nameKey, compatible, weigh, isPlaceholder } from "./merge.js";
+import { wordsOf, parseQuery, matches as wordsMatch } from "./names.js";
 import { probeGet, probeSet, settingGet, settingSet,
          contribRecipientDonorGroups, contribRecipientRowCount, contribExistingCount, contribPlace,
          contribTransfersIn, contribCycles, fecCandidatesTN, fecCommitteesOf,
@@ -28,7 +30,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const GENERIC_EMPLOYER = /^(\(BLANK\)|SELF-EMPLOYED|NOT EMPLOYED|RETIRED|HOMEMAKER|STUDENT|NONE|N A|NA|INFORMATION REQUESTED.*|REQUESTED|UNKNOWN|ENTREPRENEUR|SELF|DISABLED)$/;
 
 export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh, TTL, normalizeDonorKey, normDate, ingestScheduleA,
-  tnLedgerData, parseTnContributor, normalizeEmployerName, lobbyIndex }) {
+  tnLedgerData, parseTnContributor, normalizeEmployerName, lobbyIndex, db = () => null, merge = null, names = null }) {
   const fail = (res, code, message) => res.status(code).json({ error: { message } });
 
   // =====================================================================================
@@ -86,6 +88,24 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
     return [...byId.values()].map((g) => ({ ...g, years: g.years.sort().reverse() })).sort((a, b) => (b.years[0] || "").localeCompare(a.years[0] || ""));
   };
 
+  // County and city accounts that could be this candidate's: every word typed, or the same first and
+  // last name as the federal or state candidate found. A name is all there is to go on, so the page
+  // offers them and the user says whether it is the same person.
+  function localAccounts(q, people) {
+    const d = db();
+    if (!d) return [];
+    try {
+      const rows = (ids) => d.prepare(`SELECT f.filer_id filerId, f.display name, f.first, f.last, f.committee, f.office, f.county, f.status,
+          (SELECT COALESCE(SUM(amount), 0) FROM local_item i WHERE i.filer_id = f.filer_id AND i.kind IN ('contribution','inkind') AND i.review IN ('ok','approved','edited')) raised,
+          (SELECT COUNT(*) FROM local_doc x WHERE x.filer_id = f.filer_id AND x.kind IN ('cfd','interim') AND x.efiled = 0 AND x.extract_status != 'done') unread FROM local_filer f WHERE f.filer_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(ids));
+      const p = parseQuery(q), known = people.map(parseDonorName).filter((x) => x.person);
+      const hit = (f) => (p.words.length && wordsMatch(wordsOf([f.name, f.first, f.last, f.committee]), p))
+        || known.some((k) => String(f.last || "").toUpperCase().trim() === k.last && String(f.first || "").toUpperCase().trim().split(" ")[0] === k.first);
+      const ids = d.prepare("SELECT filer_id id, display name, first, last, committee FROM local_filer").all().filter(hit).slice(0, 40).map((f) => f.id);
+      return ids.length ? rows(ids).map(({ first, last, committee, ...f }) => ({ ...f, raised: round2(f.raised) })).sort((a, b) => b.raised - a.raised).slice(0, 12) : [];
+    } catch { return []; }
+  }
+
   app.get("/api/tn/candidate/find", async (req, res) => {
     const q = qstr(req.query.q).trim();
     const toks = tokensOf(q);
@@ -99,6 +119,7 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
       out.federal = storedFederal();
       out.state = stateAccounts(tnEntitySearch({ q: toks.join(" "), limit: 200 }).rows.filter((r) => hasAll(r.name, toks)));
       out.checkedAt = out.federal.length && out.federal.every((f) => f.checkedAt) ? Math.min(...out.federal.map((f) => f.checkedAt)) : null;
+      out.local = localAccounts(q, [...out.federal, ...out.state].map((x) => x.name));
       return res.json(out);
     }
     try {
@@ -138,6 +159,7 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
     }
     rows = [...rows, ...tnEntitySearch({ q: toks.join(" "), limit: 200 }).rows.filter((r) => hasAll(r.name, toks))]; // what was already stored stays listed
     out.state = stateAccounts(rows);
+    out.local = localAccounts(q, [...out.federal, ...out.state].map((x) => x.name));
     out.checkedAt = Date.now();
     res.json(out);
   });
@@ -220,6 +242,8 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
   const cleanState = (v) => (Array.isArray(v) ? v : []).slice(0, 6)
     .map((s) => ({ tnId: String(s?.tnId || ""), name: String(s?.name || "").trim().slice(0, 120) })).filter((s) => /^\d{1,12}$/.test(s.tnId));
 
+  const cleanLocal = (v) => [...new Set((Array.isArray(v) ? v : []).map((x) => String(x?.filerId || x || "").toUpperCase()).filter((x) => /^[A-Z0-9-]{4,60}$/.test(x)))].slice(0, 8);
+
   // Is this committee+period fully covered by a bulk individual-contributions load?
   const bulkCover = (committee, cycle) => {
     try {
@@ -254,9 +278,9 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
   // their money isn't counted twice.
   const builtCache = new Map(); // short-lived: the three views of one selection share one build
   async function buildDonors(body) {
-    const committees = cleanCommittees(body?.committees), cycles = cleanCycles(body?.cycles), state = cleanState(body?.state);
-    if (!committees.length && !state.length) throw Object.assign(new Error("Pick at least one federal committee or state account."), { status: 400 });
-    const sig = JSON.stringify({ committees, cycles, state });
+    const committees = cleanCommittees(body?.committees), cycles = cleanCycles(body?.cycles), state = cleanState(body?.state), local = cleanLocal(body?.local);
+    if (!committees.length && !state.length && !local.length) throw Object.assign(new Error("Pick at least one federal committee, state account or local account."), { status: 400 });
+    const sig = JSON.stringify({ committees, cycles, state, local, merges: merge?.state.version || 0 });
     const hit = builtCache.get(sig);
     if (hit && Date.now() - hit.at < 45_000 && !pull.running && !wantsRefresh()) return hit.value;
 
@@ -272,7 +296,7 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
         if (CONDUIT_RE.test(upper)) { conduits.total += g.total; conduits.count += g.count; if (!conduits.names.includes(g.name)) conduits.names.push(g.name); continue; }
         if (selectedNames.size && !upper.includes(",") && selectedNames.has(parseDonorName(g.name).org)) { transfersDropped += Number(g.total) || 0; continue; }
         groups.push({ key: g.donorKey, name: g.name, city: g.city || "", st: g.state || "", zip: g.zip || "", employer: g.employer || "", occupation: g.occupation || "",
-          type: g.entityType || "", federal: Number(g.total) || 0, stateAmt: 0, fedCount: Number(g.count) || 0, stateCount: 0, firstDate: g.firstDate || null, lastDate: g.lastDate || null });
+          type: g.entityType || "", refs: [`K|${g.donorKey}`], localAmt: 0, localCount: 0, federal: Number(g.total) || 0, stateAmt: 0, fedCount: Number(g.count) || 0, stateCount: 0, firstDate: g.firstDate || null, lastDate: g.lastDate || null });
       }
       for (const c of committees) for (const cy of (cycles.length ? cycles : [""])) {
         const st = cy ? pullState(c, cy) : null, bulk = cy ? bulkCover(c, cy) : null;
@@ -297,7 +321,7 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
           const k = normalizeDonorKey(who.name, who.state);
           let d = slots.get(k);
           if (!d) { d = { key: k, name: who.name, city: who.city, st: who.state, zip: who.zip, employer: "", occupation: "", type: /individual/i.test(c.type || "") ? "IND" : (c.type || ""),
-            federal: 0, stateAmt: 0, fedCount: 0, stateCount: 0, firstDate: null, lastDate: null }; slots.set(k, d); }
+            refs: [`K|${k}`], localAmt: 0, localCount: 0, federal: 0, stateAmt: 0, fedCount: 0, stateCount: 0, firstDate: null, lastDate: null }; slots.set(k, d); }
           if (!d.occupation && who.occupation) d.occupation = who.occupation;
           if (!d.employer && who.employer) d.employer = who.employer;
           d.stateAmt += amt; d.stateCount++;
@@ -314,27 +338,83 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
       } catch (e) { stateAccounts.push({ tnId: acct.tnId, name: acct.name, error: e.message }); }
     }
 
+    // County and city accounts: one donor per name per county. They join the others on name and ZIP, or
+    // because someone approved it in the merge queue; a name alone makes them a possible match only.
+    const localAccountsRead = [], d0 = db();
+    if (local.length && d0) {
+      const slots = new Map();
+      for (const id of local) {
+        const f = d0.prepare("SELECT f.filer_id id, f.display name, f.office, f.sub, COALESCE(f.county, s.county) county FROM local_filer f JOIN local_source s ON s.sub = f.sub WHERE f.filer_id = ?").get(id);
+        if (!f) continue;
+        const items = d0.prepare("SELECT name, norm, kind, date, amount, city, state, zip, employer, occupation, purpose, review FROM local_item WHERE filer_id = ? AND review IN ('ok','approved','edited','pending')").all(id);
+        let itemized = 0, held = 0, heldAmt = 0;
+        for (const r of items) {
+          if (r.review === "pending") { held++; heldAmt += r.amount; continue; }
+          if (r.kind === "expenditure") { stateSpending.push({ account: f.name, name: r.name, purpose: r.purpose || "", amount: Number(r.amount) || 0, date: r.date, type: "" }); continue; }
+          if (r.kind !== "contribution" && r.kind !== "inkind") continue;
+          itemized += r.amount;
+          const ref = `${f.sub}|${r.norm}`, p = parseLocal(r.name);
+          let g = slots.get(ref);
+          if (!g) { g = { key: `local:${ref}`, local: ref, county: f.county, name: r.name, city: "", st: "", zip: "", employer: "", occupation: "", type: p.person ? "IND" : "", zipOnly: true, refs: [`L|${ref}`],
+            federal: 0, stateAmt: 0, localAmt: 0, fedCount: 0, stateCount: 0, localCount: 0, firstDate: null, lastDate: null }; slots.set(ref, g); }
+          for (const [k, v] of [["city", r.city], ["st", r.state], ["zip", r.zip], ["employer", r.employer], ["occupation", r.occupation]]) if (!g[k] && v) g[k] = v;
+          g.localAmt += r.amount; g.localCount++;
+          if (r.date) { if (!g.firstDate || r.date < g.firstDate) g.firstDate = r.date; if (!g.lastDate || r.date > g.lastDate) g.lastDate = r.date; }
+        }
+        const unread = d0.prepare("SELECT COUNT(*) n FROM local_doc WHERE filer_id = ? AND kind IN ('cfd','interim') AND efiled = 0 AND extract_status != 'done'").get(id).n;
+        localAccountsRead.push({ filerId: f.id, name: f.name, office: f.office, county: f.county, itemized: round2(itemized), held, heldAmt: round2(heldAmt), unread });
+      }
+      groups.push(...slots.values());
+    }
+
     const before = groups.length;
     const merged = mergeDonorGroups(groups, {
-      weight: (g) => g.federal + g.stateAmt,
+      weight: (g) => g.federal + g.stateAmt + (g.zipOnly ? 0 : g.localAmt), // a fuller federal or state record gives the name
+      links: merge?.links() || [],
       combine: (into, from) => {
+        into.localAmt += from.localAmt; into.localCount += from.localCount; into.refs.push(...from.refs);
         into.federal += from.federal; into.stateAmt += from.stateAmt; into.fedCount += from.fedCount; into.stateCount += from.stateCount;
         if (from.firstDate && (!into.firstDate || from.firstDate < into.firstDate)) into.firstDate = from.firstDate;
         if (from.lastDate && (!into.lastDate || from.lastDate > into.lastDate)) into.lastDate = from.lastDate;
         for (const f of ["employer", "occupation", "city", "st", "zip", "type"]) if (!into[f] && from[f]) into[f] = from[f];
       },
     });
-    const donors = merged.map((d) => ({ ...d, federal: round2(d.federal), stateAmt: round2(d.stateAmt), total: round2(d.federal + d.stateAmt), count: d.fedCount + d.stateCount }))
+    const queue = localAccountsRead.length ? await possibleMatches(merged) : { items: [], total: 0, amount: 0 };
+    const approved = new Set((merge?.links() || []).map(([l]) => l));
+    const donors = merged.map(({ zipOnly, ...d }) => ({ ...d, federal: round2(d.federal), stateAmt: round2(d.stateAmt), localAmt: round2(d.localAmt), total: round2(d.federal + d.stateAmt + d.localAmt), count: d.fedCount + d.stateCount + d.localCount,
+      possible: queue.byRef?.get(d.refs[0]) || 0, approved: d.refs.filter((r) => approved.has(r)).length }))
       .sort((a, b) => b.total - a.total);
+    delete queue.byRef;
+    const systems = (d) => Number(d.federal !== 0) + Number(d.stateAmt !== 0) + Number(d.localAmt !== 0);
     const value = {
-      donors, coverage, stateAccounts, stateSpending, committees, cycles,
+      donors, coverage, stateAccounts, localAccounts: localAccountsRead, queue, stateSpending, committees, cycles,
       conduits: { ...conduits, total: Math.round(conduits.total) }, transfersDropped: Math.round(transfersDropped), mergedRecords: before - donors.length,
       totals: { donors: donors.length, federal: Math.round(donors.reduce((a, d) => a + d.federal, 0)), state: Math.round(donors.reduce((a, d) => a + d.stateAmt, 0)),
-        both: donors.filter((d) => d.federal && d.stateAmt).length, gifts: donors.reduce((a, d) => a + d.count, 0) },
+        local: Math.round(donors.reduce((a, d) => a + d.localAmt, 0)), both: donors.filter((d) => systems(d) > 1).length, gifts: donors.reduce((a, d) => a + d.count, 0) },
     };
     builtCache.set(sig, { at: Date.now(), value });
     if (builtCache.size > 4) builtCache.delete(builtCache.keys().next().value);
     return value;
+  }
+  // Local donors on this page who share a name with another donor on it
+  async function possibleMatches(merged) {
+    let zc = {};
+    try { zc = await zipCounty(); } catch { /* one kind of evidence less */ }
+    const byName = new Map(), items = [], byRef = new Map();
+    for (const d of merged) { if (d.local && d.refs.every((r) => r.startsWith("L|"))) continue; const p = parseLocal(d.name), k = nameKey(p); if (k) (byName.get(k) || byName.set(k, []).get(k)).push({ d, p }); }
+    for (const l of merged) {
+      if (!l.local || !l.refs.every((r) => r.startsWith("L|")) || isPlaceholder(l.name)) continue;
+      const p = parseLocal(l.name), k = nameKey(p), near = (k && byName.get(k)) || [];
+      const list = near.filter((x) => compatible(p, x.p)).map((x) => ({ ...x, donorKey: x.d.refs.find((r) => r.startsWith("K|"))?.slice(2) })).filter((x) => x.donorKey && (!merge || x.d.refs.filter((r) => r.startsWith("K|")).every((r) => merge.open(l.local, r.slice(2)))));
+      if (!list.length) continue;
+      const rivals = names?.rivals(l.local) ?? null;
+      const matches = list.map(({ d, p: dp, donorKey }) => ({ donorKey, name: d.name, city: d.city, state: d.st, zip: d.zip, employer: d.employer, federal: round2(d.federal), stateAmt: round2(d.stateAmt), total: round2(d.federal + d.stateAmt), n: d.fedCount + d.stateCount,
+        ...weigh({ p, county: l.county, employer: l.employer }, { p: dp, zip: d.zip, city: d.city, state: d.st, employer: d.employer }, { zipCounty: zc, cityCounty: names?.cityCounty() || {}, rivals }) })).sort((a, b) => b.strength - a.strength || b.total - a.total).slice(0, 8);
+      items.push({ local: l.local, name: l.name, county: l.county, city: l.city, zip: l.zip, employer: l.employer, total: round2(l.localAmt), n: l.localCount, strength: matches[0].strength, matches });
+      byRef.set(l.refs[0], matches.length);
+    }
+    items.sort((a, b) => b.strength - a.strength || b.total - a.total);
+    return { items: items.slice(0, 500), total: items.length, amount: Math.round(items.reduce((a, i) => a + i.total, 0)), byRef };
   }
   const guard = (fn) => async (req, res) => {
     try { await fn(req, res); }

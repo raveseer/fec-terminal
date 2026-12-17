@@ -41,10 +41,10 @@ export function createNames({ db, dataDir, busy = () => false }) {
   function open(file, info) {
     const d = new DatabaseSync(file, { readOnly: true });
     const ranges = Object.fromEntries(d.prepare("SELECT kind, lo, hi FROM meta").all().map((r) => [r.kind, r]));
-    const next = { d, file, ranges, find: d.prepare("SELECT n.key, n.name, n.total, n.n, n.info, n.words FROM fts JOIN names n ON n.id = fts.rowid WHERE fts MATCH ? AND fts.rowid BETWEEN ? AND ? ORDER BY fts.rowid") };
+    const next = { d, file, ranges, find: d.prepare("SELECT n.key, n.name, n.total, n.n, n.info, n.words FROM fts JOIN names n ON n.id = fts.rowid WHERE fts MATCH ? AND fts.rowid BETWEEN ? AND ? ORDER BY fts.rowid"), rival: d.prepare("SELECT rivals FROM pairs WHERE local = ?") };
     const old = ix;
     ix = next;
-    Object.assign(state, { builtAt: Date.now(), seconds: info.seconds, counts: info.counts, error: null });
+    Object.assign(state, { builtAt: Date.now(), seconds: info.seconds, counts: info.counts, pairs: info.pairs, error: null });
     if (old) { try { old.d.close(); fs.unlinkSync(old.file); } catch { /* cleared at the next start */ } }
   }
 
@@ -73,7 +73,7 @@ export function createNames({ db, dataDir, busy = () => false }) {
           open(file, info);
           sig = was;
           for (const [k, v] of fresh) if (v.at < started) fresh.delete(k); // those are in the new index
-          console.log(`[names] ${info.names.toLocaleString()} names indexed in ${info.seconds}s`);
+          console.log(`[names] ${info.names.toLocaleString()} names indexed, ${info.pairs.toLocaleString()} local donors with a possible match, in ${info.seconds}s`);
           done(null);
         } catch (e) { done(e.message); }
       });
@@ -114,6 +114,10 @@ export function createNames({ db, dataDir, busy = () => false }) {
       return hit && [...new Set([...hit.map((h) => h.key), ...(p.words.length ? freshKeys(p) : [])])];
     },
     freshDonorKeys: (q) => { const p = parseQuery(q); return p.words.length ? freshKeys(p) : []; },
+    // county and city donors with a possible match elsewhere, for the merge queue (server/merge.js)
+    pairs: () => (ix ? ix.d.prepare("SELECT * FROM pairs").all().map((p) => ({ ...p, matches: JSON.parse(p.matches) })) : []),
+    cityCounty() { if (ix && !ix.cities) { try { ix.cities = JSON.parse(ix.d.prepare("SELECT v FROM facts WHERE k = 'cityCounty'").get()?.v || "{}"); } catch { ix.cities = {}; } } return ix?.cities || {}; },
+    rivals: (local) => ix?.rival.get(local)?.rivals ?? null, // how many state and federal donors share that name
     // Near misses for "did you mean": donors sharing the first letters of any word. Wide on purpose; the
     // caller ranks them by likeness.
     nearDonors(q, limit = 300) {

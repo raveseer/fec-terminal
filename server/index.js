@@ -13,6 +13,7 @@ import { registerStatehouse } from "./statehouse.js";
 import { registerLocal } from "./local.js";
 import { registerTnState } from "./tnstate.js";
 import { createNames } from "./names.js";
+import { registerMerge } from "./merge.js";
 import { registerUpkeep, jobDue, nextDue, hourAt, nightHour } from "./upkeep.js";
 import { cacheGet, cacheSet, cacheGetWithAge, cacheGetStale, cacheCount, cacheFlush, settingGet, settingSet, persistent,
          dbStorageStats, dbCompact, tnEntityUpsertMany, tnEntityNewSince,
@@ -843,7 +844,7 @@ app.get("/api/donors/history", (req, res) => {
   if (!key) return res.status(400).json({ error: { message: "Missing donor key." } });
   const history = buildDonorHistory(key);
   if (!history) return res.status(404).json({ error: { message: "No stored contributions for that donor key." } });
-  res.json({ ...history, watched: watchHas(key) });
+  res.json({ ...history, watched: watchHas(key), local: merge?.localGiftsOf([key]) || null }); // local: county and city gifts someone confirmed as this donor's
 });
 
 // ---- donor watchlist ----
@@ -4684,9 +4685,11 @@ Write a 150-220 word analysis of where the money comes from and where it goes: n
 const tnx = registerTnExplorer(app, { fecFetch, moneySearchAll, wantsRefresh, TTL });
 const statehouse = registerStatehouse(app, { normalizeEmployerName });
 const local = registerLocal(app);
+// ---- the merge queue: local donors matched to state and federal ones after approval ----
+const merge = persistent ? registerMerge(app, { db: rawDb(), names }) : null;
 registerTnState(app, { normalizeEmployerName, lobbyIndex: statehouse.lobbyIndex, fecFetch, wantsRefresh });
 registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh, TTL, normalizeDonorKey, normDate, ingestScheduleA,
-  tnLedgerData, parseTnContributor, normalizeEmployerName, lobbyIndex: statehouse.lobbyIndex });
+  tnLedgerData, parseTnContributor, normalizeEmployerName, lobbyIndex: statehouse.lobbyIndex, db: rawDb, merge, names });
 
 // ---- Tennessee filed-report backfill: put every account's itemized rows in the ledger ----
 // The ledger only ever held accounts someone had opened (three, in practice), so By place, the

@@ -230,6 +230,17 @@ exists:
 - Responses are compressed (brotli/gzip), hashed assets are cached for a year, district
   GeoJSON is streamed from disk with ETags, and fonts are bundled (no Google Fonts request).
 
+**One page per candidate, and the merge queue.** Tennessee → Candidate lists every donor across a
+candidate's federal committees, state account and county or city campaigns, with what each gave in
+each system. Local accounts are found by name, so you tick the ones that are the same person (an only
+match is ticked for you). Records merge by themselves on name and ZIP. Nearly all local reports give
+only a name, so a shared name is marked **possible match** and left out of the donor's combined total
+until you approve it. The queue, on the candidate's page and for every county under Tennessee → **Merge
+queue**, shows the evidence for and against (lives in that county, same employer, the only one by that
+name, how many share it), lets you approve, rule out, or approve all the strong single matches
+together, and undoes any of it. Approved local gifts also show in the donor's history on the Donors
+tab. Nothing changes in the filings themselves.
+
 **Instant name search.** Every stored name (federal candidates and committees, state accounts, county
 and city accounts, and donors in all three) is in one full-text index with its totals worked out
 ahead. The top search box, the Donors tab and the candidate page answer from stored records and make
@@ -319,6 +330,8 @@ it they answer from stored records only.
 - `/api/tn/legislature`, `/api/tn/legislature/member?chamber=H|S&district=`
 - `GET|POST /api/tn/auto`, `POST /api/tn/auto/run`
 - `GET /api/tn/backfill`, `POST /api/tn/backfill/start|stop` — load every account's filed reports
+- `GET /api/tn/merge/queue` (`county`, `strength`, `min`, `q`, `offset`), `GET /api/tn/merge/done`
+- `POST /api/tn/merge` (`{items: [{local, donor}], decision: "same" | "different"}`), `POST /api/tn/merge/strong` (`{expect}`), `POST /api/tn/merge/undo` (`{batch}` or `{local, donor}`)
 - `GET /api/tn/local/follows`, `POST /api/tn/local/follow` — read first: `{filerId}` or `{sub, office}`, with `on: false` to stop
 - `POST /api/tn/local/reader/auto` — background reading: `{enabled, since, fromHour, toHour, includeEfiled, subs}`
 - `GET|POST /api/admin/backup`, `POST /api/admin/backup-schedule` (`{enabled, everyHours, keep}`)

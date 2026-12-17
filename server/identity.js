@@ -15,13 +15,14 @@
 const TITLES = new Set(["MR", "MRS", "MS", "MISS", "DR", "HON", "REV", "SEN", "REP", "GOV", "JUDGE", "MD", "DDS", "PHD", "ESQ", "CPA", "DO"]);
 const SUFFIXES = new Set(["JR", "SR", "II", "III", "IV", "V"]);
 const ORG_TAIL = /\s+(INCORPORATED|INC|LLC|L L C|CORPORATION|CORP|COMPANY|CO|LTD|LP|LLP|PLLC|PLC|PC|PA|POLITICAL ACTION COMMITTEE|PAC|FEDERAL PAC|FED PAC)$/;
+const CORPORATE = /^(LLC|L L C|INC|INCORPORATED|CORP|CORPORATION|CO|COMPANY|LTD|LP|L P|LLP|PLLC|PLC|PC|P C|PA|PAC|USA|THE|NA)( (LLC|INC|LP|LTD|PAC|THE))*$/; // what follows the comma in "AMAZON SERVICES, LLC"
 const clean = (v) => String(v || "").toUpperCase().replace(/[^A-Z0-9, ]/g, " ").replace(/\s+/g, " ").trim();
 
 // -> { person, last, first, given, suffix } | { person: false, org }
 export function parseDonorName(name) {
   const c = clean(name);
   const comma = c.indexOf(",");
-  if (comma <= 0) {
+  if (comma <= 0 || CORPORATE.test(c.slice(comma + 1).replace(/,/g, " ").replace(/\s+/g, " ").trim())) {
     let org = c.replace(/,/g, " ").replace(/\s+/g, " ").trim();
     for (let i = 0; i < 3; i++) org = org.replace(ORG_TAIL, "").trim();
     return { person: false, org: org.replace(/^THE /, "") };
@@ -68,7 +69,11 @@ export function looseBase({ name, zip = "" }, parsed = null) {
 // Union-find merge of donor groups. `groups` items need { name, state|st, zip }; `combine(into, from)`
 // folds one group into another. Returns the merged list; each survivor gets `variants` (count of
 // source records) and keeps the fields of its largest member.
-export function mergeDonorGroups(groups, { weight = (g) => g.total || 0, combine } = {}) {
+// Two additions for county and city donors, most of whom are a bare name on a report:
+//   g.zipOnly   this record may join another only on name AND ZIP, never on name and state
+//   links       pairs of record references ([ref, ref]) a person has confirmed as the same donor;
+//               each group lists its own in g.refs
+export function mergeDonorGroups(groups, { weight = (g) => g.total || 0, combine, links = [] } = {}) {
   const parent = groups.map((_, i) => i);
   const find = (i) => { while (parent[i] !== i) { parent[i] = parent[parent[i]]; i = parent[i]; } return i; };
   const seen = new Map();
@@ -81,11 +86,17 @@ export function mergeDonorGroups(groups, { weight = (g) => g.total || 0, combine
   }
   groups.forEach((g, i) => {
     for (const k of identityKeys({ name: g.name, state: g.state ?? g.st, zip: g.zip }, initials)) {
+      if (g.zipOnly && !k.startsWith("L|")) continue;
       const j = seen.get(k);
       if (j == null) seen.set(k, i);
       else { const a = find(i), b = find(j); if (a !== b) parent[a] = b; }
     }
   });
+  if (links.length) {
+    const at = new Map();
+    groups.forEach((g, i) => { for (const r of g.refs || []) at.set(r, i); });
+    for (const [x, y] of links) { const i = at.get(x), j = at.get(y); if (i == null || j == null) continue; const a = find(i), b = find(j); if (a !== b) parent[a] = b; }
+  }
   const buckets = new Map();
   groups.forEach((g, i) => { const r = find(i); (buckets.get(r) || buckets.set(r, []).get(r)).push(g); });
   const out = [];

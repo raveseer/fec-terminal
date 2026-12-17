@@ -4198,6 +4198,16 @@ function DonorsPanel({ onDrillTn, seed }) {
               </div>
             )}
 
+            {hist.data.local && (
+              <div style={{ padding: "12px 16px", borderBottom: "1px solid var(--line)" }}>
+                <div className="fec-ai-label">County and city gifts, merged by you</div>
+                <div className="sub" style={{ marginBottom: 6 }}>{fmtUSD(hist.data.local.total)} in {hist.data.local.count} gift{hist.data.local.count === 1 ? "" : "s"}, on top of the totals above. Undo under Tennessee → Merge queue → Decided.</div>
+                <div className="fec-table-wrap" style={{ maxHeight: 260, overflowY: "auto" }}><table className="fec-table"><tbody>
+                  {hist.data.local.gifts.map((g, i) => <tr key={i}><td style={{ whiteSpace: "nowrap" }}>{g.date || "—"}</td><td>{g.recipient}<div className="sub">{[g.office, `${g.county} County`].filter(Boolean).join(" · ")}{g.kind === "inkind" ? " · in-kind" : ""}</div></td><td className="amt">{fmtUSD(g.amount)}</td></tr>)}
+                </tbody></table></div>
+              </div>
+            )}
+
             {(byCycle || []).length > 0 && (
               <div style={{ padding: "12px 16px", borderBottom: "1px solid var(--line)" }}>
                 <div className="fec-ai-label">Giving by cycle</div>
