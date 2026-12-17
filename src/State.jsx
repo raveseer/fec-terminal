@@ -164,11 +164,12 @@ export function Results({ onCandidate }) {
   const [el, setEl] = useState(""); const [office, setOffice] = useState(null); const [county, setCounty] = useState("");
   useEffect(() => { if (list?.elections?.length && !el) setEl(list.elections[0].id); }, [list, el]);
   const [idx, e1] = useFetch(el ? `/api/tn/results?${qs({ election: el })}` : null, [el]);
+  useEffect(() => { if (idx?.offices?.length && !office) setOffice({ office: idx.offices[0].office, etype: idx.offices[0].etype }); }, [idx]); // eslint-disable-line react-hooks/exhaustive-deps
   const [d, e2] = useFetch(el && office ? `/api/tn/results?${qs({ election: el, office: office.office, type: office.etype, county })}` : null, [el, office?.office, office?.etype, county]);
   const err = e0 || e1 || e2;
   return (
     <>
-      <p className="tx-lede">Votes beside the money: official precinct results from the Secretary of State, totalled by county. Pick an election and a race; open a candidate to see who funded them.</p>
+      <p className="tx-lede">Official results by county. Pick an election and a race, then open a candidate to see who paid for the campaign.</p>
       <div className="tx-panel">
         <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
           <select style={inputStyle} value={el} onChange={(e) => { setEl(e.target.value); setOffice(null); setCounty(""); }} aria-label="Election">{list?.elections.map((x) => <option key={x.id} value={x.id}>{x.date}</option>)}</select>

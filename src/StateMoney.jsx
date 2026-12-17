@@ -1,5 +1,6 @@
 // Tennessee → Donors and state money: companies the state pays and who gives on their behalf, and the
 // gifts legislators received around each bill they voted on. Facts and dates only; nothing is scored.
+import { go } from "./route.js";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { fmtUSD, fmtUSDshort, fmtNum, timeAgo, downloadCSV, getJSON } from "./lib.js";
 
@@ -81,7 +82,9 @@ function Company({ id, onClose, onOpenDonor, onChanged }) {
 
 function Companies({ seed, onOpenDonor, onNames }) {
   const [f, setF] = useState({ q: "", who: "", office: "", days: 90, near: "", public: "", sort: "given" }), [off, setOff] = useState(0), [open, setOpen] = useState(seed?.company || null);
-  useEffect(() => { if (seed?.company) setOpen(seed.company); }, [seed?.t]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (seed?.t) setOpen(seed.company || null); }, [seed?.t]); // eslint-disable-line react-hooks/exhaustive-deps
+  const moved = useRef(false);
+  useEffect(() => { if (open) moved.current = true; if (moved.current) go({ view: "tennessee", sub: "paid", company: open }); }, [open]);
   const set = (k) => (v) => { setF((x) => ({ ...x, [k]: v })); setOff(0); };
   const { d, err, busy, reload } = useGet(`/api/tn/paid?${qs({ ...f, offset: off || "" })}`);
   const csv = () => downloadCSV("tn-state-paid-donors.csv", ["company", "contracts", "contract_maximum", "grants", "grant_total", "given_to_state_candidates", "by_company_or_pac", "by_employees", `within_${f.days}_days`, "gifts", "last_gift"], (d?.rows || []).map((r) => [r.names.join(" | "), r.contracts, r.contractTotal, r.incentives, r.incentiveTotal, r.given, r.self, r.staff, r.near, r.gifts, r.last]));
@@ -248,16 +251,17 @@ function DonorVotes({ who, days, onDays, onClose, onBill }) {
 
 function Bills({ seed, onOpenDonor, onCompany }) {
   const status = useGet("/api/tn/votes/status"), s = status.d, [err2, setErr] = useState(null);
-  const [f, setF] = useState({ q: "", session: "", subject: "", contested: "1", sort: "date", days: 90 }), [off, setOff] = useState(0), [pick, setPick] = useState(null), [who, setWho] = useState(seed?.votes || null);
-  useEffect(() => { if (seed?.votes) { setWho(seed.votes); setPick(null); } }, [seed?.t]); // eslint-disable-line react-hooks/exhaustive-deps
+  const [f, setF] = useState({ q: "", session: "", subject: "", contested: "1", sort: "date", days: 90 }), [off, setOff] = useState(0), [pick, setPick] = useState(seed?.bill ? { id: seed.bill } : null), [who, setWho] = useState(seed?.votes || null);
+  useEffect(() => { if (seed?.t) { setWho(seed.votes || null); setPick(seed.bill ? { id: seed.bill } : null); } }, [seed?.t]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { go({ view: "tennessee", sub: "paid", tab: "bills", ...(pick ? { bill: pick.id } : who ? { dk: who.dk, org: who.org, rid: who.rid, name: who.name } : {}) }); }, [pick, who]);
   useEffect(() => { if (!s?.running) return undefined; const t = setInterval(status.reload, 4000); return () => clearInterval(t); }, [s?.running, status.reload]);
   const ready = s?.sessions?.some((x) => x.rolls > 0), set = (k) => (v) => { setF((x) => ({ ...x, [k]: v, ...(k === "session" ? { subject: "" } : {}) })); setOff(0); };
   const { d, err, busy } = useGet(ready ? `/api/tn/votes/bills?${qs({ ...f, offset: off || "", n: s.sessions.length })}` : null);
-  const go = async () => { setErr(null); try { await post("/api/tn/votes/load"); status.reload(); } catch (e) { setErr(e.message); } };
+  const loadVotes = async () => { setErr(null); try { await post("/api/tn/votes/load"); status.reload(); } catch (e) { setErr(e.message); } };
   return (
     <>
       {status.err && <div className="fec-error" role="alert">{status.err}</div>}
-      <Loader s={s} onLoad={go} err={err2} />
+      <Loader s={s} onLoad={loadVotes} err={err2} />
       {who && ready && <DonorVotes who={who} days={f.days} onDays={set("days")} onClose={() => setWho(null)} onBill={setPick} />}
       {pick && <Bill pick={pick} days={f.days} onDays={set("days")} onClose={() => setPick(null)} onOpenDonor={onOpenDonor} onDonorVotes={setWho} onCompany={onCompany} />}
       {ready && <>
@@ -281,16 +285,18 @@ function Bills({ seed, onOpenDonor, onCompany }) {
 }
 
 export default function StateMoney({ seed, onOpenDonor }) {
-  const [view, setView] = useState(seed?.votes ? "bills" : "companies"), [to, setTo] = useState(seed), [n, setN] = useState(0);
-  useEffect(() => { if (seed?.t) { setTo(seed); setView(seed.votes ? "bills" : "companies"); } }, [seed?.t]); // eslint-disable-line react-hooks/exhaustive-deps
+  const wants = (s) => (s?.votes || s?.bill ? "bills" : ["names", "bills"].includes(s?.tab) ? s.tab : "companies");
+  const [view, setView] = useState(wants(seed)), [to, setTo] = useState(seed), [n, setN] = useState(0);
+  useEffect(() => { if (seed?.t) { setTo(seed); setView(wants(seed)); } }, [seed?.t]); // eslint-disable-line react-hooks/exhaustive-deps
+  const tab = (v) => { setTo(null); setView(v); go({ view: "tennessee", sub: "paid", tab: v === "companies" ? "" : v }); };
   const company = (key) => { setTo({ company: key, t: Date.now() }); setView("companies"); };
   return (
     <>
       <p className="tx-lede">Donors beside <b>state money</b>: companies with state contracts or grants whose PACs and employees give to state candidates, and the gifts legislators received around <b>each bill they voted on</b>. Facts and dates only.</p>
       <div className="tx-subnav" role="tablist" aria-label="Donors and state money views" style={{ display: "inline-flex" }}>
-        {[["companies", "Companies the state pays"], ["names", "Names to check"], ["bills", "Bills and votes"]].map(([id, l]) => <button key={id} role="tab" aria-selected={view === id} onClick={() => setView(id)}>{l}</button>)}
+        {[["companies", "Companies the state pays"], ["names", "Names to check"], ["bills", "Bills and votes"]].map(([id, l]) => <button key={id} role="tab" aria-selected={view === id} onClick={() => tab(id)}>{l}</button>)}
       </div>
-      {view === "companies" && <Companies key={n} seed={to} onOpenDonor={onOpenDonor} onNames={() => setView("names")} />}
+      {view === "companies" && <Companies key={n} seed={to} onOpenDonor={onOpenDonor} onNames={() => tab("names")} />}
       {view === "names" && <Names onChanged={() => setN((x) => x + 1)} />}
       {view === "bills" && <Bills seed={to} onOpenDonor={onOpenDonor} onCompany={company} />}
     </>

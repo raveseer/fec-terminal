@@ -107,6 +107,7 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
     } catch { return []; }
   }
 
+  app.get("/api/tn/candidate/top", (_req, res) => res.json({ rows: (names?.top("state", 12, (e) => e.kind === "candidate" && e.total > 0) || []).map((e) => ({ tnId: e.key, name: e.name, office: e.office, district: e.district, party: e.party, total: e.total })) }));
   app.get("/api/tn/candidate/find", async (req, res) => {
     const q = qstr(req.query.q).trim();
     const toks = tokensOf(q);

@@ -1,6 +1,7 @@
 // Tennessee → Local: county and city campaign filings from the county election commissions that
 // publish online, plus the reader that turns scanned paper reports into rows and the queue where a
 // person confirms what the reader was not sure of.
+import { go } from "./route.js";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { fmtUSD, fmtNum, timeAgo, downloadCSV, getJSON } from "./lib.js";
 
@@ -365,6 +366,7 @@ function FilerPage({ id, onClose, onOpenDoc, onFollow, refreshKey }) {
 //  Section
 // =============================================================================================
 export default function Local({ seed }) {
+  const moved = useRef(false); // the reader has opened an account here, so closing it changes the address too
   const [view, setView] = useState("filers");
   const [src, setSrc] = useState(null); const [err, setErr] = useState(null);
   const [sub, setSub] = useState(""); const [q, setQ] = useState(""); const [office, setOffice] = useState(""); const [active, setActive] = useState(false); const [mine, setMine] = useState(false);
@@ -372,8 +374,9 @@ export default function Local({ seed }) {
   const [sq, setSq] = useState(""); const [skind, setSkind] = useState("in"); const [found, setFound] = useState(null);
   const [queue, setQueue] = useState(null); const [tick, setTick] = useState(0); const [limit, setLimit] = useState(25);
   const first = useRef(true);
+  useEffect(() => { if (filerId) moved.current = true; if (moved.current) go({ view: "tennessee", sub: "local", filer: filerId }); }, [filerId]);
   const [up, setUp] = useState({ county: "", filer: "", office: "", name: "", filed: "" }); const [upMsg, setUpMsg] = useState(null); const fileRef = useRef(null);
-  useEffect(() => { if (seed?.filerId) { setSub(""); setOffice(""); setQ(""); setDocId(null); setView("filers"); setFilerId(seed.filerId); } else if (seed?.donor) { setSub(""); setDocId(null); setSkind("in"); setSq(seed.donor); setView("search"); first.current = false; } }, [seed?.filerId, seed?.donor, seed?.t]);
+  useEffect(() => { if (seed?.filerId) { setSub(""); setOffice(""); setQ(""); setDocId(null); setView("filers"); setFilerId(seed.filerId); } else if (seed?.donor) { setSub(""); setDocId(null); setSkind("in"); setSq(seed.donor); setView("search"); first.current = false; } else if (seed?.plain) { setDocId(null); setFilerId(null); } }, [seed?.filerId, seed?.donor, seed?.t]); // eslint-disable-line react-hooks/exhaustive-deps
   const upload = async (e) => {
     e.preventDefault();
     const file = fileRef.current?.files?.[0];

@@ -34,6 +34,13 @@ export function pacBases(name) {
   while (words.length > 1 && TAIL.has(words[words.length - 1])) { words = words.slice(0, -1); out.push(words); }
   return out;
 }
+// One organization's spellings in one state, for listing them together: "THE HOME DEPOT, INC. PAC" and
+// "HOME DEPOT INC. POLITICAL ACTION COMMITTEE" share a key, its PAC and the company itself do not.
+export function sameOrg({ name, state, type }) {
+  if (!state || !isOrgName(name, type)) return null;
+  const bases = pacBases(name), k = bases.length ? `${join(bases[bases.length - 1])}|PAC` : orgKey(name);
+  return k.length >= 5 ? `${k}|${state}` : null;
+}
 // Who a donor is as an organization: { key, words, exact } against the set of companies the state pays.
 // A single word left over from a PAC's name ("STAND FOR TENNESSEE PAC" → "STAND") is never exact.
 export function donorOrg(name, isPayee = () => false) {

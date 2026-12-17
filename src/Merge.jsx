@@ -20,7 +20,7 @@ function QueueItem({ it, busy, onDecide, onOpenDonor }) {
           <b style={{ fontWeight: 600 }}>{it.name}</b> <span className="sub">· {it.county} County campaigns · {fmtUSD(it.total)} in {gifts(it.n)}{[it.city, it.zip, it.employer].some(Boolean) ? ` · ${[it.city, it.zip, it.employer].filter(Boolean).join(", ")}` : ""}</span>
           {it.to?.length > 0 && <div className="sub">gave to {it.to.map((t) => `${t.recipient}${t.office ? ` (${t.office})` : ""}`).join("; ")}</div>}
         </div>
-        <button className="fec-btn ghost sm" disabled={busy} onClick={() => onDecide([{ local: it.local }], "different")} title="This local donor is none of these people; do not suggest them again">{it.matches.length > 1 ? "None of these" : "Not the same"}</button>
+        {it.matches.length > 1 && <button className="fec-btn ghost sm" disabled={busy} onClick={() => onDecide([{ local: it.local }], "different")} title="This local donor is none of these people; do not suggest them again">None of these</button>}
       </div>
       {it.matches.map((m) => (
         <div key={m.donorKey} style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "center", flexWrap: "wrap", margin: "8px 0 0 10px", paddingLeft: 10, borderLeft: `3px solid ${LEVEL[m.strength]?.[1]}` }}>
@@ -35,7 +35,8 @@ function QueueItem({ it, busy, onDecide, onOpenDonor }) {
           </div>
           <span style={{ display: "flex", gap: 6 }}>
             <button className="fec-btn sm" disabled={busy} onClick={() => onDecide([{ local: it.local, donor: m.donorKey }], "same")}>Same donor</button>
-            {it.matches.length > 1 && <button className="fec-btn ghost sm" disabled={busy} onClick={() => onDecide([{ local: it.local, donor: m.donorKey }], "different")} title="Rule out this one and keep the others">Not this one</button>}
+            {it.matches.length > 1 ? <button className="fec-btn ghost sm" disabled={busy} onClick={() => onDecide([{ local: it.local, donor: m.donorKey }], "different")} title="Rule out this one and keep the others">Not this one</button>
+              : <button className="fec-btn ghost sm" disabled={busy} onClick={() => onDecide([{ local: it.local }], "different")} title="Do not suggest this pair again">Not the same</button>}
           </span>
         </div>
       ))}
@@ -96,11 +97,14 @@ export default function MergeQueue({ onOpenDonor }) {
   useEffect(() => { const t = setTimeout(load, 150); return () => clearTimeout(t); }, [load]);
   useEffect(() => { if (!data?.building) return undefined; const t = setInterval(load, 4000); return () => clearInterval(t); }, [data?.building, load]);
   const d = useDecide(load);
+  const [hidden, setHidden] = useState(() => new Set()); // a decided donor leaves the list at once; the counts follow
+  useEffect(() => setHidden(new Set()), [data]);
+  const decide = (list, decision) => { if (decision === "same" || !list[0].donor) setHidden((s) => new Set([...s, ...list.map((x) => x.local)])); return d.decide(list, decision).then(() => setHidden(new Set())); };
   const set = (p) => { setF((x) => ({ ...x, ...p })); setOffset(0); };
   const n = data?.counts || {};
   return (
     <>
-      <p className="tx-lede">County and city reports mostly give a donor’s name and nothing else. Where that name also belongs to a <b>state or federal donor</b>, the pair waits here with the evidence. <b>Nothing is added together until you approve it</b>, and every decision can be undone.</p>
+      <p className="tx-lede">Is this local donor the same person who gave to a state or federal campaign? Press <b>Same donor</b> and their gifts are added together everywhere in the app. Nothing is merged until you say so, and every decision can be undone.</p>
       <div className="tx-panel">
         <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
           <div className="tx-seg" role="group" aria-label="Queue or decisions">{[["waiting", "Waiting"], ["done", "Decided"]].map(([v, l]) => <button key={v} aria-pressed={view === v} onClick={() => setView(v)}>{l}</button>)}</div>
@@ -111,6 +115,7 @@ export default function MergeQueue({ onOpenDonor }) {
             <label style={{ fontSize: 13, color: "var(--muted)" }}>gave at least $<input style={{ ...inputStyle, width: 80, marginLeft: 4 }} inputMode="numeric" value={f.min} onChange={(e) => set({ min: e.target.value.replace(/\D/g, "") })} aria-label="Smallest local total" /></label>
           </>}
         </div>
+        {view === "waiting" && <div className="tx-note">{{ strong: "The name matches, and either only one state or federal donor has it and they live in the same county, or the employer matches too.", fair: "The name matches with one other sign, such as the county or employer. Worth a look.", weak: "Only the name matches. Common names are often different people." }[f.strength]} Press a donor’s name to see their full history first.</div>}
         <Undo last={d.last} busy={d.busy} onUndo={() => d.undo()} />
         {(err || d.err) && <div className="fec-error" role="alert">{d.err || err}</div>}
       </div>
@@ -118,10 +123,10 @@ export default function MergeQueue({ onOpenDonor }) {
         <div className="tx-panel" style={{ padding: 0, overflow: "hidden" }}>
           <div style={{ display: "flex", justifyContent: "space-between", gap: 10, padding: "12px 16px", alignItems: "center", flexWrap: "wrap", borderBottom: "1px solid var(--line)" }}>
             <span className="sub">{fmtNum(data.total)} local donor{data.total === 1 ? "" : "s"}, {fmtUSD(data.amount)} in local gifts{data.builtAt ? ` · compared ${timeAgo(data.builtAt)}` : ""}</span>
-            {f.strength === "strong" && data.single > 1 && <button className="fec-btn sm" disabled={d.busy} onClick={() => window.confirm(`Merge ${data.single} local donors at once? Each has strong evidence and only one possible match. You can undo all of them together.`) && d.strong(f, data.single)}>Approve all {fmtNum(data.single)} with a single match</button>}
+            {f.strength === "strong" && data.single > 1 && <button className="fec-btn ghost sm" disabled={d.busy} onClick={() => window.confirm(`Merge ${data.single} local donors at once? Each has strong evidence and only one possible match. You can undo all of them together.`) && d.strong(f, data.single)}>Approve all {fmtNum(data.single)} with a single match</button>}
           </div>
           {data.items.length === 0 && <div className="sub" style={{ padding: 16 }}>Nothing is waiting with these settings.</div>}
-          {data.items.map((it) => <QueueItem key={it.local} it={it} busy={d.busy} onDecide={d.decide} onOpenDonor={onOpenDonor} />)}
+          {data.items.filter((it) => !hidden.has(it.local)).map((it) => <QueueItem key={it.local} it={it} busy={d.busy} onDecide={decide} onOpenDonor={onOpenDonor} />)}
           {data.total > 50 && <div className="fec-pager"><button onClick={() => setOffset(Math.max(0, offset - 50))} disabled={!offset}>◂ Prev</button><span className="fec-tag">{fmtNum(offset + 1)}–{fmtNum(Math.min(offset + 50, data.total))} of {fmtNum(data.total)}</span><button onClick={() => setOffset(offset + 50)} disabled={offset + 50 >= data.total}>Next ▸</button></div>}
         </div>
       ))}

@@ -72,6 +72,7 @@ export const css = `
   .app-nav::-webkit-scrollbar { display:none; }
   .app-nav button { background:none; border:none; color:var(--muted); font-size:14px; font-weight:500; padding:0 13px; cursor:pointer;
     white-space:nowrap; position:relative; }
+  .app-nav button .wide { white-space:pre; }
   .app-nav button:hover { color:var(--bone); }
   .app-nav button[aria-selected="true"] { color:var(--bone); font-weight:600; }
   .app-nav button[aria-selected="true"]::after { content:""; position:absolute; left:10px; right:10px; bottom:-1px; height:3px;
@@ -153,12 +154,14 @@ export const css = `
 
   /* ---------- money race ---------- */
   .fec-race { margin-top:12px; background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); padding:2px 16px; }
-  .fec-race-row { display:grid; grid-template-columns:minmax(170px, 250px) 1fr auto; gap:14px; align-items:center; padding:12px 0; border-bottom:1px solid var(--line-soft); }
+  .fec-race-row { display:grid; grid-template-columns:minmax(170px, 270px) 1fr; gap:10px 18px; align-items:center; padding:12px 0; border-bottom:1px solid var(--line-soft); }
   .fec-race > .fec-race-row:last-of-type { border-bottom:none; }
+  .fec-race-row > :nth-child(3) { grid-column:1 / -1; justify-content:flex-start !important; padding-left:13px; }
   .fec-race-name { font-family:var(--font-head); font-weight:600; font-size:17px; line-height:1.2; padding-left:10px; border-left:3px solid var(--pc, var(--muted)); }
   .fec-race-name small { display:block; font-family:var(--font-ui); font-weight:400; font-size:12px; color:var(--muted); margin-top:2px; }
   .fec-bars { display:grid; gap:5px; min-width:0; }
-  .fec-barline { display:grid; grid-template-columns:1fr 72px; gap:10px; align-items:center; }
+  .fec-barline { display:grid; grid-template-columns:54px 1fr 72px; gap:10px; align-items:center; }
+  .fec-barline > span { font-size:12px; color:var(--muted); }
   .fec-bartrack { background:var(--ink); border-radius:3px; height:14px; position:relative; overflow:hidden; }
   .fec-barfill { position:absolute; top:0; bottom:0; left:0; min-width:2px; max-width:100%; border-radius:3px; }
   .fec-barfill.coh { background:repeating-linear-gradient(45deg, var(--pc), var(--pc) 4px, transparent 4px, transparent 7px); border-right:2px solid var(--pc); }
@@ -249,13 +252,44 @@ export const css = `
   .fec-spin { color:var(--olive); }
 
   /* ---------- Tennessee hub ---------- */
-  .tx-subnav { display:flex; gap:4px; margin-top:16px; padding:4px; background:var(--panel); border:1px solid var(--line); border-radius:var(--radius);
+  .tx-subnav { display:flex; gap:4px; max-width:100%; margin-top:16px; padding:4px; background:var(--panel); border:1px solid var(--line); border-radius:var(--radius);
     overflow-x:auto; scrollbar-width:none; }
   .tx-subnav::-webkit-scrollbar { display:none; }
   .tx-subnav button { background:none; border:none; color:var(--muted); font-size:13px; font-weight:500; padding:7px 13px; border-radius:var(--radius-sm);
     cursor:pointer; white-space:nowrap; }
   .tx-subnav button:hover { color:var(--bone); background:var(--panel2); }
   .tx-subnav button[aria-selected="true"] { background:var(--brass); color:var(--brass-ink); font-weight:600; }
+  /* Tennessee: a row of groups, then the group's pages; one list on a phone */
+  .tx-nav { margin-top:16px; border:1px solid var(--line); border-radius:var(--radius); background:var(--panel); overflow:hidden; }
+  .tx-groups, .tx-pages { display:flex; flex-wrap:wrap; }
+  .tx-groups { border-bottom:1px solid var(--line); background:var(--panel2); }
+  .tx-nav button { background:none; border:none; cursor:pointer; color:var(--muted); font-size:14px; padding:9px 16px; white-space:nowrap; }
+  .tx-nav button:hover { color:var(--bone); }
+  .tx-groups button { font-weight:600; border-right:1px solid var(--line); }
+  .tx-groups button[aria-selected="true"] { background:var(--panel); color:var(--bone); box-shadow:inset 0 3px 0 var(--brass); }
+  .tx-pages { padding:6px; gap:4px; }
+  .tx-pages button { padding:6px 12px; border-radius:var(--radius-sm); }
+  .tx-pages button[aria-selected="true"] { background:var(--brass); color:var(--brass-ink); font-weight:600; }
+  .tx-navsel { display:none; }
+  /* the search box at the top */
+  .fec-root .qf-in { width:100%; background:var(--panel); color:var(--bone); border:1px solid var(--line); padding:10px 14px; font:inherit; font-size:15px; min-height:42px; }
+  .qf-list { position:absolute; top:calc(100% + 4px); left:0; right:0; z-index:40; background:var(--panel); border:1px solid var(--line); border-radius:var(--radius-sm);
+    box-shadow:var(--shadow); max-height:min(520px, 70vh); overflow-y:auto; }
+  .qf-head { padding:9px 14px 3px; font-size:12px; font-weight:600; color:var(--olive); }
+  .qf-row { display:flex; gap:12px; align-items:center; padding:7px 14px; cursor:pointer; }
+  .qf-row[aria-selected="true"] { background:var(--panel2); }
+  .qf-name { flex:1; min-width:0; }
+  .qf-name b { display:block; font-weight:600; font-size:14px; }
+  .qf-name small { color:var(--muted); font-size:12px; }
+  .qf-amt { font-family:var(--font-num); font-size:13px; color:var(--brass); min-width:52px; text-align:right; }
+  .tx-more > summary { cursor:pointer; }
+  .tx-more > summary b { font-weight:600; margin-right:6px; }
+  .tx-more[open] > summary { margin-bottom:8px; }
+  .tx-pick { display:grid; grid-template-columns:repeat(auto-fill, minmax(250px, 1fr)); gap:0 18px; }
+  .tx-pick button { display:grid; grid-template-columns:1fr auto; gap:0 10px; text-align:left; background:none; border:none; border-bottom:1px solid var(--line-soft); color:var(--bone); font:inherit; padding:8px 4px; cursor:pointer; }
+  .tx-pick button:hover { background:var(--panel2); }
+  .tx-pick b { font-weight:600; font-size:14px; } .tx-pick small { grid-column:1; color:var(--muted); font-size:12px; }
+  .tx-pick span { grid-column:2; grid-row:1; font-family:var(--font-num); font-size:13px; color:var(--brass); }
   .tx-lede { margin:16px 0 0; color:var(--muted); max-width:78ch; }
   .tx-lede b { color:var(--bone); font-weight:600; }
   .tx-panel { margin-top:14px; background:var(--panel); border:1px solid var(--line); border-radius:var(--radius); padding:16px 18px; }
@@ -315,6 +349,17 @@ export const css = `
     .status-pill span.lbl { display:none; }
   }
   @media (max-width: 640px) {
+    .app-nav button { padding:0 10px; }
+    .app-nav button .wide { display:none; }
+    .app-nav button .wide + span { display:inline-block; }
+    .app-nav button .wide + span::first-letter { text-transform:uppercase; }
+    .fec-controls { grid-template-columns:1fr 1fr; }
+    .fec-hint { flex-basis:100%; }
+    .fec-table td:first-child { min-width:150px; }
+    .tx-groups, .tx-pages { display:none; }
+    .tx-nav { border:none; background:none; overflow:visible; }
+    .fec-root .tx-navsel { display:block; width:100%; background:var(--panel); color:var(--bone); border:1px solid var(--line); padding:10px 12px; font:inherit; font-size:15px; font-weight:600; min-height:44px; }
+    .tx-seg { max-width:100%; flex-wrap:wrap; }
     .fec-wrap { padding:14px 12px 56px; }
     .fec-race { padding:2px 12px; }
     .fec-race-row { grid-template-columns:1fr; gap:8px; }

@@ -386,6 +386,16 @@ filed-report load that resumes after a restart, retries hourly when the state si
 account aside after two crashes on it, and treats "no report table" as an empty account once the
 next account reads properly.
 
+**Built (2026-12-17): page review for reading and browsing** (`src/route.js`).
+- Pages had no address, so Back left the app; four of sixteen Tennessee sections were off the right edge;
+  both federal pages were blank until a button was pressed. `go()` writes an address when the reader opens
+  something and `popstate` applies it; `isShown` keeps Back from reloading what is still on screen.
+- Donor search lists one organization's spellings under the largest (`sameOrg`). Each keeps its own total:
+  listing together is not merging.
+- Tests pass on the Mac's newer Node while the container runs Node 22, where `node:sqlite` returns an empty
+  blob as null. Run them in the image too: `docker run --rm -v "$PWD/test:/app/test:ro" -v
+  "$PWD/package.json:/app/package.json:ro" --entrypoint sh fec-terminal:verify -c 'node --test test/*.test.js'`.
+
 **Built (2026-12-16): donors and state money** (`server/paid.js`, `server/bills.js`, `src/StateMoney.jsx`).
 - Owner's decisions: every bill rather than chosen ones; facts and dates, no score.
 - Bill votes are not read from capitol.tn.gov in bulk: its robots.txt shuts out every tool but a few

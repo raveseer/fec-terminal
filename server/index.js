@@ -15,7 +15,7 @@ import { registerTnState } from "./tnstate.js";
 import { createNames } from "./names.js";
 import { registerMerge } from "./merge.js";
 import { normalizeEmployerName } from "./identity.js";
-import { registerPaid, isOrgName } from "./paid.js";
+import { registerPaid, isOrgName, sameOrg } from "./paid.js";
 import { registerBills } from "./bills.js";
 import { registerUpkeep, jobDue, nextDue, hourAt, nightHour } from "./upkeep.js";
 import { cacheGet, cacheSet, cacheGetWithAge, cacheGetStale, cacheCount, cacheFlush, settingGet, settingSet, persistent,
@@ -743,7 +743,7 @@ app.get("/api/donors/search", webLimiter, async (req, res) => {
   const fecName = nameTokens(name).join(" ");
   const { searched, errors } = web ? await pullDonorCycles(fecName, donorCycles(depth), { fresh: true }) : { searched: [], errors: [] };
   const donors = contribDonorGroups({ q: name, state, employer })
-    .map((d) => ({ ...d, watched: watchHas(d.donorKey) }));
+    .map((d) => ({ ...d, watched: watchHas(d.donorKey), same: sameOrg(d) }));
 
   // "Did you mean" — when nothing (or nothing CLOSE) matched, rank near-miss donors from the
   // stored ledger by name similarity. When the FEC is being asked anyway and the store has no
@@ -2477,7 +2477,7 @@ app.get("/api/tn/candidates", async (req, res) => {
       if (vi === 0 && variants.length === 1 && name.trim() && v !== name.trim()) variants.push(name.trim());
     }
   }
-  // every entity TREF returns also lands in the local directory (Tennessee tab → Directory)
+  // every entity TREF returns also lands in the local directory (Tennessee → Candidates and PACs)
   if (foundEntities.length) setImmediate(() => { try { tnEntityUpsertMany(foundEntities); } catch (e) { console.warn("[tn directory]", e.message); } });
   if (!rows.length && errors.length === variants.length) {
     return res.status(502).json({ error: { message: `TN search failed: ${errors[0]}` } });
@@ -4490,7 +4490,7 @@ app.post("/api/dossier", analyzeLimiter, async (req, res) => {
     dossier.totals = (fin && !fin.error) ? fin : null;
 
     if (aborted) { send({ type: "error", message: "Request stopped before the dossier finished." }); return; }
-    // Race roster — every funded candidate in this race (the same data the Money Race shows),
+    // Race roster — every funded candidate in this race (the same data Federal races shows),
     // so the dossier lists who else is running in the district/state.
     if (office !== "P") {
       send({ type: "phase", note: "Pulling the race roster…" });
@@ -4838,7 +4838,7 @@ async function runTnAuto(trigger = "manual") {
         alerts.push({ kind: "tn", subject: e.name, ref: `tn-new:${e.tnId}:${e.year}`,
           detail: `New Tennessee ${e.kind === "pac" ? "PAC" : "candidate"} registration${e.office ? ` — ${e.office}${e.district ? ` district ${e.district}` : ""}` : ""}${e.year ? ` (${e.year})` : ""}` });
       }
-      if (fresh.length > 12) alerts.push({ kind: "tn", subject: "Tennessee registry", ref: `tn-new-more:${startedAt}`, detail: `${fresh.length - 12} more new registrations — see Tennessee → Directory` });
+      if (fresh.length > 12) alerts.push({ kind: "tn", subject: "Tennessee registry", ref: `tn-new-more:${startedAt}`, detail: `${fresh.length - 12} more new registrations — see Tennessee → Candidates and PACs` });
     }
     let checked = 0;
     for (const w of tnWatchList().slice(0, 40)) {

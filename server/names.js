@@ -101,10 +101,16 @@ export function createNames({ db, dataDir, busy = () => false }) {
     }
     return out;
   }
+  // the biggest names of one kind that fit, for a page that has not been searched yet
+  function top(kind, limit, fits = () => true) {
+    const r = ix?.ranges[kind], out = [];
+    if (r) for (const row of ix.d.prepare("SELECT key, name, total, n, info FROM names WHERE id BETWEEN ? AND ? ORDER BY id").iterate(r.lo, r.hi)) { const x = { key: row.key, name: row.name, total: row.total, n: row.n, ...JSON.parse(row.info) }; if (fits(x)) out.push(x); if (out.length >= limit) break; }
+    return out;
+  }
   const freshKeys = (p, limit = 50) => { const out = []; for (const [k, v] of fresh) if (matches(v.words, p)) { out.push(k); if (out.length >= limit) break; } return out; };
 
   return {
-    state, build, sweep, find, dir,
+    state, build, sweep, find, top, dir,
     ready: () => !!ix,
     handle: () => ix?.d || null, // the index itself, read-only, for tables other modules put in it
     // a donor name seen for the first time, so it can be found before the next build

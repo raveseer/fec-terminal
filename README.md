@@ -27,19 +27,20 @@ state-records search.
   are cached + force-refreshable. Needs a tool-capable model (`OLLAMA_TOOL_MODEL`, default
   `mistral-small3.2:latest`, selectable in Admin); web search is optional (`SEARCH_API_KEY`) and
   degrades to FEC/TN/Wikipedia/news when unset.
-- **Tennessee tab** — fourteen ways into Tennessee money, all sharing one cache:
-  - *Candidate* — type a name, pick the matching federal committees (principal, joint
-    fundraising, leadership PAC) and state account, and open one page: merged donor list
+- **Tennessee tab** — sixteen pages in five groups (Candidates, Local, Search money, Public money, State
+  filings), all sharing one cache:
+  - *Candidate page* — type a name and their page opens; when several people match, pick the accounts
+    that are theirs (principal, joint fundraising and leadership PACs, state and local): merged donor list
     (federal $ / state $ / total, identities merged, CSV), where the money comes from (state,
     Tennessee county, ZIP, city), donors' employers matched to federal award recipients and to
     the state lobbying roster, spending and outside money, and — for sitting legislators —
     committee seats and sponsored bills. State rows come from the account's filed reports
     (TREF's own contribution search stops at 500 rows).
-  - *Local* — county and city offices. Fourteen county election commissions publish their
+  - *Counties and cities* — local offices. Fourteen county election commissions publish their
     filings through one vendor portal; this section indexes every filer and document there,
     loads the itemized rows of reports filed online, reads PDF-only reports by machine, and
     holds anything uncertain in a review queue. See "Local filings" below.
-  - *State dollars* — FastTrack economic-development grants by company and county, and the
+  - *State grants and contracts* — FastTrack economic-development grants by company and county, and the
     state's contracts in force by supplier. Any name opens an **organization page**: incentives,
     contracts, lobbying registration, federal awards in Tennessee, where its employees give, and
     what it or its PAC gives — federal, state and local together.
@@ -48,30 +49,30 @@ state-records search.
   - *Outside spending* — state independent expenditures by candidate, for and against, plus an
     IRS-filing lookup for the nonprofits behind them.
   - *By place* — pick a ZIP, county or city: who there gives, and to whom (state + federal).
-  - *Lobbying* — the Ethics Commission roster: employers of lobbyists, lobbyists, who lobbies
+  - *Lobbyists* — the Ethics Commission roster: employers of lobbyists, lobbyists, who lobbies
     for whom by year.
-  - *Legislature* — General Assembly members, committee assignments, sponsored bills, how each
+  - *Legislators* — General Assembly members, committee assignments, sponsored bills, how each
     member voted on a bill (committee and floor), and officials' Statements of Disclosure of
     Interests (sources of income, positions, investments).
-  - *Registry* — per-entity workspace on the Tennessee Registry of Election Finance (TREF,
+  - *Live state lookup* — per-entity workspace on the Tennessee Registry of Election Finance (TREF,
     apps.tn.gov/tncamp): report lists, itemized ledgers, money flows, AI profiles, tracking.
     Name search is a single `%wildcard` contains-match; filters for office, district, party,
     election year and primary/general winners.
-  - *Directory* — a local index of every candidate and PAC TREF returns (name, treasurer,
+  - *Candidates and PACs* — a local index of every candidate and PAC TREF returns (name, treasurer,
     officers, address, results, open/closed). Substring search with zero calls to the state
     site. "Sync current cycles" / "Sync every year since 2002" fill it; closed years are
     fetched once and never again.
-  - *Money search* — the full TREF contributions/expenditures form: contributor, recipient,
+  - *Gifts and spending* — the full TREF contributions/expenditures form: contributor, recipient,
     employer, occupation, ZIP, vendor, purpose, amount, type (incl. independent expenditures),
     report type, several report years at once, with top-contributor/recipient/vendor rollups.
   - *Filings* — TREF's report search: every filing of a type/year by office, district or party.
   - *Federal races* — FEC totals for every Tennessee U.S. Senate/House candidate in one call.
-  - *Federal dollars* — USAspending.gov contracts, grants, loans and direct payments by
+  - *Federal money* — USAspending.gov contracts, grants, loans and direct payments by
     Tennessee county or congressional district: recipients, agencies, programs, largest awards.
   Requests to the state site are serialized and rate-spaced.
 
   State gifts reach *By place*, the Donors tab and employer matches only for accounts whose filed
-  reports have been loaded. Directory → **Load filed reports** reads them for this cycle's
+  reports have been loaded. Candidates and PACs → **Load filed reports** reads them for this cycle's
   candidates and every PAC (one request per report, a few hours for a full pass). It carries on by
   itself after a restart and an hour after the state site fails; Stop keeps what is finished. An
   account the app stopped on twice is set aside and named, and starting the load by hand tries it
@@ -150,7 +151,7 @@ Review. Unitemized small gifts are only in a report's receipts figure.
 
 ## Automatic Tennessee check
 
-Tennessee → Directory → *Automatic check* (off by default). Each run re-syncs the current
+Tennessee → Candidates and PACs → *Automatic check* (off by default). Each run re-syncs the current
 cycles, then re-reads the report list of every tracked (★) state entity and raises alerts under
 the bell for new registrations, new filings, and gifts over the chosen threshold.
 
@@ -230,7 +231,7 @@ exists:
 - Responses are compressed (brotli/gzip), hashed assets are cached for a year, district
   GeoJSON is streamed from disk with ETags, and fonts are bundled (no Google Fonts request).
 
-**One page per candidate, and the merge queue.** Tennessee → Candidate lists every donor across a
+**One page per candidate, and the merge queue.** Tennessee → Candidate page lists every donor across a
 candidate's federal committees, state account and county or city campaigns, with what each gave in
 each system. Local accounts are found by name, so you tick the ones that are the same person (an only
 match is ticked for you). Records merge by themselves on name and ZIP. Nearly all local reports give
@@ -256,6 +257,9 @@ state pays and what legislators vote on.
 - The candidate page marks donors the state pays, or whose employer it pays, and a donor's own page
   links to both views. Everything is a fact with a date; nothing is scored, and with every bill included
   most gifts are near some vote by coincidence.
+
+**Addresses.** Every page has its own address (`#/tennessee/candidate?name=…`), so Back, Forward, refresh
+and bookmarks work. The federal pages load as soon as a filter changes.
 
 **Instant name search.** Every stored name (federal candidates and committees, state accounts, county
 and city accounts, and donors in all three) is in one full-text index with its totals worked out
