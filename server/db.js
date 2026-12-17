@@ -634,6 +634,9 @@ const memProbe = new Map();   // key -> { signature, payload, checkedAt }
 // rows: [{ source, subId, kind, donorKey, donorName, employer, occupation, city, state,
 //          entityType, recipientId, recipientName, candidateId, cycle, date, amount, memo, report }]
 // `date` must already be normalized to YYYY-MM-DD (or ""). Returns rows written.
+// the name index (server/names.js), once index.js has created it
+let nameIndex = null;
+export const setNameIndex = (ix) => { nameIndex = ix; };
 export function contribUpsertMany(rows) {
   if (!rows?.length) return 0;
   const now = Date.now();
@@ -666,7 +669,7 @@ export function contribUpsertMany(rows) {
       db.exec("BEGIN");
       for (const r of rows) {
         if (!r?.source || !r?.subId || !r?.donorKey) continue;
-        if ((r.kind || "contribution") === "contribution") nameStmt.run(String(r.donorKey), String(r.donorName ?? ""));
+        if ((r.kind || "contribution") === "contribution" && Number(nameStmt.run(String(r.donorKey), String(r.donorName ?? "")).changes)) nameIndex?.note(String(r.donorKey), String(r.donorName ?? "")); // a name not seen before
         stmt.run(String(r.source), String(r.subId), r.kind || "contribution", String(r.donorKey),
           r.donorName ?? null, r.employer ?? null, r.occupation ?? null, r.city ?? null,
           r.state ?? null, r.entityType ?? null, r.recipientId ?? null, r.recipientName ?? null,
@@ -716,11 +719,36 @@ export function contribDeleteBySubIdPrefix(source, prefix) {
     const lo = String(prefix);
     if (!lo) return;
     const hi = lo.slice(0, -1) + String.fromCharCode(lo.charCodeAt(lo.length - 1) + 1);
-    try { db.prepare("DELETE FROM contributions WHERE source = ? AND sub_id >= ? AND sub_id < ?").run(String(source), lo, hi); } catch { /* best-effort */ }
-    bumpWrites();
-    return;
+    let n = 0;
+    try { n = Number(db.prepare("DELETE FROM contributions WHERE source = ? AND sub_id >= ? AND sub_id < ?").run(String(source), lo, hi).changes) || 0; } catch { /* best-effort */ }
+    if (n) bumpWrites();
+    return n;
   }
   for (const [k, v] of memContrib) if (v.source === source && String(v.subId).startsWith(String(prefix))) memContrib.delete(k);
+}
+
+// State reports that a later version has replaced, by this app's own record of every report it has
+// ever seen listed. The state drops the original from an account's list once it is amended, so
+// looking at the current list alone left both versions in the ledger (found December 2026: a
+// second-quarter report of $2.8M counted twice). Same choice of version as latestFilingVersions in
+// index.js: amended before original, then the newest. Only where the newer version's rows are stored.
+export function tnSupersededReports(tnId = null) {
+  if (!db) return [];
+  const day = (s) => { const m = String(s || "").match(/(\d{1,2})\/(\d{1,2})\/(\d{4})/); return m ? `${m[3]}${m[1].padStart(2, "0")}${m[2].padStart(2, "0")}` : "0"; };
+  try {
+    const rows = db.prepare(`SELECT tn_id tnId, report_id reportId, election, report_name name, amended, submitted FROM tn_report_list WHERE COALESCE(election, '') != '' AND COALESCE(report_name, '') != '' ${tnId ? "AND tn_id = ?" : ""}`).all(...(tnId ? [String(tnId)] : []));
+    const groups = new Map();
+    for (const r of rows) { const k = `${r.tnId}|${r.election}|${r.name}`; (groups.get(k) || groups.set(k, []).get(k)).push(r); }
+    const has = db.prepare("SELECT 1 FROM contributions WHERE source = 'tn' AND sub_id >= ? AND sub_id < ? LIMIT 1"), stored = (id) => !!has.get(`${id}:`, `${id};`);
+    const out = [];
+    for (const g of groups.values()) {
+      if (g.length < 2) continue;
+      g.sort((a, b) => Number(b.amended === "Y") - Number(a.amended === "Y") || day(b.submitted).localeCompare(day(a.submitted)) || Number(b.reportId) - Number(a.reportId));
+      if (!stored(g[0].reportId)) continue;
+      for (const r of g.slice(1)) if (stored(r.reportId)) out.push({ ...r, replacedBy: g[0].reportId });
+    }
+    return out;
+  } catch (e) { console.warn("[superseded reports]", e.message); return []; }
 }
 
 // Grouped donor search over the stored ledger (contributions only).
@@ -747,11 +775,20 @@ function contribDonorGroupsRaw({ q = "", state = "", employer = "", limit = 50 }
         conds.push("(donor_name LIKE ? OR donor_key LIKE ?)");
         args.push(`%${t}%`, `%${t}%`);
       }
-      // Name-only searches (typeahead, quick-find, donor search) resolve phase one against the small
-      // donor_names dimension instead of scanning the ledger; phase two then aggregates only the
-      // matched keys through idx_contrib_donor.
-      if (toks.length && !state && !employer) {
-        const nameConds = toks.map(() => "(donor_name LIKE ? OR donor_key LIKE ?)").join(" AND ");
+      // Any search with a name finds the donors first — in the name index, or failing that in the small
+      // donor_names table — and then adds up only their rows through idx_contrib_donor. (With a state or
+      // employer given, this used to read the whole ledger, half a minute on 4.6M rows.)
+      if (toks.length) {
+        const narrow = state || employer;
+        let keys = nameIndex?.donorKeys(q, narrow ? 20_000 : Math.max(200, limit * 4)) ?? null;
+        if (!keys?.length) { // no index yet, or letters from the middle of a name
+          const nameConds = toks.map(() => "(donor_name LIKE ? OR donor_key LIKE ?)").join(" AND ");
+          keys = db.prepare(`SELECT DISTINCT donor_key k FROM donor_names WHERE ${nameConds}`).all(...args).map((r) => r.k);
+        }
+        if (!keys.length) return [];
+        const json = JSON.stringify(keys), only = [], onlyArgs = [];
+        if (state) { only.push("UPPER(state) = ?"); onlyArgs.push(state.toUpperCase()); }
+        if (employer) { only.push("employer LIKE ?"); onlyArgs.push(`%${employer}%`); }
         return db.prepare(`
           SELECT donor_key AS donorKey, MAX(donor_name) AS name, MAX(employer) AS employer,
                  MAX(occupation) AS occupation, MAX(city) AS city, MAX(state) AS state,
@@ -760,11 +797,11 @@ function contribDonorGroupsRaw({ q = "", state = "", employer = "", limit = 50 }
                  MIN(NULLIF(date, '')) AS firstDate, MAX(date) AS lastDate,
                  GROUP_CONCAT(DISTINCT source) AS sources
           FROM contributions
-          WHERE kind = 'contribution' AND memo = 0 AND donor_key IN (
-            SELECT DISTINCT donor_key FROM donor_names WHERE ${nameConds}
-          )
+          WHERE kind = 'contribution' AND memo = 0 AND donor_key IN (${narrow
+            ? `SELECT donor_key FROM contributions WHERE kind = 'contribution' AND donor_key IN (SELECT value FROM json_each(?)) AND ${only.join(" AND ")}`
+            : "SELECT value FROM json_each(?)"})
           GROUP BY donor_key ORDER BY total DESC LIMIT ?
-        `).all(...args, limit);
+        `).all(json, ...onlyArgs, limit);
       }
       if (state) { conds.push("UPPER(state) = ?"); args.push(state.toUpperCase()); }
       if (employer) { conds.push("employer LIKE ?"); args.push(`%${employer}%`); }
@@ -813,6 +850,14 @@ function contribDonorGroupsRaw({ q = "", state = "", employer = "", limit = 50 }
 
 // Candidate pool for "did you mean" — donors where ANY token matches (wide net; the caller ranks
 // by string similarity). Returns light summary rows, biggest givers first.
+// The same totals for donors already known by key
+export function contribDonorsByKeys(keys, limit = 200) {
+  if (!db || !keys?.length) return [];
+  try {
+    return db.prepare(`SELECT donor_key AS donorKey, MAX(donor_name) AS name, MAX(employer) AS employer, MAX(state) AS state, SUM(amount) AS total, COUNT(*) AS count
+      FROM contributions WHERE kind = 'contribution' AND memo = 0 AND donor_key IN (SELECT value FROM json_each(?)) GROUP BY donor_key ORDER BY total DESC LIMIT ?`).all(JSON.stringify(keys), limit);
+  } catch { return []; }
+}
 export function contribDonorNamePool(tokens, limit = 200) {
   const toks = (tokens || []).map((t) => String(t).toUpperCase().replace(/[^A-Z0-9]/g, "")).filter((t) => t.length >= 2);
   if (!toks.length) return [];
@@ -939,11 +984,14 @@ export function contribFieldAgg({ q = "", field = "employer", state = "", limit 
   if (db) {
     return memoized(`fa:${col}|${needle}|${state}|${limit}`, () => {
       try {
-        // ONE scan of the ledger into a temp table, then the four rollups read that small set.
-        // (Previously each rollup re-scanned all rows with UPPER(col) LIKE — four full passes.)
+        // First the values that match (read from the column's own index, a fraction of a second), then
+        // the rows with exactly those values into a temp table, then the four rollups read that small
+        // set. Matching and filtering in one pass read all 4.6M rows: 33 seconds, with the app frozen.
         // Plain LIKE is already case-insensitive for ASCII, which is what both sources file in.
-        const conds = ["kind = 'contribution'", "memo = 0", `${col} LIKE ?`];
-        const args = [`%${needle}%`];
+        const values = db.prepare(`SELECT DISTINCT ${col} v FROM contributions WHERE ${col} LIKE ?`).all(`%${needle}%`).map((r) => r.v);
+        if (!values.length) return empty;
+        const conds = ["kind = 'contribution'", "memo = 0", `${col} IN (SELECT value FROM json_each(?))`];
+        const args = [JSON.stringify(values)];
         if (state) { conds.push("UPPER(state) = ?"); args.push(String(state).toUpperCase()); }
         db.exec(`CREATE TEMP TABLE IF NOT EXISTS field_hit (
           donor_key TEXT, donor_name TEXT, employer TEXT, occupation TEXT, city TEXT, state TEXT,
@@ -1715,6 +1763,36 @@ export function tnSyncGet(scope) {
     const r = db.prepare("SELECT count, synced_at AS syncedAt FROM tn_sync WHERE scope = ?").get(String(scope));
     return r ? { count: Number(r.count), syncedAt: Number(r.syncedAt) } : null;
   } catch { return null; }
+}
+
+// Committees that gave to these committees and look like the candidate's own joint fundraising: named
+// for the candidate, or a victory fund.
+export function contribTransfersIn(recipientIds, surname) {
+  const ids = (recipientIds || []).map(String).filter(Boolean);
+  if (!db || !ids.length) return [];
+  try {
+    return db.prepare(`SELECT donor_name AS name, SUM(amount) AS total FROM contributions
+      WHERE recipient_id IN (SELECT value FROM json_each(?)) AND source = 'fec' AND kind = 'contribution' AND memo = 0
+        AND entity_type IN ('PAC','CCM','COM','PTY','ORG') AND (donor_name LIKE ? OR donor_name LIKE '%VICTORY%' OR donor_name LIKE '%JOINT FUND%')
+      GROUP BY donor_name ORDER BY total DESC LIMIT 60`).all(JSON.stringify(ids), `%${surname}%`);
+  } catch { return []; }
+}
+// Two-year periods with stored receipts for these committees, newest first
+export function contribCycles(recipientIds) {
+  if (!db || !recipientIds?.length) return [];
+  try { return db.prepare("SELECT DISTINCT cycle FROM contributions WHERE recipient_id IN (SELECT value FROM json_each(?)) AND cycle GLOB '[12][0-9][0-9][0-9]' ORDER BY cycle DESC").all(JSON.stringify(recipientIds.map(String))).map((r) => r.cycle); } catch { return []; }
+}
+// Tennessee candidacies whose name holds every word, the active and most recent first
+export function fecCandidatesTN(tokens) {
+  if (!db || !tokens?.length) return [];
+  try {
+    return db.prepare(`SELECT cand_id AS candId, name, party, office, district, pcc, incumbent_challenge AS ic, status, last_cycle AS lastCycle FROM fec_candidate
+      WHERE state = 'TN' AND ${tokens.map(() => "name LIKE ?").join(" AND ")} ORDER BY status = 'C' DESC, last_cycle DESC, cand_id LIMIT 12`).all(...tokens.map((t) => `%${t}%`));
+  } catch { return []; }
+}
+export function fecCommitteesOf(candId) {
+  if (!db) return [];
+  try { return db.prepare("SELECT cmte_id AS cmteId, name, designation, last_cycle AS lastCycle FROM fec_committee WHERE cand_id = ? ORDER BY designation = 'P' DESC, last_cycle DESC LIMIT 20").all(String(candId)); } catch { return []; }
 }
 
 // ---- candidate donor roll-up: every stored donor of a set of recipient committees ----

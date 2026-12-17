@@ -134,3 +134,21 @@ test("stored Tennessee rows are re-derived from the kept report, and only when t
   assert.ok(JSON.stringify(place).includes("AAGARD"), "the Wyoming donor is now found by ZIP");
   assert.equal(db.tnLedgerRederive(derive).changed, 0, "running it again changes nothing");
 });
+
+test("an amended state report replaces the original even when the state no longer lists it", () => {
+  const list = db.rawDb().prepare("INSERT INTO tn_report_list (tn_id, report_id, election, report_name, amended, submitted, fetched_at) VALUES (?, ?, ?, ?, ?, ?, 1)");
+  list.run("900", "500", "2026", "2nd Quarter 2026", "Y", "07/11/2026");
+  list.run("900", "501", "2026", "2nd Quarter 2026", "Y", "07/27/2026");
+  list.run("900", "502", "2026", "3rd Quarter 2026", null, "10/13/2026");
+  list.run("900", "400", "2024", "2nd Quarter 2026", null, "07/11/2024"); // another election
+  list.run("901", "600", "2026", "2nd Quarter 2026", null, "07/10/2026");
+  list.run("901", "601", "2026", "2nd Quarter 2026", "Y", "07/13/2026"); // the newer one is not stored yet
+  const gift = (rid, i, amount, id = "900") => ({ source: "tn", subId: `${rid}:c${i}`, donorKey: "AMENDED DONOR|TN", donorName: "DONOR, AMENDED", state: "TN", recipientId: id, cycle: "2026", date: "2026-05-01", amount });
+  db.contribUpsertMany([gift("500", 0, 100), gift("500", 1, 50), gift("501", 0, 100), gift("501", 1, 60), gift("502", 0, 5), gift("400", 0, 7), gift("600", 0, 9, "901")]);
+  const old = db.tnSupersededReports();
+  assert.deepEqual(old.map((r) => [r.reportId, r.replacedBy]), [["500", "501"]]);
+  assert.deepEqual(db.tnSupersededReports("901"), [], "nothing is removed until its replacement is there");
+  assert.equal(db.contribDeleteBySubIdPrefix("tn", "500:"), 2);
+  assert.equal(db.contribDonorGroups({ q: "amended" })[0].total, 181);
+  assert.deepEqual(db.tnSupersededReports(), []);
+});

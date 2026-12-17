@@ -386,6 +386,22 @@ filed-report load that resumes after a restart, retries hourly when the state si
 account aside after two crashes on it, and treats "no report table" as an empty account once the
 next account reads properly.
 
+**Built (2026-12-16): instant name search** (`server/names.js`, `server/names-build.js`).
+- The donor, employer and candidate searches asked the FEC on every press. They now read stored
+  records; `web=1` (the Check the FEC button) is the only way they go out.
+- Employer and occupation searches took 33 seconds on the live store (4.6M rows) and froze the whole
+  app meanwhile, because SQLite runs in the server's own thread. Reading the matching values first
+  from the column's index brings that to about half a second. A name search with an employer or state
+  filter had the same fault.
+- The index is built in a child process for the same reason, and lives outside `./data` so that
+  nothing on the Mac can open it.
+- Seeing totals side by side showed two state reports counted twice in the ledger ($2,871,609, the
+  larger one a second-quarter report of $2,789,417). The state removes an original from an account's
+  list when it is amended, and the purge only knew the current list. `tnSupersededReports` uses the
+  app's own history of the list; the replaced versions stay in `tn_report_detail`.
+- Names are stored in blocks by kind, biggest first, so a search reads matches in order and stops
+  after the few it needs, however many there are ("in" matches thousands).
+
 **Built (2026-12-16): reading order** (`local_follow`, `queueDates` and `progress` in
 `server/local.js`). Follow a local account or a race; followed first, then home counties, then
 newest; pace and finish dates.

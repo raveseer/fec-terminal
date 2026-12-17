@@ -3923,6 +3923,7 @@ function DonorsPanel({ onDrillTn, seed }) {
   const taSeq = useRef(0);
   const taTimer = useRef(null);
   useEffect(() => () => clearTimeout(taTimer.current), []);
+  const closeTypeahead = () => { clearTimeout(taTimer.current); taSeq.current++; setTaOpen(false); }; // also drops a lookup still on its way, or it would open over the results
   const onNameInput = (v) => {
     setQName(v);
     clearTimeout(taTimer.current);
@@ -3937,7 +3938,7 @@ function DonorsPanel({ onDrillTn, seed }) {
         setTypeahead(data?.suggestions || []);
         setTaOpen(Boolean(data?.suggestions?.length));
       } catch { /* typeahead is best-effort */ }
-    }, 250);
+    }, 120);
   };
   // history (one open donor at a time)
   const [hist, setHist] = useState(null); // null | {key, loading} | {key, data} | {key, notFound} | {key, error}
@@ -4049,20 +4050,21 @@ function DonorsPanel({ onDrillTn, seed }) {
     } catch (e) { setRefreshRes({ error: e.message }); }
   };
 
-  const runSearch = async (fresh = false, overrideName) => {
+  // `web` = the "Check the FEC" button; every other search reads only what is stored
+  const runSearch = async (web = false, overrideName) => {
     // an explicit override name (typeahead, did-you-mean, Similar ▸) is ALWAYS a name search,
     // even if the mode select still says employer/occupation — closure state may not have settled
-    if (qMode !== "name" && typeof overrideName !== "string") return runFieldSearch(fresh);
+    if (qMode !== "name" && typeof overrideName !== "string") return runFieldSearch(web);
     const nm = (typeof overrideName === "string" ? overrideName : qName).trim(); // typeahead/did-you-mean pass the name before state settles
     if (!nm) { setSearchErr("Enter a donor name to search."); return; }
-    setTaOpen(false);
+    closeTypeahead();
     if (hist?.origin === "search") setHist(null); // result rows are about to change — close the inline panel
-    setSearching(true); setSearchErr(null); setFieldRes(null);
+    setSearching(web ? "web" : "stored"); setSearchErr(null); setFieldRes(null);
     try {
       const qs = new URLSearchParams({ name: nm, depth: deep ? "6" : "2" });
       if (qState.trim()) qs.set("state", qState.trim().toUpperCase());
       if (qEmployer.trim()) qs.set("employer", qEmployer.trim());
-      if (fresh) qs.set("fresh", "1");
+      if (web) qs.set("web", "1");
       const res = await fetch(`/api/donors/search?${qs}`);
       const data = await res.json().catch(() => null);
       if (!res.ok) throw new Error(data?.error?.message || `Donor search failed (HTTP ${res.status})`);
@@ -4082,16 +4084,16 @@ function DonorsPanel({ onDrillTn, seed }) {
 
   // Reverse lookup: everyone whose employer/occupation contains the query, grouped by
   // recipient (who the money reaches) and by donor. Backed by /api/donors/byfield.
-  const runFieldSearch = async (fresh = false) => {
+  const runFieldSearch = async (web = false) => {
     const q = qName.trim();
     if (q.length < 3) { setSearchErr(`Enter at least 3 characters of ${qMode}.`); return; }
-    setTaOpen(false);
+    closeTypeahead();
     if (hist?.origin === "search") setHist(null);
-    setSearching(true); setSearchErr(null); setSearchRes(null);
+    setSearching(web ? "web" : "stored"); setSearchErr(null); setSearchRes(null);
     try {
       const qs = new URLSearchParams({ q, field: qMode, depth: deep ? "6" : "2" });
       if (qState.trim()) qs.set("state", qState.trim().toUpperCase());
-      if (fresh) qs.set("fresh", "1");
+      if (web) qs.set("web", "1");
       const res = await fetch(`/api/donors/byfield?${qs}`);
       const data = await res.json().catch(() => null);
       if (!res.ok) throw new Error(data?.error?.message || `Lookup failed (HTTP ${res.status})`);
@@ -4417,7 +4419,7 @@ function DonorsPanel({ onDrillTn, seed }) {
                   </span>
                 </div>
               ))}
-              <div className="sub" style={{ padding: "4px 10px", fontSize: 10 }}>from your stored ledger — Enter searches the FEC too</div>
+              <div className="sub" style={{ padding: "4px 10px", fontSize: 10 }}>from the stored records</div>
             </div>
           )}
         </div>
@@ -4437,25 +4439,25 @@ function DonorsPanel({ onDrillTn, seed }) {
           </div>
         )}
         <div className="fec-actions">
-          <button className="fec-btn" onClick={() => runSearch(false)} disabled={searching}>
-            {searching ? "Searching…" : qMode === "name" ? "Search donors" : `Search ${qMode}s`}
+          <button className="fec-btn" onClick={() => runSearch(false)} disabled={!!searching}>
+            {searching === "stored" ? "Searching…" : qMode === "name" ? "Search donors" : `Search ${qMode}s`}
           </button>
-          <button className="fec-btn ghost" onClick={() => runSearch(true)} disabled={searching}
-            title="Bypass cached cycles and re-check the FEC">↺ Fresh</button>
-          <label className="fec-check">
+          <button className="fec-btn ghost" onClick={() => runSearch(true)} disabled={!!searching || !qName.trim()}
+            title={`Ask the FEC for this ${qMode} now and store what it returns`}>{searching === "web" ? "Asking the FEC…" : "Check the FEC"}</button>
+          <label className="fec-check" title="Only for “Check the FEC”: six two-year periods instead of two">
             <input type="checkbox" checked={deep} onChange={(e) => setDeep(e.target.checked)} />
-            Search back to 2016
+            Check back to 2016
           </label>
           <span className="fec-hint">
             {qMode === "name"
-              ? "Searches FEC itemized filings plus stored TN records. Recent cycles cache after the first pull — ↺ Fresh re-checks them."
-              : "Reverse lookup: who gives under this " + qMode + ", and which campaigns the money reaches. Pulls the FEC's top matches per cycle plus everything already in the stored ledger."}
+              ? "Searches the stored records: every itemized gift to Tennessee committees or from Tennessee residents for 2024 and 2026, the state's filed reports, and anything looked up before. For anyone else, press Check the FEC."
+              : "Reverse lookup: who gives under this " + qMode + ", and which campaigns the money reaches, from the stored records. Check the FEC adds its largest matches."}
           </span>
         </div>
       </section>
 
       {searchErr && <div className="fec-error" role="alert">{searchErr}</div>}
-      {searching && <div className="fec-spin" style={{ marginTop: 14 }}>Searching donor filings{deep ? " back to 2016" : ""}…</div>}
+      {searching && <div className="fec-spin" style={{ marginTop: 14 }}>{searching === "web" ? `Asking the FEC${deep ? ", back to 2016" : ""}…` : "Searching the stored records…"}</div>}
       {searchRes && !searching && !searchErr && (() => {
         const donors = searchRes.donors || [];
         return (
@@ -4463,8 +4465,7 @@ function DonorsPanel({ onDrillTn, seed }) {
             <div className="fec-status">
               <span>
                 {donors.length} donor{donors.length === 1 ? "" : "s"} matched
-                {searchRes.cyclesSearched?.length ? <span style={{ color: "var(--muted)" }}> · searched {searchRes.cyclesSearched.join(", ")}</span> : null}
-                {searchRes.skippedCycles?.length ? <span style={{ color: "var(--muted)" }}> · {searchRes.skippedCycles.join(", ")} cached — ↺ Fresh re-checks</span> : null}
+                <FecChecked r={searchRes} onCheck={() => runSearch(true)} />
               </span>
             </div>
             {searchRes.note && <div className="fec-tag" style={{ marginTop: 4 }}>ⓘ {searchRes.note}</div>}
@@ -4481,7 +4482,7 @@ function DonorsPanel({ onDrillTn, seed }) {
             )}
             {donors.length === 0 ? (
               <div className="fec-empty">
-                No donors matched{searchRes.suggestions?.length ? " exactly — try a suggestion above" : ""} — or try fewer words (word order doesn't matter) or drop the state/employer filters.
+                No donors matched{searchRes.suggestions?.length ? " exactly — try a suggestion above" : ""} — or try fewer words (word order doesn't matter) or drop the state/employer filters.{!searchRes.web && <> Only the stored records were searched: <button className="fec-btn ghost sm" onClick={() => runSearch(true)}>Check the FEC</button></>}
               </div>
             ) : (
               <div className="fec-table-wrap" style={{ marginTop: 10 }}>
@@ -4553,8 +4554,7 @@ function DonorsPanel({ onDrillTn, seed }) {
               <span>
                 “{fieldRes.q}” ({label}) — {Number(t.donors || 0).toLocaleString()} donor{t.donors === 1 ? "" : "s"} ·{" "}
                 {Number(t.count || 0).toLocaleString()} gifts · {fmtUSDshort(t.total || 0)} → {Number(t.recipients || 0).toLocaleString()} recipient{t.recipients === 1 ? "" : "s"}
-                {fieldRes.cyclesSearched?.length ? <span style={{ color: "var(--muted)" }}> · searched {fieldRes.cyclesSearched.join(", ")}</span> : null}
-                {fieldRes.skippedCycles?.length ? <span style={{ color: "var(--muted)" }}> · {fieldRes.skippedCycles.join(", ")} cached — ↺ Fresh re-checks</span> : null}
+                <FecChecked r={fieldRes} onCheck={() => runSearch(true)} />
               </span>
             </div>
             {fieldRes.note && <div className="fec-tag" style={{ marginTop: 4 }}>ⓘ {fieldRes.note}</div>}
@@ -6641,7 +6641,16 @@ function Spark({ points, title = "Receipts by filing period" }) {
 }
 
 // ---- nationwide quick-find (stored masters + ledger, zero FEC calls) ----
-function QuickFind({ onRace, onDonorsTab }) {
+// Did this search ask the FEC, and if not, when was it last asked the same thing?
+function FecChecked({ r, onCheck }) {
+  return (
+    <span style={{ color: "var(--muted)" }}>
+      {r.web ? ` · FEC checked just now (${r.cyclesSearched.join(", ")})` : <> · stored records{r.checkedAt ? `, FEC last checked ${timeAgo(r.checkedAt)}` : ", FEC not checked"} <button className="fec-btn ghost sm" style={{ marginLeft: 6 }} onClick={onCheck}>Check the FEC</button></>}
+    </span>
+  );
+}
+
+function QuickFind({ onRace, onDonorsTab, onState, onLocal, onLocalDonor }) {
   const [q, setQ] = useState("");
   const [res, setRes] = useState(null);
   const [open, setOpen] = useState(false);
@@ -6658,10 +6667,28 @@ function QuickFind({ onRace, onDonorsTab }) {
         const d = await fetch(`/api/find?q=${encodeURIComponent(v.trim())}`).then((r) => r.json());
         if (s === seq.current) { setRes(d); setOpen(true); }
       } catch { /* best-effort */ }
-    }, 250);
+    }, 120);
   };
-  const any = (res?.candidates?.length || 0) + (res?.committees?.length || 0) + (res?.donors?.length || 0) > 0;
+  const any = ["candidates", "state", "local", "donors", "localDonors", "committees"].some((k) => res?.[k]?.length);
+  const money = (t) => (t > 0 ? ` · ${fmtUSDshort(t)} itemized` : "");
+  const pick = (fn) => () => { setOpen(false); fn(); };
   const row = { display: "flex", gap: 8, alignItems: "center", padding: "5px 10px", borderBottom: "1px solid var(--line)", fontSize: 12, flexWrap: "wrap" };
+  const candidateRow = (c) => (
+    <div key={c.candId} style={row}>
+      <b style={{ color: "var(--bone)" }}>{c.name}</b>
+      <span className="sub">{[c.party, c.office === "H" ? `${c.state}-${c.district}` : c.office === "S" ? `${c.state} Senate` : c.office === "P" ? "President" : c.state].filter(Boolean).join(" · ")}{c.lastCycle ? ` · ${c.lastCycle}` : ""}{money(c.total)}</span>
+      <span style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
+        {c.state === "TN" && <button className="fec-btn ghost sm" onMouseDown={pick(() => onState?.(c.name))} title="Open this candidate's page: donors from federal and state filings together">Donors ▸</button>}
+        {c.office !== "P" && c.state && (
+          <button className="fec-btn ghost sm" onMouseDown={() => { setOpen(false); onRace?.(c); }}
+            title="Open this candidate's race in Money Race">Race ▸</button>
+        )}
+        {c.pcc && (
+          <button className="fec-btn ghost sm" onMouseDown={() => { setOpen(false); setFlow({ committeeId: c.pcc, name: c.name }); }}>Flows ▸</button>
+        )}
+      </span>
+    </div>
+  );
   return (
     <div style={{ marginTop: 14 }}>
       <div style={{ position: "relative", maxWidth: 720 }}>
@@ -6669,33 +6696,25 @@ function QuickFind({ onRace, onDonorsTab }) {
           onKeyDown={(e) => e.key === "Escape" && setOpen(false)}
           onBlur={() => setTimeout(() => setOpen(false), 200)}
           onFocus={() => res && setOpen(true)}
-          placeholder="Find any candidate, committee or donor already stored"
+          placeholder="Find any federal, state or local candidate, committee or donor"
+          aria-label="Find any candidate, committee or donor"
           style={{ width: "100%", background: "var(--panel)", color: "var(--bone)", border: "1px solid var(--line)", padding: "9px 12px", font: "inherit", fontSize: 14 }} />
         {open && (
-          <div style={{ position: "absolute", top: "calc(100% + 4px)", left: 0, right: 0, zIndex: 40, background: "var(--panel)", border: "1px solid var(--line)", borderRadius: "var(--radius-sm)", boxShadow: "var(--shadow)", maxHeight: 340, overflowY: "auto" }}>
-            {!any && <div className="sub" style={{ padding: "8px 10px" }}>Nothing stored matches — masters fill in via browsing and the bulk import.</div>}
-            {(res?.candidates || []).map((c) => (
-              <div key={c.candId} style={row}>
-                <b style={{ color: "var(--bone)" }}>{c.name}</b>
-                <span className="sub">{[c.party, c.office === "H" ? `${c.state}-${c.district}` : c.office === "S" ? `${c.state} Senate` : c.office === "P" ? "President" : c.state].filter(Boolean).join(" · ")}{c.lastCycle ? ` · ${c.lastCycle}` : ""}</span>
-                <span style={{ marginLeft: "auto", display: "flex", gap: 6 }}>
-                  {c.office !== "P" && c.state && (
-                    <button className="fec-btn ghost sm" onMouseDown={() => { setOpen(false); onRace?.(c); }}
-                      title="Open this candidate's race in Money Race">Race ▸</button>
-                  )}
-                  {c.pcc && (
-                    <button className="fec-btn ghost sm" onMouseDown={() => { setOpen(false); setFlow({ committeeId: c.pcc, name: c.name }); }}>Flows ▸</button>
-                  )}
-                </span>
+          <div style={{ position: "absolute", top: "calc(100% + 4px)", left: 0, right: 0, zIndex: 40, background: "var(--panel)", border: "1px solid var(--line)", borderRadius: "var(--radius-sm)", boxShadow: "var(--shadow)", maxHeight: 440, overflowY: "auto" }}>
+            {!any && <div className="sub" style={{ padding: "8px 10px" }}>Nothing stored matches. To ask the FEC, <button className="fec-btn ghost sm" onMouseDown={pick(() => onDonorsTab?.(q.trim()))}>search this name under Donors ▸</button></div>}
+            {(res?.candidates || []).filter((c) => c.state === "TN").map(candidateRow)}
+            {(res?.state || []).map((e) => (
+              <div key={`s${e.tnId}`} style={row}>
+                <b style={{ color: "var(--bone)" }}>{e.name}</b>
+                <span className="sub">Tennessee · {e.kind === "pac" ? "state PAC" : [e.office, e.district && `district ${e.district}`, e.party].filter(Boolean).join(" · ")}{e.year ? ` · ${e.year}` : ""}{money(e.total)}</span>
+                <span style={{ marginLeft: "auto" }}><button className="fec-btn ghost sm" onMouseDown={pick(() => onState?.(e.name, e.kind))} title="Open in Tennessee">Open ▸</button></span>
               </div>
             ))}
-            {(res?.committees || []).map((c) => (
-              <div key={c.cmteId} style={row}>
-                <span style={{ color: "var(--bone)" }}>{c.name}</span>
-                <span className="sub">{[c.type, c.party, c.state].filter(Boolean).join(" · ")} · committee</span>
-                <span style={{ marginLeft: "auto" }}>
-                  <button className="fec-btn ghost sm" onMouseDown={() => { setOpen(false); setFlow({ committeeId: c.cmteId, name: c.name }); }}>Flows ▸</button>
-                </span>
+            {(res?.local || []).map((f) => (
+              <div key={`l${f.filerId}`} style={row}>
+                <b style={{ color: "var(--bone)" }}>{f.name}</b>
+                <span className="sub">{[f.office, `${f.county} County`].filter(Boolean).join(" · ")}{money(f.total)}</span>
+                <span style={{ marginLeft: "auto" }}><button className="fec-btn ghost sm" onMouseDown={pick(() => onLocal?.(f.filerId))} title="Open in Tennessee → Local">Open ▸</button></span>
               </div>
             ))}
             {(res?.donors || []).map((d) => (
@@ -6704,7 +6723,24 @@ function QuickFind({ onRace, onDonorsTab }) {
                 <span className="sub">{[d.employer, d.state].filter(Boolean).join(" · ")} · donor · {fmtUSDshort(d.total)} ({d.count})</span>
                 <span style={{ marginLeft: "auto" }}>
                   <button className="fec-btn ghost sm" onMouseDown={() => { setOpen(false); onDonorsTab?.(d.name); }}
-                    title="Open the Donors tab">Donors ▸</button>
+                    title="Open the Donors tab">Gifts ▸</button>
+                </span>
+              </div>
+            ))}
+            {(res?.localDonors || []).map((d) => (
+              <div key={`ld${d.name}`} style={row}>
+                <span style={{ color: "var(--bone)" }}>{d.name}</span>
+                <span className="sub">{d.employer ? `${d.employer} · ` : ""}donor to county and city campaigns · {fmtUSDshort(d.total)} ({d.count})</span>
+                <span style={{ marginLeft: "auto" }}><button className="fec-btn ghost sm" onMouseDown={pick(() => onLocalDonor?.(d.name))} title="Open in Tennessee → Local">Gifts ▸</button></span>
+              </div>
+            ))}
+            {(res?.candidates || []).filter((c) => c.state !== "TN").map(candidateRow)}
+            {(res?.committees || []).map((c) => (
+              <div key={c.cmteId} style={row}>
+                <span style={{ color: "var(--bone)" }}>{c.name}</span>
+                <span className="sub">{[c.type, c.party, c.state].filter(Boolean).join(" · ")} · committee{money(c.total)}</span>
+                <span style={{ marginLeft: "auto" }}>
+                  <button className="fec-btn ghost sm" onMouseDown={() => { setOpen(false); setFlow({ committeeId: c.cmteId, name: c.name }); }}>Flows ▸</button>
                 </span>
               </div>
             ))}
@@ -7194,6 +7230,13 @@ function AdminPanel({ onClose, onMembersRefreshed }) {
         </div>
       )}
       {status?.upkeep && <UpkeepStatus initial={status.upkeep} />}
+      {status?.names && (
+        <div style={{ fontSize: 11, color: status.names.error ? "var(--rose)" : "var(--muted)", marginBottom: 10 }}>
+          {status.names.ready ? <>Name search: {Object.values(status.names.counts || {}).reduce((a, n) => a + n, 0).toLocaleString()} names indexed {timeAgo(status.names.builtAt)}, refreshed when records are added</>
+            : <>Name search: the index is being built; searches read the tables meanwhile</>}
+          {status.names.error ? <> · last build failed: {status.names.error}</> : null}
+        </div>
+      )}
       {statusLoading && <span className="fec-spin" style={{ fontSize: 11 }}>Loading…</span>}
       {status && !statusLoading && (
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 16, marginBottom: scriptLog != null ? 14 : 0 }}>
@@ -8148,7 +8191,10 @@ export default function App() {
             setView("money");
             setCandSeek(Date.now());
           }}
-          onDonorsTab={() => setView("donors")}
+          onDonorsTab={(name) => { setView("donors"); if (name) setDonorSeed({ name, t: Date.now() }); }}
+          onState={(name, kind) => { setTnSeed({ ...(kind === "pac" ? { name } : { candidate: name }), t: Date.now() }); setView("tn"); }}
+          onLocal={(filerId) => { setTnSeed({ filerId, t: Date.now() }); setView("tn"); }}
+          onLocalDonor={(name) => { setTnSeed({ localDonor: name, t: Date.now() }); setView("tn"); }}
         />
 
         <section className="fec-controls" aria-label="Search filters" style={{ display: view === "tn" || view === "donors" ? "none" : undefined }}>

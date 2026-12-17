@@ -1065,7 +1065,7 @@ function CandidateSpending({ body }) {
 
 function CandidateDonors({ onOpenDonor, seed, onOpenLocal }) {
   const [q, setQ] = useState("");
-  const [finding, setFinding] = useState(false);
+  const [finding, setFinding] = useState(false); // false | "stored" | "web"
   const [found, setFound] = useState(null);
   const [selFed, setSelFed] = useState({});     // committeeId -> bool
   const [selState, setSelState] = useState({}); // tnId -> bool
@@ -1094,12 +1094,12 @@ function CandidateDonors({ onOpenDonor, seed, onOpenLocal }) {
   }, [found, selFed]);
 
   const [localAcct, setLocalAcct] = useState([]);
-  const find = async (override) => {
+  const find = async (override, web = false) => { // web: ask the FEC and the state registry too
     const name = (typeof override === "string" ? override : q).trim();
     if (name.length < 2) return;
-    setFinding(true); setError(null); setData(null); setFound(null); setView("donors");
+    setFinding(web ? "web" : "stored"); setError(null); setData(null); setFound(null); setView("donors");
     try {
-      const d = await getJSON(`/api/tn/candidate/find?q=${encodeURIComponent(name)}`);
+      const d = await getJSON(`/api/tn/candidate/find?q=${encodeURIComponent(name)}${web ? "&web=1" : ""}`);
       setFound(d);
       getJSON(`/api/tn/local/match?name=${encodeURIComponent(name)}`).then((x) => setLocalAcct(x.filers || [])).catch(() => setLocalAcct([]));
       // preselect the active federal candidacy's principal committee and the most recent state account
@@ -1195,11 +1195,13 @@ function CandidateDonors({ onOpenDonor, seed, onOpenLocal }) {
           <input value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => e.key === "Enter" && find()} aria-label="Candidate name"
             placeholder="Candidate name — e.g. Marsha Blackburn"
             style={{ flex: 1, background: "var(--ink)", color: "var(--bone)", border: "1px solid var(--line)", padding: "8px 12px", fontSize: 14 }} />
-          <button className="fec-btn" onClick={() => find()} disabled={finding || q.trim().length < 2}>{finding ? "Looking…" : "Find candidate"}</button>
+          <button className="fec-btn" onClick={() => find()} disabled={!!finding || q.trim().length < 2}>{finding === "stored" ? "Looking…" : "Find candidate"}</button>
+          <button className="fec-btn ghost" onClick={() => find(undefined, true)} disabled={!!finding || q.trim().length < 2}
+            title="Asks the FEC for this candidate's committees, joint fundraising and leadership PACs, and the state registry for accounts">{finding === "web" ? "Asking the FEC…" : "Check the FEC"}</button>
         </div>
 
         {found && !found.federal.length && !found.state.length && (
-          <div className="tx-note warn" style={{ marginTop: 12 }}>No Tennessee candidate matches “{found.q}”. Try the last name alone. {found.notes.join(" ")}</div>
+          <div className="tx-note warn" style={{ marginTop: 12 }}>No Tennessee candidate matches “{found.q}”{found.stored ? " in the stored records. Try the last name alone, or press Check the FEC to look at the FEC and the state registry." : ". Try the last name alone."} {found.notes.join(" ")}</div>
         )}
         {found && (found.federal.length > 0 || found.state.length > 0) && (
           <div className="tx-cols" style={{ marginTop: 14 }}>
@@ -1252,6 +1254,7 @@ function CandidateDonors({ onOpenDonor, seed, onOpenLocal }) {
             <div className="full" style={{ gridColumn: "1 / -1", display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
               <button className="fec-btn" onClick={show} disabled={loading || (!hasFed && !hasState) || (hasFed && !hasState && !cycles.length)}>
                 {loading ? "Gathering donors…" : "Open candidate page"}</button>
+              {found.stored && found.federal.length > 0 && <span className="sub">{found.checkedAt ? `Committees as the FEC listed them ${timeAgo(found.checkedAt)}.` : "Committees from the FEC's bulk files. Check the FEC also finds joint fundraising committees and leadership PACs."}</span>}
               {found.notes.length > 0 && <span className="tx-note warn" style={{ margin: 0 }}>{found.notes.join(" ")}</span>}
               {localAcct.length > 0 && <span className="sub">County or city accounts under this name: {localAcct.map((f) => <button key={f.id} className="fec-chip" style={{ marginLeft: 6 }} onClick={() => onOpenLocal?.(f.id)}>{f.name} · {f.office || "local office"} · {f.county}</button>)}</span>}
             </div>
@@ -1731,7 +1734,14 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
   const meta = useMeta();
   const go = (s) => { setSection(s); setVisited((v) => (v[s] ? v : { ...v, [s]: true })); };
   // a drill-through (from Donors, or from a section here) lands on the Registry
-  useEffect(() => { if (seed?.t) go("registry"); /* eslint-disable-next-line */ }, [seed?.t]);
+  // or on the candidate page or the local section, when the top search box asks for one
+  useEffect(() => {
+    if (!seed?.t) return;
+    if (seed.candidate) openCandidate(seed.candidate);
+    else if (seed.filerId || seed.localDonor) { setLocalSeed({ filerId: seed.filerId, donor: seed.localDonor, t: Date.now() }); go("local"); }
+    else go("registry");
+    /* eslint-disable-next-line */
+  }, [seed?.t]);
   const open = (name) => { const n = String(name || "").trim(); if (n) onOpenEntity(n); };
   const show = (s) => ({ display: section === s ? undefined : "none" });
   const openLocal = (filerId) => { setLocalSeed({ filerId, t: Date.now() }); go("local"); window.scrollTo({ top: 0, behavior: "smooth" }); };

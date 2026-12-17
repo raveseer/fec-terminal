@@ -12,6 +12,7 @@ import { registerCandidate } from "./candidate.js";
 import { registerStatehouse } from "./statehouse.js";
 import { registerLocal } from "./local.js";
 import { registerTnState } from "./tnstate.js";
+import { createNames } from "./names.js";
 import { registerUpkeep, jobDue, nextDue, hourAt, nightHour } from "./upkeep.js";
 import { cacheGet, cacheSet, cacheGetWithAge, cacheGetStale, cacheCount, cacheFlush, settingGet, settingSet, persistent,
          dbStorageStats, dbCompact, tnEntityUpsertMany, tnEntityNewSince,
@@ -24,7 +25,7 @@ import { cacheGet, cacheSet, cacheGetWithAge, cacheGetStale, cacheCount, cacheFl
          tnWatchAdd, tnWatchRemove, tnWatchHas, tnWatchList, tnWatchMarkSeen,
          candWatchAdd, candWatchRemove, candWatchHas, candWatchRows, candWatchMarkSeen,
          fecMasterFind, candidateTotalsList, candidateTotalsForMany, dbBackup, dbBackupList, tnLedgerRederive, tnEntityBackfillList, tnLedgerCoverage,
-         rawDb, alertAdd, alertList, ssAdd, ssRemove, ssList, ssMarkSeen, ieNewSince, donorNewRecipSince, fieldNewSince,
+         rawDb, setNameIndex, contribDonorsByKeys, tnSupersededReports, alertAdd, alertList, ssAdd, ssRemove, ssList, ssMarkSeen, ieNewSince, donorNewRecipSince, fieldNewSince,
          watchAdd, watchRemove, watchHas, watchList, watchMarkSeen, probeGet, probeSet } from "./db.js";
 import { webSearch, searchConfigured, searchProvider } from "./search.js";
 import { looksLikeNonAnswer, cleanAnswer, usableAnswerOrEmpty } from "./deferral.js";
@@ -48,7 +49,7 @@ app.use(express.json({ limit: "4mb" }));
 // Request-scoped "the user pressed ↺ Refresh" flag, readable by the cached upstream wrappers
 // (moneySearch etc.) without threading a parameter through every call site.
 const refreshCtx = new AsyncLocalStorage();
-app.use("/api", (req, _res, next) => refreshCtx.run({ force: req.query?._refresh === "1" }, next));
+app.use("/api", (req, _res, next) => refreshCtx.run({ force: req.query?._refresh === "1", web: req.query?.web === "1" }, next));
 const wantsRefresh = () => Boolean(refreshCtx.getStore()?.force);
 
 // body-parser errors (malformed JSON, oversized payloads) -> JSON, not an HTML stack page
@@ -215,7 +216,7 @@ async function fecGet(fecPath, params, { fresh = false } = {}) {
 
 // server-side FEC fetch through the gateway (used by donor profiling, top-ups, the agents)
 async function fecFetch(fecPath, params = {}) {
-  const r = await fecGet(fecPath, params);
+  const r = await fecGet(fecPath, params, { fresh: Boolean(refreshCtx.getStore()?.web) }); // "Check the FEC" means now, not six hours ago
   if (r.status >= 400) throw new Error(r.body?.error?.message || r.body?.message || `FEC HTTP ${r.status}`);
   return r.body;
 }
@@ -721,31 +722,36 @@ async function pullDonorCycles(name, cycles, { fresh = false, probeFreshMs = DON
   return { searched, skipped, errors };
 }
 
-app.get("/api/donors/search", fecLimiter, async (req, res) => {
+// Answers from what is stored. With web=1 (the "Check the FEC" button) it first asks the FEC for this
+// name in the recent two-year periods, stores what comes back, and then answers the same way.
+const webLimiter = (req, res, next) => (qstr(req.query.web) === "1" ? fecLimiter(req, res, next) : next());
+const lastAsked = (keys) => { const at = keys.map((k) => probeGet(k)?.checkedAt || 0); return at.length && at.every(Boolean) ? Math.min(...at) : null; };
+app.get("/api/donors/search", webLimiter, async (req, res) => {
   const name = qstr(req.query.name).trim();
   const state = qstr(req.query.state).trim();
   const employer = qstr(req.query.employer).trim();
   const depth = qstr(req.query.depth, "2");
-  const fresh = qstr(req.query.fresh) === "1";
+  const web = qstr(req.query.web) === "1";
   if (name.length < 2) return res.status(400).json({ error: { message: "Provide a donor name (at least 2 characters)." } });
 
   // Strip punctuation for the FEC keyword search so "Doe, Jane" queries as its tokens
   // (FEC contributor_name matching is token-based; the probe key normalizes the same way).
   const fecName = nameTokens(name).join(" ");
-  const { searched, skipped, errors } = await pullDonorCycles(fecName, donorCycles(depth), { fresh });
+  const { searched, errors } = web ? await pullDonorCycles(fecName, donorCycles(depth), { fresh: true }) : { searched: [], errors: [] };
   const donors = contribDonorGroups({ q: name, state, employer })
     .map((d) => ({ ...d, watched: watchHas(d.donorKey) }));
 
   // "Did you mean" — when nothing (or nothing CLOSE) matched, rank near-miss donors from the
-  // stored ledger by name similarity. If the store has no candidates either, make one extra
-  // probe-gated FEC pull on the longest token (usually the surname) to harvest names.
+  // stored ledger by name similarity. When the FEC is being asked anyway and the store has no
+  // candidates either, make one extra pull on the longest token (usually the surname) to harvest names.
   let suggestions = [];
   const strong = donors.some((d) => diceSimilarity(d.name || d.donorKey, name) >= 0.6);
   if (!strong) {
     const tokens = nameTokens(name);
-    let pool = contribDonorNamePool(tokens);
+    const near = () => names?.nearDonors(name)?.map((d) => ({ donorKey: d.key, name: d.name, employer: d.employer, state: d.state, total: d.total, count: d.n })) ?? contribDonorNamePool(tokens);
+    let pool = near();
     const longest = tokens.reduce((a, t) => (t.length > a.length ? t : a), "");
-    if (!pool.length && longest.length >= 3) {
+    if (web && !pool.length && longest.length >= 3) {
       await pullDonorCycles(longest, donorCycles("2"), { fresh: false }); // probe-gated, ≤2 calls
       pool = contribDonorNamePool(tokens);
     }
@@ -759,7 +765,8 @@ app.get("/api/donors/search", fecLimiter, async (req, res) => {
   }
 
   res.json({
-    donors, suggestions, cyclesSearched: searched, skippedCycles: skipped,
+    donors, suggestions, web, cyclesSearched: searched,
+    checkedAt: lastAsked(donorCycles(depth).map((c) => `fec:donorq:${normalizeDonorKey(fecName, "")}:${c}`)),
     ...(errors.length ? { note: errors.join("; ") } : {}),
   });
 });
@@ -769,10 +776,19 @@ app.get("/api/donors/search", fecLimiter, async (req, res) => {
 app.get("/api/donors/suggest", (req, res) => {
   const q = qstr(req.query.q).trim();
   if (q.length < 2) return res.json({ suggestions: [] });
-  const suggestions = contribDonorGroups({ q, limit: 8 })
-    .map(({ donorKey, name, employer, state, total, count }) => ({ donorKey, name, employer, state, total, count }));
-  res.json({ suggestions });
+  res.json({ suggestions: donorsNamed(q, 8) });
 });
+// the biggest donors under a name: read ready-made from the index, plus any seen since it was built
+function donorsNamed(q, limit) {
+  const slim = ({ donorKey, name, employer, state, total, count }) => ({ donorKey, name, employer, state, total, count });
+  const hit = names?.find("donor", q, limit);
+  if (!hit) return contribDonorGroups({ q, limit }).map(slim);
+  const out = new Map(hit.map((d) => [d.key, { donorKey: d.key, name: d.name, employer: d.employer, state: d.state, total: d.total, count: d.n }]));
+  const fresh = names.freshDonorKeys(q);
+  if (fresh.length) for (const d of contribDonorsByKeys(fresh)) out.set(d.donorKey, slim(d));
+  if (!out.size && q.length >= 4) return contribDonorGroups({ q, limit }).map(slim); // letters from the middle of a name
+  return [...out.values()].sort((a, b) => b.total - a.total).slice(0, limit);
+}
 
 // Aggregate a donor's stored ledger rows into the full history shape: identity, totals,
 // per-cycle rollup, per-recipient rollup, and every stored gift. Returns null when the
@@ -1036,22 +1052,19 @@ function normalizeEmployerName(v) {
 // Reverse lookup: everyone whose employer/occupation matches, grouped by recipient and by donor.
 // Tops up from the FEC first (schedule_a supports contributor_employer/contributor_occupation),
 // probe-gated per query+cycle, so a cold store still answers.
-app.get("/api/donors/byfield", fecLimiter, async (req, res) => {
+app.get("/api/donors/byfield", webLimiter, async (req, res) => {
   const q = qstr(req.query.q).trim();
   const field = qstr(req.query.field) === "occupation" ? "occupation" : "employer";
   const state = qstr(req.query.state).trim();
-  const fresh = qstr(req.query.fresh) === "1";
+  const web = qstr(req.query.web) === "1"; // only then is the FEC asked
   const deep = qstr(req.query.depth) === "6";
   if (q.length < 3) return res.status(400).json({ error: { message: `Provide at least 3 characters of ${field}.` } });
 
-  const searched = [], skipped = [], errors = [];
-  for (const cycle of donorCycles(deep ? "6" : "2")) {
+  const searched = [], errors = [];
+  const askedKey = (cycle) => `fec:fieldq:${field}:${q.toUpperCase()}:${cycle}`;
+  for (const cycle of web ? donorCycles(deep ? "6" : "2") : []) {
     searched.push(String(cycle));
-    const probeKey = `fec:fieldq:${field}:${q.toUpperCase()}:${cycle}`;
-    if (!fresh) {
-      const probe = probeGet(probeKey);
-      if (probe && Date.now() - probe.checkedAt < DONOR_PROBE_FRESH_MS) { skipped.push(String(cycle)); continue; }
-    }
+    const probeKey = askedKey(cycle);
     try {
       const params = { two_year_transaction_period: String(cycle), sort: "-contribution_receipt_amount", per_page: "100" };
       params[field === "occupation" ? "contributor_occupation" : "contributor_employer"] = q;
@@ -1077,8 +1090,8 @@ app.get("/api/donors/byfield", fecLimiter, async (req, res) => {
     recipients: agg.recipients,
     donors: agg.donors.map((d) => ({ ...d, watched: watchHas(d.donorKey) })),
     variants: [...merged.values()].sort((a, b) => b.total - a.total).slice(0, 60),
-    cyclesSearched: searched, skippedCycles: skipped,
-    coverage: "Matches itemized rows in this app's stored ledger plus a top-100-per-cycle FEC pull for this query — not the FEC's complete file.",
+    web, cyclesSearched: searched, checkedAt: lastAsked(donorCycles(deep ? "6" : "2").map(askedKey)),
+    coverage: "Matches itemized rows stored in this app — not the FEC's complete file. “Check the FEC” adds its 100 largest matches per two-year period.",
     ...(errors.length ? { note: errors.join("; ") } : {}),
   });
 });
@@ -1832,11 +1845,20 @@ app.post("/api/candidates/watchlist/refresh", fecLimiter, async (_req, res) => {
 // ---- nationwide quick-find (stored masters + ledger donors — zero FEC calls) ----
 app.get("/api/find", (req, res) => {
   const q = qstr(req.query.q).trim();
-  if (q.length < 2) return res.json({ candidates: [], committees: [], donors: [] });
-  const m = fecMasterFind(q, 8);
-  const donors = contribDonorGroups({ q, limit: 5 })
-    .map(({ donorKey, name, employer, state, total, count }) => ({ donorKey, name, employer, state, total, count }));
-  res.json({ ...m, donors });
+  const none = { candidates: [], committees: [], donors: [], state: [], local: [], localDonors: [] };
+  if (q.length < 2) return res.json(none);
+  const donors = donorsNamed(q, 6);
+  if (!names?.ready()) return res.json({ ...none, ...fecMasterFind(q, 8), donors });
+  const list = (kind, n, shape) => names.find(kind, q, n).map(shape);
+  res.json({
+    candidates: list("cand", 6, (c) => ({ candId: c.key, name: c.name, party: c.party, office: c.office, state: c.state, district: c.district, pcc: c.pcc, lastCycle: c.lastCycle, total: c.total })),
+    state: list("state", 6, (e) => ({ tnId: e.key, name: e.name, kind: e.kind, party: e.party, office: e.office, district: e.district, year: e.year, total: e.total })),
+    local: list("local", 6, (f) => ({ filerId: f.key, name: f.name, office: f.office, county: f.county, total: f.total })),
+    donors,
+    localDonors: list("localdonor", 4, (d) => ({ name: d.name, employer: d.employer, accounts: d.accounts, total: d.total, count: d.n })),
+    committees: list("cmte", 6, (c) => ({ cmteId: c.key, name: c.name, type: c.type, party: c.party, state: c.state, candId: c.candId, total: c.total })),
+    builtAt: names.state.builtAt,
+  });
 });
 
 // ---- filing-period totals for sparklines (accrues from every totals/elections pull) ----
@@ -2935,6 +2957,8 @@ async function tnLedgerData(id, owner = "", forceRefresh = false, budget = 24) {
           // so a budget-capped partial read can't wipe history for reports it didn't touch.
           for (const rid of superseded) contribDeleteBySubIdPrefix("tn", `${rid}:`);
           contribUpsertMany(ledgerRows);
+          // and originals the state no longer lists at all
+          for (const r of tnSupersededReports(String(id))) if (!keptIds.has(String(r.reportId))) contribDeleteBySubIdPrefix("tn", `${r.reportId}:`);
         } catch (e) { console.warn("[tn ledger ingest]", e.message); }
       });
     }
@@ -3673,6 +3697,10 @@ function backupDue() {
   if (last && !last.ok && Date.now() - last.at < 3_600_000) return false; // a failed attempt is retried hourly, not every sweep
   return jobDue({ now: Date.now(), lastAt: dbBackupList()[0]?.at || 0, everyHours: cfg.everyHours, atHour: nightHour, hourNow: hourAt() });
 }
+// ---- instant name search (server/names.js) ----
+// Not in a rehearsal: the searches then read the tables, which is what a restored copy must be able to do.
+const names = persistent && !REHEARSAL ? createNames({ db: rawDb(), dataDir: DATA_DIR, busy: () => bulkJob.running || backupState.running }) : null;
+if (names) { setNameIndex(names); names.start(); }
 // ---- integrity check, test restore, email (server/upkeep.js) ----
 const upkeep = registerUpkeep(app, { dataDir: DATA_DIR, persistent, db: rawDb, settingGet, settingSet, alertAdd, rehearsal: REHEARSAL,
   backup: { list: dbBackupList, due: backupDue, run: runBackup }, busy: () => bulkJob.running || backupState.running });
@@ -3708,6 +3736,7 @@ app.get("/api/admin/status", (_req, res) => {
     storage: dbStorageStats(),
     backup: backupStatus(),
     upkeep: upkeep.status(),
+    names: names ? { ...names.state, ready: names.ready() } : null,
     fecGateway: { ...fecStats, inflight: fecInflight.size, blockedForSec: Math.max(0, Math.ceil((fecBlockedUntil - Date.now()) / 1000)) },
   });
 });
@@ -4889,6 +4918,7 @@ function runDataRepairs() {
   if (!persistent) return;
   const due = [];
   if (Number(settingGet("tnLedgerRowV") || 0) < TN_LEDGER_ROW_V) due.push("tn-ledger");
+  if (Number(settingGet("tnSupersededV") || 0) < 1) due.push("tn-superseded");
   if (Number(settingGet("localRepairV") || 0) < LOCAL_REPAIR_V && typeof local.repairStored === "function") due.push("local");
   if (!due.length) return;
   // never rewrite stored rows without a snapshot from the last two days to go back to
@@ -4905,6 +4935,12 @@ function runDataRepairs() {
       settingSet("tnLedgerRepair", JSON.stringify({ at: Date.now(), ...r }));
       console.log(`[repair] Tennessee ledger rows re-derived from ${r.reports} stored reports: ${r.changed.toLocaleString()} of ${r.rows.toLocaleString()} rows updated, ${r.mismatched} left alone (name no longer matches the report)`);
     }
+  }
+  if (due.includes("tn-superseded")) {
+    const list = tnSupersededReports();
+    const n = list.reduce((a, r) => a + (contribDeleteBySubIdPrefix("tn", `${r.reportId}:`) || 0), 0);
+    settingSet("tnSupersededV", "1");
+    console.log(`[repair] state reports stored in two versions: ${list.length}; ${n.toLocaleString()} rows of the replaced version removed (${list.map((r) => `${r.name} of account ${r.tnId}`).join(", ") || "none"})`);
   }
   if (due.includes("local")) {
     try {

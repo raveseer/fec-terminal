@@ -230,6 +230,16 @@ exists:
 - Responses are compressed (brotli/gzip), hashed assets are cached for a year, district
   GeoJSON is streamed from disk with ETags, and fonts are bundled (no Google Fonts request).
 
+**Instant name search.** Every stored name (federal candidates and committees, state accounts, county
+and city accounts, and donors in all three) is in one full-text index with its totals worked out
+ahead. The top search box, the Donors tab and the candidate page answer from stored records and make
+no web requests; **Check the FEC** is the button that does, for names outside what is stored (2024 and
+2026 gifts to Tennessee committees or from Tennessee residents, plus anything looked up before). Each
+word may be the start of a word in the name, in any order. The index is a disposable file in the
+container's temporary folder, built by a separate process at startup (about ten seconds) and again
+within half an hour of new records; new donors can be found at once. Until it is built, searches read
+the tables.
+
 Admin shows cache hit rate, stale-fallback rows, reclaimable space, and has **Compact DB**
 (VACUUM). `npm test` runs the storage/search tests against a throwaway database.
 
@@ -266,6 +276,9 @@ header — the choice is stored in SQLite and persists until changed (`OLLAMA_MO
 the initial default).
 
 ## Endpoints
+
+`web=1` on `/api/donors/search`, `/api/donors/byfield` and `/api/tn/candidate/find` asks the FEC first; without
+it they answer from stored records only.
 
 - `/api/fec/*` — allowlisted FEC proxy: `candidates/search/`, `candidate/{id}/totals/`,
   `elections/`, `elections/search/`, `schedules/schedule_a/` (money in), `schedules/schedule_b/`

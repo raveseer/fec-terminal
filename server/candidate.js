@@ -14,6 +14,7 @@ import { cached, usa, currentFY, TN_COUNTIES } from "./tnx.js";
 import { mergeDonorGroups, parseDonorName } from "./identity.js";
 import { probeGet, probeSet, settingGet, settingSet,
          contribRecipientDonorGroups, contribRecipientRowCount, contribExistingCount, contribPlace,
+         contribTransfersIn, contribCycles, fecCandidatesTN, fecCommitteesOf,
          fecCommitteeGet, fecCommitteeByName, tnEntityUpsertMany, tnEntitySearch } from "./db.js";
 
 const DAY = 86_400_000;
@@ -49,25 +50,57 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
     // Joint fundraising committees are often NOT linked to the candidate record (they list several
     // candidates). Catch them from the money: committees that transferred into the principal
     // committee and are named for the candidate or as a victory fund.
-    const pccs = [...out.values()].filter((c) => c.role === "principal").map((c) => c.id);
-    const surname = String(cand.name || "").split(",")[0].trim().toUpperCase();
-    if (pccs.length && surname) {
-      for (const g of contribRecipientDonorGroups(pccs, { limit: 400 })) {
-        const nm = String(g.name || "").toUpperCase();
-        if (!/^(PAC|CCM|COM|PTY|ORG)$/i.test(g.entityType || "")) continue;
-        if (!(nm.includes(surname) || /VICTORY|JOINT FUND/.test(nm))) continue;
-        const c = fecCommitteeByName(g.name);
-        if (c && (c.designation === "J" || nm.includes(surname))) add(c.cmteId, c.name, c.designation === "J" ? "joint fundraising, transfers in" : "transfers in", []);
-      }
-    }
+    for (const c of transfersIn([...out.values()], cand.name)) add(c.id, c.name, c.role, []);
     return [...out.values()];
   }
+  function transfersIn(committees, name) {
+    const pccs = committees.filter((c) => c.role === "principal").map((c) => c.id), surname = String(name || "").split(",")[0].trim().toUpperCase(), out = [];
+    if (!pccs.length || !surname) return out;
+    for (const g of contribTransfersIn(pccs, surname)) {
+      const nm = String(g.name || "").toUpperCase(), c = fecCommitteeByName(g.name);
+      if (c && (c.designation === "J" || nm.includes(surname))) out.push({ id: c.cmteId, name: c.name, role: c.designation === "J" ? "joint fundraising, transfers in" : "transfers in" });
+    }
+    return out;
+  }
+  // The same, from what is stored: what the FEC said the last time it was asked about this candidate,
+  // or else the committees in the bulk files that name the candidate.
+  const PARTY = { REP: "REPUBLICAN PARTY", DEM: "DEMOCRATIC PARTY", IND: "INDEPENDENT", LIB: "LIBERTARIAN PARTY", GRE: "GREEN PARTY" };
+  const askedKey = (candId) => `fec:candfind:${candId}`;
+  function storedCandidate(c) {
+    const asked = probeGet(askedKey(c.candId));
+    if (asked?.payload?.committees) return { ...asked.payload, checkedAt: asked.checkedAt };
+    const list = fecCommitteesOf(c.candId).map((x) => ({ id: x.cmteId, name: x.name, role: ROLE[x.designation] || "linked", cycles: x.lastCycle ? [String(x.lastCycle)] : [] }));
+    if (c.pcc && !list.some((x) => x.id === c.pcc)) list.unshift({ id: c.pcc, name: fecCommitteeGet(c.pcc)?.name || c.pcc, role: "principal", cycles: [] });
+    for (const t of transfersIn(list, c.name)) if (!list.some((x) => x.id === t.id)) list.push({ ...t, cycles: [] });
+    const cycles = [...new Set([...contribCycles(list.filter((x) => x.role === "principal").map((x) => x.id)), String(c.lastCycle || "")])].filter(Boolean).sort().reverse();
+    return { candId: c.candId, name: c.name, party: PARTY[c.party] || c.party || "", office: c.office, district: c.office === "H" ? String(c.district || "").padStart(2, "0") : "",
+      cycles, incumbent: { I: "Incumbent", C: "Challenger", O: "Open seat" }[c.ic] || "", active: c.status === "C", committees: list, checkedAt: null };
+  }
+  const stateAccounts = (rows) => {
+    const byId = new Map();
+    for (const r of rows) {
+      const g = byId.get(r.tnId) || { tnId: r.tnId, name: r.name, kind: r.kind, party: r.party || "", office: r.office || "", district: r.district || "", years: [] };
+      if (r.year && !g.years.includes(r.year)) g.years.push(r.year);
+      byId.set(r.tnId, g);
+    }
+    return [...byId.values()].map((g) => ({ ...g, years: g.years.sort().reverse() })).sort((a, b) => (b.years[0] || "").localeCompare(a.years[0] || ""));
+  };
 
   app.get("/api/tn/candidate/find", async (req, res) => {
     const q = qstr(req.query.q).trim();
     const toks = tokensOf(q);
     if (!toks.length) return fail(res, 400, "Type a candidate's name (at least two letters).");
-    const out = { q, federal: [], state: [], notes: [] };
+    const out = { q, federal: [], state: [], notes: [], stored: req.query.web !== "1" };
+    const storedFederal = () => {
+      const claimed = new Set(); // a committee reused across candidacies (House → Senate) is listed once
+      return fecCandidatesTN(toks).slice(0, 6).map(storedCandidate).map((s) => ({ ...s, committees: s.committees.filter((x) => !claimed.has(x.id) && claimed.add(x.id)) }));
+    };
+    if (out.stored) { // the normal search: no requests to the FEC or the state
+      out.federal = storedFederal();
+      out.state = stateAccounts(tnEntitySearch({ q: toks.join(" "), limit: 200 }).rows.filter((r) => hasAll(r.name, toks)));
+      out.checkedAt = out.federal.length && out.federal.every((f) => f.checkedAt) ? Math.min(...out.federal.map((f) => f.checkedAt)) : null;
+      return res.json(out);
+    }
     try {
       const seen = new Map();
       // the FEC matches whole words; try the phrase, then each word (surname last = most likely), keep rows containing every word
@@ -80,34 +113,32 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
         || String(Math.max(0, ...(b.cycles || []))).localeCompare(String(Math.max(0, ...(a.cycles || [])))));
       const claimed = new Set(); // a committee reused across candidacies (House → Senate) is listed once
       for (const c of raw.slice(0, 6)) {
-        const committees = (await affiliatedCommittees(c)).filter((pc) => !claimed.has(pc.id) && claimed.add(pc.id));
-        out.federal.push({
+        const all = await affiliatedCommittees(c);
+        const entry = {
           candId: c.candidate_id, name: c.name, party: c.party_full || c.party || "", office: c.office,
           district: c.office === "H" ? String(c.district || "").padStart(2, "0") : "",
           cycles: (c.cycles || []).map(String).sort().reverse(), incumbent: c.incumbent_challenge_full || "",
-          active: c.candidate_status === "C", committees,
-        });
+          active: c.candidate_status === "C", committees: all,
+        };
+        probeSet(askedKey(c.candidate_id), String(all.length), entry); // the next stored search answers with this
+        out.federal.push({ ...entry, checkedAt: Date.now(), committees: all.filter((pc) => !claimed.has(pc.id) && claimed.add(pc.id)) });
       }
-    } catch (e) { out.notes.push(`Federal lookup failed: ${e.message}`); }
+    } catch (e) { out.notes.push(`Federal lookup failed: ${e.message}`); out.federal = storedFederal(); }
 
-    let rows = tnEntitySearch({ q: toks.join(" "), limit: 200 }).rows.filter((r) => hasAll(r.name, toks));
-    if (!rows.length) {
+    let rows = [];
+    {
       try { // TREF indexes candidates by last name; search the longest word first
         for (const term of [...toks].sort((a, b) => b.length - a.length).slice(0, 2)) {
-          const data = await cached(`tn:candfind:v1:${term}`, (v) => (v.count ? TTL.tn : 5 * 60_000), () => searchCandidatesPacs({ name: `%${term}`, type: "both", full: true }));
+          const data = await searchCandidatesPacs({ name: `%${term}`, type: "both", full: true });
           if (data.entities?.length) tnEntityUpsertMany(data.entities);
           rows = (data.entities || []).filter((r) => hasAll(r.name, toks));
           if (rows.length) break;
         }
       } catch (e) { out.notes.push(`State lookup failed: ${e.message}`); }
     }
-    const byId = new Map();
-    for (const r of rows) {
-      const g = byId.get(r.tnId) || { tnId: r.tnId, name: r.name, kind: r.kind, party: r.party || "", office: r.office || "", district: r.district || "", years: [] };
-      if (r.year && !g.years.includes(r.year)) g.years.push(r.year);
-      byId.set(r.tnId, g);
-    }
-    out.state = [...byId.values()].map((g) => ({ ...g, years: g.years.sort().reverse() })).sort((a, b) => (b.years[0] || "").localeCompare(a.years[0] || ""));
+    rows = [...rows, ...tnEntitySearch({ q: toks.join(" "), limit: 200 }).rows.filter((r) => hasAll(r.name, toks))]; // what was already stored stays listed
+    out.state = stateAccounts(rows);
+    out.checkedAt = Date.now();
     res.json(out);
   });
 

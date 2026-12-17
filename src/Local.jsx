@@ -373,7 +373,7 @@ export default function Local({ seed }) {
   const [queue, setQueue] = useState(null); const [tick, setTick] = useState(0); const [limit, setLimit] = useState(25);
   const first = useRef(true);
   const [up, setUp] = useState({ county: "", filer: "", office: "", name: "", filed: "" }); const [upMsg, setUpMsg] = useState(null); const fileRef = useRef(null);
-  useEffect(() => { if (seed?.filerId) { setSub(""); setOffice(""); setQ(""); setDocId(null); setView("filers"); setFilerId(seed.filerId); } }, [seed?.filerId, seed?.t]);
+  useEffect(() => { if (seed?.filerId) { setSub(""); setOffice(""); setQ(""); setDocId(null); setView("filers"); setFilerId(seed.filerId); } else if (seed?.donor) { setSub(""); setDocId(null); setSkind("in"); setSq(seed.donor); setView("search"); first.current = false; } }, [seed?.filerId, seed?.donor, seed?.t]);
   const upload = async (e) => {
     e.preventDefault();
     const file = fileRef.current?.files?.[0];
