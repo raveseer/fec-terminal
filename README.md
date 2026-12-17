@@ -27,8 +27,8 @@ state-records search.
   are cached + force-refreshable. Needs a tool-capable model (`OLLAMA_TOOL_MODEL`, default
   `mistral-small3.2:latest`, selectable in Admin); web search is optional (`SEARCH_API_KEY`) and
   degrades to FEC/TN/Wikipedia/news when unset.
-- **Tennessee tab** — sixteen pages in five groups (Candidates, Local, Search money, Public money, State
-  filings), all sharing one cache:
+- **Tennessee tab** — twenty pages in six groups (Candidates, Local, Search money, Follow the money, Public
+  money, State filings), all sharing one cache:
   - *Candidate page* — type a name and their page opens; when several people match, pick the accounts
     that are theirs (principal, joint fundraising and leadership PACs, state and local): merged donor list
     (federal $ / state $ / total, identities merged, CSV), where the money comes from (state,
@@ -257,6 +257,27 @@ state pays and what legislators vote on.
 - The candidate page marks donors the state pays, or whose employer it pays, and a donor's own page
   links to both views. Everything is a fact with a date; nothing is scored, and with every bill included
   most gifts are near some vote by coincidence.
+
+**Follow the money.** Five pages under Tennessee, worked out with the name index, plus a tab on each
+candidate's page.
+- *Industries*: gifts to state and federal candidates by line of work. A company or PAC is sorted by its
+  name, a person by employer and job. Any name can be moved, which counts at once and can be undone.
+- *PAC and caucus money*: politicians' own PACs (known from the officers on their registration), caucuses
+  and parties: who filled each one and whom it paid. A candidate's **Money in and out** tab follows PAC
+  gifts back to the first donors. Those amounts are estimates: a PAC's money is pooled, so each donor is
+  given the share they paid in that election cycle.
+- *What campaigns bought*: firms and people paid, what for, and which campaigns share a vendor.
+- *Outside spending*: state races from the registry, and U.S. House and Senate races from the FEC's 24- and
+  48-hour notices, with who funds each spender. For and against are never added together.
+- *ActBlue and WinRed*: which campaign each gift passed on by the platforms was for. Kept apart from the
+  app's other totals, because campaigns itemize the larger of these gifts themselves.
+- *Lobbyists who gave* (under Lobbyists): counted when the donor's job is lobbying or the ZIP code matches;
+  a shared name alone waits for approval.
+- **Follow** on a candidate's or PAC's page puts each new state or FEC filing under the bell. The bell can
+  also email new alerts; that is off until it is ticked.
+
+The federal parts come with Admin → *Load bulk data now*, every week if scheduled. ActBlue and WinRed need
+*TN individual donors* ticked.
 
 **Addresses.** Every page has its own address (`#/tennessee/candidate?name=…`), so Back, Forward, refresh
 and bookmarks work. The federal pages load as soon as a filter changes.

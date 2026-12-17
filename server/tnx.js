@@ -122,7 +122,18 @@ export function registerTnExplorer(app, { fecFetch, moneySearchAll, wantsRefresh
   });
   app.get("/api/tn/directory/facets", (_req, res) => res.json({ ...tnEntityFacets(), stats: tnEntityStats() }));
 
-  // ---- directory sync job: one full-column TREF search per election year (+ one for all PACs) ----
+  // ---- directory sync job: one full-column TREF search per election year, and the PACs ----
+  // A blank PAC search on the state's site answers with 287 of them and does not say it stopped: in
+  // December 2026 the Senate Republican Caucus, the Tennessee Democratic Party and 1,400 others were
+  // missing. Asking by first letter finds them all, so that is done once a week; in between, three quick
+  // searches pick up new ones. TENNESSEE… is a third of the list and is asked for in smaller pieces.
+  const PAC_QUICK = ["", "%pac", "%committee"];
+  const PAC_ALL = [...PAC_QUICK, ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ123456789", ..."ACFHPRT".split("").map((c) => `TENNESSEE ${c}`), "TE", "TN", "TR", "%fund", "%party", "%tennessee"];
+  async function pacSearch(names) {
+    const found = new Map();
+    for (const name of names) { sync.current = `PACs${name ? `: ${name.replace(/%/g, "…")}` : ""}`; const d = await searchCandidatesPacs({ type: "pac", name, full: true, maxPages: 60 }); for (const e of d.entities || []) found.set(e.tnId, e); }
+    return { entities: [...found.values()], count: found.size };
+  }
   const sync = { running: false, startedAt: null, finishedAt: null, done: 0, total: 0, current: "", added: 0, errors: [], log: [] };
   const labelYear = (label) => Number(String(label).slice(0, 4)) || 0;
   async function runSync({ scope = "current", force = false }) {
@@ -130,7 +141,8 @@ export function registerTnExplorer(app, { fecFetch, moneySearchAll, wantsRefresh
     const years = (meta?.years?.length ? meta.years : TN_YEARS).filter((y) => !/\((aaa|bbb)\)/i.test(y.label));
     const nowY = new Date().getFullYear();
     const picked = years.filter((y) => scope === "all" || labelYear(y.label) >= nowY - 1);
-    const jobs = [{ scope: "pacs", label: "All registered PACs", args: { type: "pac" } },
+    const whole = tnSyncGet("pacs:all"), all = scope === "all" || !whole || Date.now() - whole.syncedAt > 7 * DAY;
+    const jobs = [all ? { scope: "pacs:all", label: "Every registered PAC", names: PAC_ALL } : { scope: "pacs", label: "New PACs", names: PAC_QUICK },
       ...picked.map((y) => ({ scope: `year:${y.id}`, label: `Election ${y.label}`, year: labelYear(y.label), args: { type: "both", yearId: y.id } }))];
     Object.assign(sync, { running: true, startedAt: Date.now(), finishedAt: null, done: 0, total: jobs.length, current: "", added: 0, errors: [], log: [] });
     let consecutiveFails = 0;
@@ -144,7 +156,7 @@ export function registerTnExplorer(app, { fecFetch, moneySearchAll, wantsRefresh
         if (!force && prev && (closed || Date.now() - prev.syncedAt < DAY)) {
           sync.log.push(`${job.label}: up to date (${prev.count})`);
         } else {
-          const data = await searchCandidatesPacs({ ...job.args, full: true });
+          const data = job.names ? await pacSearch(job.names) : await searchCandidatesPacs({ ...job.args, full: true });
           const n = tnEntityUpsertMany(data.entities || []);
           tnSyncMark(job.scope, job.label, data.count || 0);
           sync.added += n;

@@ -7,7 +7,7 @@
 // Everything here is a fact with a date on it: no scores, and nothing is claimed about why anyone gave.
 import { normalizeEmployerName, parseDonorName } from "./identity.js";
 
-export const tidy = (v) => String(v || "").replace(/&#0?39;|&rsquo;|&apos;/g, "'").replace(/&amp;/g, "&").replace(/&quot;/g, '"');
+export const tidy = (v) => String(v || "").replace(/[\u0091\u0092]/g, "'").replace(/[\u0093\u0094]/g, '"').replace(/&#0?39;|&rsquo;|&apos;/g, "'").replace(/&amp;/g, "&").replace(/&quot;/g, '"');
 // "CHARTER COMMUNICATIONS INC., TENNESSEE PAC" has a comma and still isn't a person called Tennessee Pac
 const ORG_WORD = /\b(PAC|INC|INCORPORATED|LLC|LCC|LLP|PLLC|LTD|CORP|CORPORATION|COMPANY|COMPANIES|COMMITTEE|FUND|GROUP|ASSN|ASSOCIATION|ASSOCIATES|CAUCUS|PARTNERS|HOLDINGS|SERVICES|SOLUTIONS|BANK|UNION|COUNCIL|POLITICAL ACTION)\b/i;
 export const isOrgName = (name, type = "") => !/^IND/i.test(type || "") && (!parseDonorName(tidy(name)).person || ORG_WORD.test(tidy(name)));

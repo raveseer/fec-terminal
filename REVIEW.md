@@ -386,6 +386,21 @@ filed-report load that resumes after a restart, retries hourly when the state si
 account aside after two crashes on it, and treats "no report table" as an empty account once the
 next account reads properly.
 
+**Built (2026-12-17): follow the money** (`server/flows.js`, `industry.js`, `fecfiles.js`, `filings.js`,
+`src/Flows.jsx`).
+- A blank PAC search on the state's site returns 287 PACs without saying it stopped; by first letter there
+  are 1,702. Until then the Senate Republican Caucus, the state Democratic Party and most politicians'
+  PACs were missing. `pacSearch` asks by letter once a week. Reports are read for politicians', party and
+  unclear PACs; a company's or trade group's PAC is its own answer and is read when opened.
+- Tracing stops at company and trade-group PACs, follows at most three PACs in a row, and uses the share of
+  each donor in the same two-year cycle (or the last one before it with money in).
+- FEC bulk notes: `oppexp` is replaced whole per cycle; the outside-spending file has only 24- and 48-hour
+  notices, and an amendment names the filing it replaces. Platform gifts are type 24T with the campaign in
+  OTHER_ID; WinRed leaves the note blank. In 2024, 18,244 of 73,487 also appear in a campaign's own report.
+- A federal campaign's receipts include joint-committee transfers and bank interest, which are labelled as
+  such rather than as company money.
+- About 17% of state gift money is still "Not sorted": names that say nothing.
+
 **Built (2026-12-17): page review for reading and browsing** (`src/route.js`).
 - Pages had no address, so Back left the app; four of sixteen Tennessee sections were off the right edge;
   both federal pages were blank until a button was pressed. `go()` writes an address when the reader opens

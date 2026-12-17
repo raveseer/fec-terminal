@@ -6,11 +6,13 @@
 //   Federal races    FEC totals for every Tennessee U.S. House / Senate candidate
 //   Federal dollars  USAspending.gov — contracts, grants, loans and payments landing in Tennessee
 import { GROUPS, sections, go, visit } from "./route.js";
+import { Follow } from "./parts.jsx";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { fmtUSD, fmtUSDshort, fmtNum, timeAgo, partyColor, downloadCSV, getJSON } from "./lib.js";
 import Local from "./Local.jsx";
 import MergeQueue, { CandidateQueue } from "./Merge.jsx";
 import StateMoney from "./StateMoney.jsx";
+import { Industries, PacMoney, Spending, FederalOutside, Platforms, LobbyGifts, CampaignFlow } from "./Flows.jsx";
 import { StateDollars, Results, BillVotes, NonprofitLookup, Interests } from "./State.jsx";
 
 
@@ -867,7 +869,7 @@ function LedgerBackfill() {
       <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
         <div style={{ flex: 1, minWidth: 220 }}>
           Filed reports loaded for <b>{fmtNum(s.loaded)}</b> of {fmtNum(s.accounts)} accounts
-          <span className="sub"> · {s.cycle} candidates and every PAC · {fmtNum(s.ledger?.rows ?? 0)} state gifts stored for {fmtNum(s.ledger?.accounts ?? 0)} accounts</span>
+          <span className="sub"> · {s.cycle} candidates, politicians’ and parties’ PACs and others that need tracing · {fmtNum(s.ledger?.rows ?? 0)} state gifts stored for {fmtNum(s.ledger?.accounts ?? 0)} accounts</span>
         </div>
         {s.running
           ? <button className="fec-btn ghost" onClick={() => act("/api/tn/backfill/stop")}>Stop</button>
@@ -1048,7 +1050,7 @@ function CandidateSpending({ body }) {
   );
 }
 
-function CandidateDonors({ onOpenDonor, seed, onOpenLocal, onStateMoney }) {
+function CandidateDonors({ onOpenDonor, seed, onOpenLocal, onStateMoney, onFlow }) {
   const [q, setQ] = useState("");
   const [finding, setFinding] = useState(false); // false | "stored" | "web"
   const [found, setFound] = useState(null);
@@ -1206,7 +1208,7 @@ function CandidateDonors({ onOpenDonor, seed, onOpenLocal, onStateMoney }) {
           <div className="tx-note warn" style={{ marginTop: 12 }}>No Tennessee candidate matches “{found.q}”{found.stored ? " in the stored records. Try the last name alone, or press Check the FEC to look at the FEC and the state registry." : ". Try the last name alone."} {found.notes.join(" ")}</div>
         )}
         {found && !choosing && (loading || data) && (
-          <div className="sub" style={{ marginTop: 10 }}>{loading ? <span className="fec-spin">Gathering donors</span> : <>Counting {[...allCommittees.filter((c) => selFed[c.id]).map((c) => c.name), ...found.state.filter((s) => selState[s.tnId]).map((s) => `${s.name} (${s.office || "state account"})`), ...(found.local || []).filter((f) => selLocal[f.filerId]).map((f) => `${f.name} (${f.county} County)`)].join("; ")}. <button className="tx-linkbtn" onClick={() => setChoosing(true)}>Change which accounts count{allCommittees.length + found.state.length + (found.local?.length || 0) > 1 ? ` (${allCommittees.length + found.state.length + (found.local?.length || 0)} found)` : ""}</button></>}</div>
+          <div className="sub" style={{ marginTop: 10 }}>{loading ? <span className="fec-spin">Gathering donors</span> : <>Counting {[...allCommittees.filter((c) => selFed[c.id]).map((c) => c.name), ...found.state.filter((s) => selState[s.tnId]).map((s) => `${s.name} (${s.office || "state account"})`), ...(found.local || []).filter((f) => selLocal[f.filerId]).map((f) => `${f.name} (${f.county} County)`)].join("; ")}. <button className="tx-linkbtn" onClick={() => setChoosing(true)}>Change which accounts count{allCommittees.length + found.state.length + (found.local?.length || 0) > 1 ? ` (${allCommittees.length + found.state.length + (found.local?.length || 0)} found)` : ""}</button> <Follow accounts={[...found.state.filter((s) => selState[s.tnId]).map((s) => ({ tnId: s.tnId, name: s.name, office: s.office, party: s.party })), ...found.federal.filter((c) => c.committees.some((pc) => selFed[pc.id])).map((c) => ({ candId: c.candId, name: c.name, party: c.party, state: "TN", office: c.office, district: c.district, pcc: c.committees.find((pc) => pc.role === "principal")?.id }))]} /></>}</div>
         )}
         {found && choosing && !data && found.federal.length + found.state.length + (found.local?.length || 0) > 1 && <div className="tx-note">More than one person or account matches. Tick the ones that are the candidate you want.</div>}
         {found && choosing && (found.federal.length > 0 || found.state.length > 0 || found.local?.length > 0) && (
@@ -1302,7 +1304,7 @@ function CandidateDonors({ onOpenDonor, seed, onOpenLocal, onStateMoney }) {
           </div>
 
           <div className="tx-subnav" role="tablist" aria-label="Candidate views" style={{ display: "inline-flex" }}>
-            {[["donors", "Donors"], ["geo", "Where it comes from"], ["employers", "Employers, federal awards, lobbying"], ["spending", "Spending and outside money"], ...(data.localAccounts?.length ? [["merge", `Merge queue${data.queue?.total ? ` (${fmtNum(data.queue.total)})` : ""}`]] : [])].map(([v, l]) => (
+            {[["donors", "Donors"], ["flow", "Money in and out"], ["geo", "Where it comes from"], ["employers", "Employers, federal awards, lobbying"], ["spending", "Spending and outside money"], ...(data.localAccounts?.length ? [["merge", `Merge queue${data.queue?.total ? ` (${fmtNum(data.queue.total)})` : ""}`]] : [])].map(([v, l]) => (
               <button key={v} role="tab" aria-selected={view === v} onClick={() => setView(v)}>{l}</button>
             ))}
           </div>
@@ -1311,6 +1313,7 @@ function CandidateDonors({ onOpenDonor, seed, onOpenLocal, onStateMoney }) {
           {view === "geo" && <CandidateGeo key={`g${stamp}`} body={body()} />}
           {view === "employers" && <CandidateEmployers key={`e${stamp}`} body={body()} />}
           {view === "merge" && data.queue && <CandidateQueue queue={data.queue} reload={() => loadDonors(true)} onOpenDonor={onOpenDonor} />}
+          {view === "flow" && <CampaignFlow state={body().state.map((s) => s.tnId)} federal={body().committees} name={found?.state?.[0]?.name || found?.federal?.[0]?.name || ""} onOpenDonor={onOpenDonor} onPac={(id) => onFlow?.("pacs", { pac: id })} onPayee={(k) => onFlow?.("spent", { payee: k })} />}
           {view === "spending" && <CandidateSpending key={`s${stamp}`} body={body()} />}
 
           {view === "donors" && (data.coverage.length > 0 || data.stateAccounts.length > 0 || data.localAccounts?.length > 0) && (
@@ -1508,7 +1511,17 @@ function ByPlace({ meta, onOpenDonor, onOpenLocal }) {
 // =============================================================================================
 //  State outside spending — independent expenditures by race
 // =============================================================================================
-function OutsideSpending() {
+function OutsideSpending({ onOpenDonor }) {
+  const [where, setWhere] = useState("state");
+  return (
+    <>
+      <p className="tx-lede">Money spent <b>for or against</b> a candidate by PACs and others, outside the candidate’s own campaign.</p>
+      <div className="tx-subnav" role="tablist" aria-label="Which races" style={{ display: "inline-flex" }}>{[["state", "State races"], ["federal", "U.S. House and Senate"]].map(([v, l]) => <button key={v} role="tab" aria-selected={where === v} onClick={() => setWhere(v)}>{l}</button>)}</div>
+      {where === "state" ? <StateOutside /> : <FederalOutside onOpenDonor={onOpenDonor} />}
+    </>
+  );
+}
+function StateOutside() {
   const nowY = new Date().getFullYear();
   const [year, setYear] = useState(String(nowY));
   const [d, setD] = useState(null); const [err, setErr] = useState(null); const [open, setOpen] = useState({});
@@ -1516,7 +1529,6 @@ function OutsideSpending() {
   const max = Math.max(...(d?.races || []).map((r) => r.support + r.oppose), 1);
   return (
     <>
-      <p className="tx-lede">Independent expenditures reported to the state: money spent <b>for or against</b> a Tennessee candidate by PACs and others, outside the candidate’s own campaign.</p>
       <NonprofitLookup />
       <div className="fec-status">
         <select className="fec-modelsel" value={year} onChange={(e) => setYear(e.target.value)} aria-label="Report year" style={{ fontSize: 14, padding: "6px 8px" }}>
@@ -1525,7 +1537,7 @@ function OutsideSpending() {
         {d && <span>{fmtUSD(d.total)} across {fmtNum(d.count)} expenditures · {fmtNum(d.races.length)} candidates targeted</span>}
       </div>
       {err && <div className="fec-error" role="alert">{err}</div>}
-      {!d && !err && <div className="fec-empty"><span className="fec-spin">Reading independent expenditures from TREF</span></div>}
+      {!d && !err && <div className="fec-empty"><span className="fec-spin">Asking the state for outside spending</span></div>}
       {d?.truncated && <div className="fec-error" role="status">{d.note || "TREF cut this search off at 500 rows; totals are incomplete."}</div>}
       {d && d.count === 0 && <div className="fec-empty">No independent expenditures reported for {d.year}.</div>}
       {d && d.count > 0 && (
@@ -1586,8 +1598,8 @@ function AutoCheck() {
         {msg && <span className="sub">{msg}</span>}
       </div>
       <div className="tx-note">
-        Each check re-syncs the current cycles, then looks at the {a.tracked} entit{a.tracked === 1 ? "y" : "ies"} you track in the Registry (★).
-        New registrations, new filings and large gifts appear under the bell.
+        Each check looks for new candidates and PACs, then for new filings by the {a.tracked} state account{a.tracked === 1 ? "" : "s"} and the U.S. House and Senate candidates you follow.
+        What it finds appears under the bell.
         {a.last ? ` Last check ${timeAgo(a.last.at)}${a.last.ok === false ? ` failed: ${a.last.error}` : ` — ${a.last.added} new alert${a.last.added === 1 ? "" : "s"}`}.` : " Not run yet."}
         {a.enabled && a.nextAt ? ` Next around ${new Date(a.nextAt).toLocaleString("en-US", { weekday: "short", hour: "numeric", minute: "2-digit" })}.` : ""}
       </div>
@@ -1598,7 +1610,16 @@ function AutoCheck() {
 // =============================================================================================
 //  Lobbying — Ethics Commission roster: who employs lobbyists, and who lobbies for whom
 // =============================================================================================
-function Lobbying() {
+function Lobbying({ onCandidate, onOpenDonor }) {
+  const [view, setView] = useState("roster");
+  return (
+    <>
+      <div className="tx-subnav" role="tablist" aria-label="Lobbyist views" style={{ display: "inline-flex" }}>{[["roster", "Who lobbies for whom"], ["gifts", "Lobbyists who gave"]].map(([v, l]) => <button key={v} role="tab" aria-selected={view === v} onClick={() => setView(v)}>{l}</button>)}</div>
+      {view === "roster" ? <LobbyRoster /> : <LobbyGifts onCandidate={onCandidate} onOpenDonor={onOpenDonor} />}
+    </>
+  );
+}
+function LobbyRoster() {
   const [q, setQ] = useState(""); const [d, setD] = useState(null); const [err, setErr] = useState(null);
   const [detail, setDetail] = useState(null); // { kind, id, name, data | error }
   useEffect(() => {
@@ -1779,6 +1800,7 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
   const [lastIn, setLastIn] = useState({}); // group → the page last open in it
   const [candSeed, setCandSeed] = useState(null); // { name, t } — another section asking for a candidate page
   const [localSeed, setLocalSeed] = useState(null); // { filerId, t }
+  const [flowSeed, setFlowSeed] = useState({}); // page → what it should open
   const [moneySeed, setMoneySeed] = useState(null); // { company } or { votes: { dk | org, name, rid } }, t
   const [visited, setVisited] = useState({ registry: true, candidate: true });
   const meta = useMeta();
@@ -1794,6 +1816,7 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
       if (seed.shown) return;
       if (s === "candidate") setCandSeed({ name: r.name || "", t });
       else if (s === "local") setLocalSeed({ filerId: r.filer, donor: r.donor, plain: !r.filer && !r.donor, t });
+      else if (["industries", "pacs", "spent", "platforms"].includes(s)) setFlowSeed((f) => ({ ...f, [s]: { ...r, t } }));
       else if (s === "paid") setMoneySeed({ tab: r.tab, company: r.company, bill: Number(r.bill) || null, votes: r.dk || r.org ? { dk: r.dk, org: r.org, rid: r.rid, name: r.name } : null, t });
     } else if (seed.stateMoney) openMoney(seed.stateMoney);
     else if (seed.candidate) openCandidate(seed.candidate);
@@ -1807,6 +1830,7 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
   const openLocal = (filerId) => { setLocalSeed({ filerId, t: Date.now() }); show("local"); go({ view: "tennessee", sub: "local", filer: filerId }); window.scrollTo({ top: 0 }); };
   const openMoney = (to) => { setMoneySeed({ ...to, t: Date.now() }); show("paid"); window.scrollTo({ top: 0 }); };
   const openCandidate = (name) => { setCandSeed({ name, t: Date.now() }); show("candidate"); window.scrollTo({ top: 0 }); };
+  const openFlow = (s, what) => { setFlowSeed((f) => ({ ...f, [s]: { ...what, t: Date.now() } })); show(s); go({ view: "tennessee", sub: s, ...what }); window.scrollTo({ top: 0 }); };
   const group = groupOf(section);
   return (
     <>
@@ -1822,7 +1846,7 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
         </select>
       </nav>
       {/* sections stay mounted once opened so a search isn't lost when you look at another one */}
-      <div style={on("candidate")}><CandidateDonors onOpenDonor={onOpenDonor} seed={candSeed} onOpenLocal={openLocal} onStateMoney={openMoney} /></div>
+      <div style={on("candidate")}><CandidateDonors onOpenDonor={onOpenDonor} seed={candSeed} onOpenLocal={openLocal} onStateMoney={openMoney} onFlow={openFlow} /></div>
       <div style={on("registry")}>{registry}</div>
       {visited.directory && <div style={on("directory")}><Directory meta={meta} onOpenEntity={open} /></div>}
       {visited.money && <div style={on("money")}><MoneySearch meta={meta} onOpenEntity={open} /></div>}
@@ -1832,9 +1856,13 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
       {visited.state && <div style={on("state")}><StateDollars onOpenLocal={openLocal} /></div>}
       {visited.paid && <div style={on("paid")}><StateMoney seed={moneySeed} onOpenDonor={onOpenDonor} /></div>}
       {visited.results && <div style={on("results")}><Results onCandidate={openCandidate} /></div>}
-      {visited.outside && <div style={on("outside")}><OutsideSpending /></div>}
+      {visited.outside && <div style={on("outside")}><OutsideSpending onOpenDonor={onOpenDonor} /></div>}
+      {visited.industries && <div style={on("industries")}><Industries seed={flowSeed.industries} onCandidate={openCandidate} onOpenDonor={onOpenDonor} /></div>}
+      {visited.pacs && <div style={on("pacs")}><PacMoney seed={flowSeed.pacs} onCandidate={openCandidate} onOpenDonor={onOpenDonor} onOpenEntity={open} /></div>}
+      {visited.spent && <div style={on("spent")}><Spending seed={flowSeed.spent} onCandidate={openCandidate} /></div>}
+      {visited.platforms && <div style={on("platforms")}><Platforms seed={flowSeed.platforms} /></div>}
       {visited.place && <div style={on("place")}><ByPlace meta={meta} onOpenDonor={onOpenDonor} onOpenLocal={openLocal} /></div>}
-      {visited.lobby && <div style={on("lobby")}><Lobbying /></div>}
+      {visited.lobby && <div style={on("lobby")}><Lobbying onCandidate={openCandidate} onOpenDonor={onOpenDonor} /></div>}
       {visited.leg && <div style={on("leg")}><Legislature onCandidate={openCandidate} /></div>}
       {visited.races && <div style={on("races")}><FederalRaces onOpenRace={onOpenRace} /></div>}
       {visited.dollars && <div style={on("dollars")}><FederalDollars meta={meta} /></div>}

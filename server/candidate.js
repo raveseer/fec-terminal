@@ -576,7 +576,10 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
       federal: { total: 0, payees: [], purposes: [], partial: false }, outside: [], notes: [] };
     // federal: the 100 largest disbursements per committee and period (one cached call each)
     const fedRows = [];
+    const bulk = (() => { try { return db().prepare("SELECT payee name, purpose, amount FROM fec_spend WHERE cmte_id = ? AND cycle = ? AND memo = 0"); } catch { return null; } })(); // the FEC's whole file, once loaded
     for (const c of b.committees) for (const cy of b.cycles) {
+      const all = bulk?.all(c, String(cy));
+      if (all?.length) { fedRows.push(...all); continue; }
       try {
         const d = await fecFetch("schedules/schedule_b/", { committee_id: c, two_year_transaction_period: cy, sort: "-disbursement_amount", per_page: "100" });
         for (const r of d.results || []) fedRows.push({ name: r.recipient_name, purpose: r.disbursement_description || r.disbursement_purpose_category || "", amount: Number(r.disbursement_amount) || 0 });

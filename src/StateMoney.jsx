@@ -1,32 +1,14 @@
 // Tennessee → Donors and state money: companies the state pays and who gives on their behalf, and the
 // gifts legislators received around each bill they voted on. Facts and dates only; nothing is scored.
 import { go } from "./route.js";
-import { useCallback, useEffect, useRef, useState } from "react";
-import { fmtUSD, fmtUSDshort, fmtNum, timeAgo, downloadCSV, getJSON } from "./lib.js";
+import { useEffect, useRef, useState } from "react";
+import { post, qs, inputStyle, num, row, plural, partyPill, Seg, useGet, Pager } from "./parts.jsx";
+import { fmtUSD, fmtUSDshort, fmtNum, timeAgo, downloadCSV } from "./lib.js";
 
-const post = (url, body) => getJSON(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
-const qs = (o) => new URLSearchParams(Object.fromEntries(Object.entries(o).filter(([, v]) => v !== "" && v != null && v !== false))).toString();
-const inputStyle = { background: "var(--ink)", color: "var(--bone)", border: "1px solid var(--line)", padding: "7px 10px", fontSize: 13, borderRadius: "var(--radius-sm)", minWidth: 0 };
-const num = { textAlign: "right", fontFamily: "var(--font-num)", whiteSpace: "nowrap" };
-const row = { display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" };
 const DAYS = [30, 60, 90, 180];
-const plural = (n, w, many = `${w}s`) => `${fmtNum(n)} ${n === 1 ? w : many}`;
-const partyPill = (p) => (p ? <span className={`tx-pill ${/^D/i.test(p) ? "dem" : /^R/i.test(p) ? "rep" : ""}`}>{String(p)[0]}</span> : null);
 const seatOf = (d) => { const m = String(d || "").match(/([HS])D?-?0*(\d+)/i); return m ? `${m[1].toUpperCase() === "H" ? "House" : "Senate"} ${m[2]}` : ""; };
 const apart = (days, what) => (days === 0 ? `same day as ${what}` : `${plural(Math.abs(days), "day")} ${days > 0 ? "before" : "after"} ${what}`);
-const Seg = ({ value, onChange, options, label }) => <div className="tx-seg" role="group" aria-label={label}>{options.map(([v, l]) => <button key={v} aria-pressed={value === v} onClick={() => onChange(v)}>{l}</button>)}</div>;
 const Days = ({ value, onChange, what }) => <label className="sub" style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>Within <select style={inputStyle} value={value} onChange={(e) => onChange(Number(e.target.value))} aria-label="Days either side">{DAYS.map((d) => <option key={d} value={d}>{d} days</option>)}</select> of {what}</label>;
-function useGet(url) {
-  const [s, setS] = useState({ d: null, err: null, busy: false }), [n, setN] = useState(0);
-  useEffect(() => {
-    if (!url) { setS({ d: null, err: null, busy: false }); return undefined; }
-    let live = true; setS((x) => ({ ...x, err: null, busy: true }));
-    const t = setTimeout(() => getJSON(url).then((d) => live && setS({ d, err: null, busy: false })).catch((e) => live && setS({ d: null, err: e.message, busy: false })), 200);
-    return () => { live = false; clearTimeout(t); };
-  }, [url, n]);
-  return { ...s, reload: useCallback(() => setN((x) => x + 1), []) };
-}
-const Pager = ({ offset, size, total, onGo }) => total > size && <div className="fec-pager"><button disabled={!offset} onClick={() => onGo(Math.max(0, offset - size))}>◂ Prev</button><span className="fec-tag">{fmtNum(offset + 1)}–{fmtNum(Math.min(total, offset + size))} of {fmtNum(total)}</span><button disabled={offset + size >= total} onClick={() => onGo(offset + size)}>Next ▸</button></div>;
 
 // =============================================================================================
 //  One company

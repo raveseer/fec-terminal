@@ -4235,6 +4235,13 @@ function DonorsPanel({ onDrillTn, seed, onStateMoney }) {
               </div>
             )}
 
+            {hist.data.platforms && (
+              <div style={{ padding: "12px 16px", borderBottom: "1px solid var(--line)" }}>
+                <div className="fec-ai-label">Through {hist.data.platforms.platforms.join(" and ")}</div>
+                <div style={{ fontSize: 13 }}>{fmtUSD(hist.data.platforms.total)} in {hist.data.platforms.n} gift{hist.data.platforms.n === 1 ? "" : "s"} to {hist.data.platforms.campaigns} campaign{hist.data.platforms.campaigns === 1 ? "" : "s"}. {hist.data.platforms.also > 0 ? `${hist.data.platforms.also} of them ${hist.data.platforms.also === 1 ? "is" : "are"} already in the totals above.` : "None of them is in the totals above."} <span className="sub">See Tennessee, Follow the money, ActBlue and WinRed.</span></div>
+              </div>
+            )}
+
             {(byCycle || []).length > 0 && (
               <div style={{ padding: "12px 16px", borderBottom: "1px solid var(--line)" }}>
                 <div className="fec-ai-label">Giving by cycle</div>
@@ -6617,11 +6624,19 @@ function AlertsPanel({ onClose, onCount }) {
     <div className="fec-ledger" style={{ marginTop: 12 }}>
       <div className="fec-ledger-head">
         <span className="fec-name">🔔 Alerts</span>
-        <span className="fec-tag">{st?.lastScanAt ? `last scan ${timeAgo(st.lastScanAt)}` : "never scanned"} · scans also run after scheduled bulk imports</span>
-        <button className="fec-btn ghost sm" onClick={scan} disabled={scanning}>{scanning ? "Scanning…" : "↺ Scan now"}</button>
+        <span className="fec-tag">{st?.lastScanAt ? `checked ${timeAgo(st.lastScanAt)}` : "not checked yet"}{st?.daily?.on ? `, then every ${st.daily.every === 168 ? "week" : `${st.daily.every} hours`}` : ""}</span>
+        <button className="fec-btn ghost sm" onClick={scan} disabled={scanning}>{scanning ? "Checking…" : "↺ Check now"}</button>
         <button className="fec-btn ghost sm" onClick={markRead} disabled={!st?.unseen}>Mark all read</button>
         <button className="close" onClick={onClose}>Close ✕</button>
       </div>
+      {st && (
+        <div className="fec-ledger-bar" style={{ flexWrap: "wrap", gap: 8 }}>
+          <span className="fec-tag"><b style={{ color: "var(--bone)" }}>Following</b>{!(st.following?.state.length || st.following?.federal.length) && " no one yet. Press Follow on a candidate’s or PAC’s page to hear about each new filing."}</span>
+          {[...(st.following?.federal || []).map((w) => [w.candId, w.name, "U.S.", `/api/candidates/watch?id=${encodeURIComponent(w.candId)}`]), ...(st.following?.state || []).map((w) => [w.tnId, w.name, "state", `/api/tn/watch?id=${encodeURIComponent(w.tnId)}`])].map(([id, name, level, url]) => (
+            <span key={id} className="tx-pill" style={{ fontSize: 12 }}>{name} · {level} <button className="tx-linkbtn" aria-label={`Stop following ${name}`} title="Stop following" onClick={async () => { await fetch(url, { method: "DELETE" }); load(); }}>✕</button></span>))}
+          <label className="fec-check" style={{ marginLeft: "auto" }} title={st.mail?.ready ? "Sent to the address the app already uses for its own warnings" : "Email is not set up (Admin)"}><input type="checkbox" checked={!!st.mail?.on} disabled={!st.mail?.ready} onChange={async (e) => { await fetch("/api/alerts/mail", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ on: e.target.checked }) }); load(); }} /> Email me new alerts</label>
+        </div>
+      )}
       {(st?.searches || []).length > 0 && (
         <div className="fec-ledger-bar" style={{ flexWrap: "wrap", gap: 6 }}>
           {st.searches.map((s) => (
@@ -6635,7 +6650,7 @@ function AlertsPanel({ onClose, onCount }) {
       )}
       <div style={{ padding: "8px 16px 14px" }}>
         {!st && <div className="fec-spin">Loading…</div>}
-        {st && !(st.feed || []).length && <div className="fec-empty" style={{ marginTop: 8 }}>No alerts yet — track candidates/donors, save a search, then hit ↺ Scan now.</div>}
+        {st && !(st.feed || []).length && <div className="fec-empty" style={{ marginTop: 8 }}>No alerts yet. Follow a candidate or PAC, or track a donor, and news about them appears here.</div>}
         {/* daily digest: alerts grouped under the day they arrived, with a one-line count and a copy button */}
         {(st?.feed || []).flatMap((a, i, all) => {
           const dayOf = (x) => new Date(x.at).toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" });

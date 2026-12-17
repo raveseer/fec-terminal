@@ -17,6 +17,9 @@ import { registerMerge } from "./merge.js";
 import { normalizeEmployerName } from "./identity.js";
 import { registerPaid, isOrgName, sameOrg } from "./paid.js";
 import { registerBills } from "./bills.js";
+import { mailConfig, sendMail } from "./mail.js";
+import { newFilings } from "./filings.js";
+import { pacKinds, registerFlows } from "./flows.js";
 import { registerUpkeep, jobDue, nextDue, hourAt, nightHour } from "./upkeep.js";
 import { cacheGet, cacheSet, cacheGetWithAge, cacheGetStale, cacheCount, cacheFlush, settingGet, settingSet, persistent,
          dbStorageStats, dbCompact, tnEntityUpsertMany, tnEntityNewSince,
@@ -847,7 +850,7 @@ app.get("/api/donors/history", (req, res) => {
   if (!key) return res.status(400).json({ error: { message: "Missing donor key." } });
   const history = buildDonorHistory(key);
   if (!history) return res.status(404).json({ error: { message: "No stored contributions for that donor key." } });
-  res.json({ ...history, watched: watchHas(key), local: merge?.localGiftsOf([key]) || null, stateMoney: stateMoneyOf(key, history) }); // local: county and city gifts someone confirmed as this donor's
+  res.json({ ...history, watched: watchHas(key), local: merge?.localGiftsOf([key]) || null, stateMoney: stateMoneyOf(key, history), platforms: flows?.throughPlatforms(key) || null }); // local: county and city gifts someone confirmed as this donor's
 });
 
 // Companies the state pays that this donor is, or has worked for, and their gifts to sitting or past legislators
@@ -1872,9 +1875,19 @@ async function runAlertScan() {
   const alerts = [];
   const fk = (v) => (v < 0 ? `-$${Math.round(-v).toLocaleString()}` : `$${Math.round(v).toLocaleString()}`);
   for (const w of candWatchListEnriched().slice(0, 25)) {
-    if (w.latest?.coverageEnd && w.deltaReceipts > 0) {
+    // every report and notice the campaign's committee has sent the FEC since the last look
+    let looked = false;
+    if (/^C\d{8}$/.test(w.pcc || "")) {
+      const pk = `alert:filings:${w.pcc}`, was = probeGet(pk);
+      try {
+        const f = newFilings((await fecFetch("filings/", { committee_id: w.pcc, sort: "-receipt_date", per_page: "20" })).results, was?.signature);
+        alerts.push(...f.news.map((n) => ({ kind: "filing", subject: w.name, ...n })));
+        if (f.remember) { probeSet(pk, f.remember); looked = Boolean(was); }
+      } catch { /* the FEC is not answering: looked at again next time */ }
+    }
+    if (!looked && w.latest?.coverageEnd && w.deltaReceipts > 0) {
       alerts.push({ kind: "filing", subject: w.name, ref: `filing:${w.candId}:${w.latest.coverageEnd}`,
-        amount: w.deltaReceipts, detail: `New filing thru ${w.latest.coverageEnd} — receipts up ${fk(w.deltaReceipts)} (now ${fk(w.latest.receipts || 0)})` });
+        amount: w.deltaReceipts, detail: `New report through ${w.latest.coverageEnd}: raised ${fk(w.deltaReceipts)} more (${fk(w.latest.receipts || 0)} in all)` });
     }
     // attack-ad radar: probe-gated schedule_e pull, then diff stored IEs
     const pk = `alert:ie:${w.candId}`;
@@ -1901,7 +1914,7 @@ async function runAlertScan() {
     if (recips.length >= 2) {
       alerts.push({ kind: "pac", subject: w.displayName, amount: recips.reduce((a, r) => a + r.total, 0),
         ref: `pac:${w.donorKey}:${since}`,
-        detail: `Gave to ${recips.length} newly-stored recipient${recips.length === 1 ? "" : "s"}: ${recips.slice(0, 4).map((r) => r.name).join(" · ")}` });
+        detail: `Gave to ${recips.length} campaigns or groups not seen before: ${recips.slice(0, 4).map((r) => r.name).join(" · ")}` });
     }
   }
   // standing searches
@@ -1918,10 +1931,34 @@ async function runAlertScan() {
   return { added, scannedAt: Date.now() };
 }
 
+// New alerts by email, to the address the app already writes to. Off until the owner turns it on; what was
+// in the list before that is not sent, and a failed message is tried again after the next check.
+async function mailAlerts() {
+  const d = rawDb(), cfg = mailConfig();
+  if (settingGet("alertMail") !== "1" || !d || !cfg.ready) return;
+  const rows = d.prepare("SELECT id, kind, subject, detail FROM alert_feed WHERE kind != 'system' AND id > ? ORDER BY id LIMIT 100").all(Number(settingGet("alertMailId")) || 0);
+  if (!rows.length) return;
+  try {
+    await sendMail(cfg, { subject: `Records Terminal: ${rows.length} new alert${rows.length === 1 ? "" : "s"}`, text: `${rows.map((r) => `${r.subject}\n  ${r.detail || ""}`).join("\n\n")}\n\nThese are also under the bell in the app, where you can turn this email off.` });
+    settingSet("alertMailId", String(rows[rows.length - 1].id));
+  } catch (e) { console.warn("[alert mail]", e.message); }
+}
+const dailyCheck = async (trigger) => { await runTnAuto(trigger); await runAlertScan(); await mailAlerts(); };
+app.post("/api/alerts/mail", (req, res) => {
+  const on = req.body?.on === true;
+  if (on && !mailConfig().ready) return res.status(409).json({ error: { message: "Email is not set up. Fill in the SMTP lines in .env, then restart the app." } });
+  if (on) settingSet("alertMailId", String(rawDb()?.prepare("SELECT COALESCE(MAX(id), 0) id FROM alert_feed").get().id || 0));
+  settingSet("alertMail", on ? "1" : "");
+  return res.json({ on });
+});
+
 app.get("/api/alerts", (_req, res) => {
   const seenAt = Number(settingGet("alertSeenAt") || 0);
   const feed = alertList(80);
-  res.json({ feed, unseen: feed.filter((a) => a.at > seenAt).length,
+  const cfg = tnAutoCfg(), last = tnAutoLast();
+  res.json({ following: { state: tnWatchList().map((w) => ({ tnId: w.tnId, name: w.name, office: w.office })), federal: candWatchRows().map((w) => ({ candId: w.candId, name: w.name })) },
+    mail: { on: settingGet("alertMail") === "1", ready: mailConfig().ready }, daily: { on: cfg.enabled, every: cfg.everyHours, lastAt: last?.at || null },
+    feed, unseen: feed.filter((a) => a.at > seenAt).length,
     lastScanAt: Number(settingGet("alertScanAt") || 0) || null, searches: ssList() });
 });
 app.post("/api/alerts/scan", fecLimiter, async (_req, res) => {
@@ -3518,7 +3555,7 @@ function startBulkImport({ cycles, oth, indiv, trigger }) {
     settingSet("bulkLast", JSON.stringify({
       at: Date.now(), ok, seconds: Math.round((Date.now() - bulkJob.startedAt) / 1000),
       cycles: list, oth: !!oth, indiv: !!indiv, trigger,
-      summary: bulkJob.log.filter((l) => /^(cm|cn|pas2|oth|indiv)\d+: |^done /.test(l)).slice(-7).join(" · ") || bulkJob.log.slice(-2).join(" · "),
+      summary: bulkJob.log.filter((l) => /^(cm|cn|pas2|oth|indiv|oppexp|ie|earmarks)\d+: |^done /.test(l)).slice(-10).join(" · ") || bulkJob.log.slice(-2).join(" · "),
       ...(extra || {}),
     }));
   };
@@ -4688,6 +4725,7 @@ registerTnState(app, { normalizeEmployerName, lobbyIndex: statehouse.lobbyIndex,
 // ---- donors and state money: companies the state pays, and gifts around bill votes ----
 const paid = persistent ? registerPaid(app, { db: rawDb(), names, lobbyIndex: statehouse.lobbyIndex }) : null;
 const bills = persistent ? registerBills(app, { db: rawDb(), names, paid, lobbyIndex: statehouse.lobbyIndex, settingGet, settingSet, dir: path.join(DATA_DIR, "legiscan"), background: process.env.RESTORE_TEST !== "1" }) : null;
+const flows = persistent && names ? registerFlows(app, { db: rawDb(), names, settingGet }) : null;
 registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh, TTL, normalizeDonorKey, normDate, ingestScheduleA,
   tnLedgerData, parseTnContributor, normalizeEmployerName, lobbyIndex: statehouse.lobbyIndex, db: rawDb, merge, names, paid, bills });
 
@@ -4701,7 +4739,18 @@ registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh, TTL, normalizeD
 const tnBackfill = { running: false, stop: false, done: 0, total: 0, current: null, startedAt: null, errors: [], reports: 0, rows: 0 };
 const tnBackfillDone = () => { try { return JSON.parse(settingGet("tnBackfillDone") || "{}") || {}; } catch { return {}; } };
 const tnBackfillLast = () => { try { return JSON.parse(settingGet("tnBackfillLast") || "null"); } catch { return null; } };
-const tnBackfillList = (kinds) => tnEntityBackfillList({ minYear: String(currentCycle()), kinds: kinds?.length ? kinds : ["candidate", "pac"] });
+// Of the PACs, those whose money needs tracing come first: politicians' own, parties and caucuses, then the
+// ones whose name says nothing. A company's or trade group's PAC is its own answer, and some list every
+// payday of every employee, so those are read when someone opens them. Ones that closed before 2019 are left.
+const tnBackfillList = (kinds) => {
+  const all = tnEntityBackfillList({ minYear: String(currentCycle()), kinds: kinds?.length ? kinds : ["candidate", "pac"] }), done = tnBackfillDone(), db = rawDb();
+  if (!db || !all.some((e) => e.kind === "pac")) return all;
+  const more = new Map(db.prepare("SELECT tn_id id, MAX(officers) officers, MAX(closed) closed FROM tn_entity WHERE kind = 'pac' GROUP BY tn_id").all().map((r) => [r.id, r]));
+  const pk = pacKinds(all.filter((e) => e.kind === "pac").map((e) => ({ ...e, officers: more.get(e.id)?.officers })), db.prepare("SELECT tn_id id, MAX(name) name FROM tn_entity WHERE kind = 'candidate' GROUP BY tn_id").all());
+  const order = { politician: 1, party: 2, unsorted: 3 }, rank = (e) => (e.kind !== "pac" ? 0 : order[pk.get(e.id)?.kind] || 4);
+  const old = (e) => { const y = Number(String(more.get(e.id)?.closed || "").slice(-4)); return y && y < 2019; };
+  return all.filter((e) => e.kind !== "pac" || done[e.id] || (rank(e) < 4 && !old(e))).sort((a, b) => rank(a) - rank(b));
+};
 // A run takes hours, and the first one ended eight minutes in when the server process died without
 // a word. So the run is written down: `tnBackfillJob` says a load is wanted and which account is
 // being read. After a restart the load starts again by itself; an account the server died on twice
@@ -4833,7 +4882,9 @@ async function runTnAuto(trigger = "manual") {
     if (!tnx.syncState.running) await tnx.runSync({ scope: "current", force: true });
     if (tnx.syncState.errors?.length) notes.push(`directory: ${tnx.syncState.errors.length} failed`);
     if (since) { // first run only establishes the baseline — no flood of "new" registrations
-      const fresh = tnEntityNewSince(since);
+      // a PAC can be new to the list without being new: only a recent registration is news
+      const recent = (d) => { const m = String(d || "").match(/^(\d{2})\/(\d{2})\/(\d{4})$/); return !m || Date.now() - Date.parse(`${m[3]}-${m[1]}-${m[2]}`) < 120 * 86_400_000; };
+      const fresh = tnEntityNewSince(since, 5000).filter((e) => e.kind !== "pac" || recent(e.created));
       for (const e of fresh.slice(0, 12)) {
         alerts.push({ kind: "tn", subject: e.name, ref: `tn-new:${e.tnId}:${e.year}`,
           detail: `New Tennessee ${e.kind === "pac" ? "PAC" : "candidate"} registration${e.office ? ` — ${e.office}${e.district ? ` district ${e.district}` : ""}` : ""}${e.year ? ` (${e.year})` : ""}` });
@@ -4879,7 +4930,7 @@ if (!REHEARSAL) setInterval(() => {
   const cfg = tnAutoCfg();
   if (!cfg.enabled || tnAuto.running) return;
   const lastAt = tnAutoLast()?.at || 0;
-  if (Date.now() - lastAt >= Math.max(6, cfg.everyHours) * 3_600_000) runTnAuto("schedule").catch((e) => console.warn("[tn auto]", e.message));
+  if (Date.now() - lastAt >= Math.max(6, cfg.everyHours) * 3_600_000) dailyCheck("schedule").catch((e) => console.warn("[daily check]", e.message));
 }, 30 * 60_000).unref();
 app.get("/api/tn/auto", (_req, res) => {
   const cfg = tnAutoCfg(), last = tnAutoLast();
@@ -4894,7 +4945,7 @@ app.post("/api/tn/auto", (req, res) => {
 });
 app.post("/api/tn/auto/run", (_req, res) => {
   if (tnAuto.running) return res.json({ running: true });
-  runTnAuto("manual").catch((e) => console.warn("[tn auto]", e.message));
+  dailyCheck("manual").catch((e) => console.warn("[daily check]", e.message));
   res.json({ started: true });
 });
 

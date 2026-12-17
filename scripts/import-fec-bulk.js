@@ -4,6 +4,9 @@
 //
 //   node scripts/import-fec-bulk.js --cycles 2026,2024,2022 [--oth] [--indiv] [--fresh]
 //
+// Every run also refreshes what Tennessee committees spent (oppexp) and outside spending in its federal
+// races (independent_expenditure); see server/fecfiles.js.
+//
 // --indiv adds the "people layer" for one state (default TN, --indiv-state XX): every itemized
 // individual contribution (a) received by a committee based in or linked to that state and
 // (b) given by a resident of that state to anyone. The nationwide indiv file is 40-70M rows per
@@ -32,7 +35,8 @@ import zlib from "node:zlib";
 import readline from "node:readline";
 import { Readable } from "node:stream";
 import { contribUpsertMany, fecCommitteeUpsertMany, fecCandidateUpsertMany,
-         contribStats, fecRefStats, persistent, dbAnalyze, settingSet } from "../server/db.js";
+         contribStats, fecRefStats, persistent, dbAnalyze, settingSet, rawDb } from "../server/db.js";
+import { createFecTables, loadSpend, loadIe, earmarks } from "../server/fecfiles.js";
 
 const BASE = "https://www.fec.gov/files/bulk-downloads";
 const PAS2_TYPES = new Set(["24K", "24Z", "24C"]);
@@ -136,13 +140,15 @@ async function fetchFile(cycle, kind) {
     }
     console.log(`  ${kind}${yy}.zip — cache is ${(ageMs / 3600000).toFixed(0)}h old, re-downloading`);
   }
-  const url = `${BASE}/${cycle}/${kind}${yy}.zip`;
+  return download(`${BASE}/${cycle}/${kind}${yy}.zip`, file);
+}
+async function download(url, file) {
   console.log(`  downloading ${url} …`);
   const res = await fetch(url);
   if (!res.ok) throw new Error(`${url} → HTTP ${res.status}`);
   const buf = Buffer.from(await res.arrayBuffer());
   fs.writeFileSync(file, buf);
-  console.log(`  ${kind}${yy}.zip — ${(buf.length / 1e6).toFixed(1)} MB`);
+  console.log(`  ${path.basename(file)} — ${(buf.length / 1e6).toFixed(1)} MB`);
   return file;
 }
 
@@ -231,13 +237,25 @@ async function remoteFirstEntryLines(url) {
   return { lines: readline.createInterface({ input: stream, crlfDelay: Infinity }), compressedMB: csize / 1e6 };
 }
 
+// in-scope committees: based in the state, or linked to one of its candidates
+const scopeOf = (cm, linked) => { const s = new Set(linked); for (const [id, c] of cm) if (c.state === INDIV_STATE) s.add(id); return s; };
+
+async function importSpendAndIe(cycle, cm, linked) {
+  const yy = String(cycle).slice(2), n = (x) => x.toLocaleString();
+  const sp = await loadSpend(rawDb(), cycle, entryLines(await fetchFile(cycle, "oppexp")), scopeOf(cm, linked));
+  console.log(`  oppexp${yy}: ${n(sp.kept)} payments by ${INDIV_STATE} committees / ${n(sp.scanned)} scanned`);
+  const name = `independent_expenditure_${cycle}.csv`, file = path.join(BULK_DIR, name), age = fs.existsSync(file) ? Date.now() - fs.statSync(file).mtimeMs : Infinity;
+  if (fresh || age > FRESH_MS) await download(`${BASE}/${cycle}/${name}`, file);
+  const ie = await loadIe(rawDb(), cycle, entryLines(file), (id) => cm.get(id)?.state, INDIV_STATE);
+  console.log(`  ie${yy}: ${n(ie.kept)} outside expenditures kept, ${n(ie.dropped)} replaced by later notices / ${n(ie.scanned)} scanned`);
+  settingSet(`bulkSpend:${cycle}`, JSON.stringify({ at: Date.now(), spend: sp.kept, ie: ie.kept }));
+}
+
 async function importIndiv(cycle, cm, linked) {
   const yy = String(cycle).slice(2);
-  // in-scope committees: based in the state, or linked to one of its candidates
-  const inScope = new Set(linked);
-  const conduits = new Set();
+  const inScope = scopeOf(cm, linked);
+  const conduits = new Set(), passed = earmarks(rawDb(), cycle, inScope, normKey, bulkDate, INDIV_STATE);
   for (const [id, c] of cm) {
-    if (c.state === INDIV_STATE) inScope.add(id);
     if (CONDUIT_NAME_RE.test(String(c.name || "").toUpperCase())) conduits.add(id);
   }
   const { lines, compressedMB } = await remoteFirstEntryLines(`${BASE}/${cycle}/indiv${yy}.zip`);
@@ -248,6 +266,7 @@ async function importIndiv(cycle, cm, linked) {
     const c = line.split("|");
     if (c.length < 21 || !c[0] || !c[20]) { if (line) malformed++; continue; }
     scanned++;
+    if (passed.add(c)) continue;
     const mine = inScope.has(c[0]);
     if (!mine && c[9] !== INDIV_STATE) continue;
     if (conduits.has(c[0]) || !INDIV_TYPES.has(c[5]) || !c[7]) continue;
@@ -268,6 +287,9 @@ async function importIndiv(cycle, cm, linked) {
   console.log(`\r  indiv${yy}: ${kept.toLocaleString()} kept / ${scanned.toLocaleString()} scanned (${toState.toLocaleString()} to ${INDIV_STATE} committees)`);
   if (scanned < 100000) throw new Error(`indiv${yy}: only ${scanned.toLocaleString()} rows parsed — truncated download or format change`);
   if (malformed > scanned * 0.2) throw new Error(`indiv${yy}: ${malformed.toLocaleString()} malformed rows — likely column-layout change, aborting`);
+  const em = passed.save();
+  console.log(`  earmarks${yy}: ${em.kept.toLocaleString()} gifts through ActBlue and WinRed by ${INDIV_STATE} residents, to ${em.campaigns.toLocaleString()} campaigns and groups`);
+  settingSet(`bulkEarmark:${cycle}`, JSON.stringify({ at: Date.now(), ...em }));
   // coverage marker: these committees' itemized individual donors are complete as of now
   settingSet(`bulkIndiv:${cycle}`, JSON.stringify({ at: Date.now(), state: INDIV_STATE, kept, scanned, committees: inScope.size }));
   settingSet(`bulkIndivCmtes:${cycle}`, JSON.stringify([...inScope]));
@@ -326,11 +348,13 @@ async function importTransactions(cycle, kind, cm, cn) {
 // ---- main ----
 console.log(`FEC bulk import → ${DATA_DIR} | cycles: ${cycles.join(", ")}${withOth ? " | +oth (committee→committee)" : ""}${withIndiv ? ` | +indiv (${INDIV_STATE} individual donors)` : ""}`);
 const t0 = Date.now();
+createFecTables(rawDb());
 for (const cycle of cycles) {
   console.log(`\ncycle ${cycle}:`);
   const { cm, cn, linked } = await importMasters(cycle);
   await importTransactions(cycle, "pas2", cm, cn);
   if (withOth) await importTransactions(cycle, "oth", cm, cn);
+  await importSpendAndIe(cycle, cm, linked);
   if (withIndiv) {
     // a dropped connection mid-stream restarts the pass — upserts are idempotent (keyed on SUB_ID)
     for (let attempt = 1; ; attempt++) {

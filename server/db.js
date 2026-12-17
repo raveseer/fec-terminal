@@ -1449,8 +1449,8 @@ export function alertAdd(list) { // ref-deduped: the same event never alerts twi
   let n = 0;
   for (const a of list || []) {
     if (db) {
-      try { db.prepare("INSERT OR IGNORE INTO alert_feed (at, kind, subject, detail, amount, ref) VALUES (?, ?, ?, ?, ?, ?)")
-        .run(Date.now(), a.kind, a.subject, a.detail ?? null, a.amount ?? null, a.ref ?? null); n++; } catch { /* dup */ }
+      try { n += db.prepare("INSERT OR IGNORE INTO alert_feed (at, kind, subject, detail, amount, ref) VALUES (?, ?, ?, ?, ?, ?)")
+        .run(Date.now(), a.kind, a.subject, a.detail ?? null, a.amount ?? null, a.ref ?? null).changes; } catch { /* one bad row does not lose the rest */ }
     } else if (!memAlerts.some((x) => x.ref && x.ref === a.ref)) { memAlerts.push({ ...a, at: Date.now() }); n++; }
   }
   return n;

@@ -293,7 +293,7 @@ export function entityFromRow(headers, cells, tnId, searchType = "both") {
   const name = (first ? `${last}, ${first}` : (last || whole)).replace(/\s+/g, " ").trim();
   if (!name) return null;
   const kind = searchType === "pac" ? "pac" : searchType === "candidate" ? "candidate"
-    : (first || office || get(/^salutation$/i)) ? "candidate" : "pac";
+    : (first || (office && !/^pac$/i.test(office)) || get(/^salutation$/i)) ? "candidate" : "pac";
   return {
     tnId: String(tnId), year: get(/^election\s*year$/i), kind, name,
     party: get(/^party/i), office, district: get(/^district$/i),

@@ -8,6 +8,7 @@ import { DatabaseSync } from "node:sqlite";
 import { wordsOf } from "./names.js";
 import { mergeDonorGroups } from "./identity.js";
 import { buildGifts } from "./paid.js";
+import { buildFlows } from "./flows.js";
 import { parseLocal, nameKey, compatible, weigh, isPlaceholder } from "./merge.js";
 
 const [from, to] = process.argv.slice(2), t0 = Date.now();
@@ -104,6 +105,8 @@ if (has.has("local_item")) {
 }
 // ---- gifts to state candidates by company and by date, for State money (server/paid.js, server/bills.js) ----
 const { gifts } = buildGifts(src, out, has);
+// ---- industries, PAC tracing, spending and lobbyists (server/flows.js) ----
+const flows = buildFlows(src, out, has);
 out.exec("COMMIT; INSERT INTO fts(fts) VALUES ('optimize');");
 out.close(); src.close();
-console.log(JSON.stringify({ names: id, pairs, gifts, counts, seconds: Math.round((Date.now() - t0) / 100) / 10 }));
+console.log(JSON.stringify({ names: id, pairs, gifts, flows, counts, seconds: Math.round((Date.now() - t0) / 100) / 10 }));

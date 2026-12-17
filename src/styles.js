@@ -282,6 +282,9 @@ export const css = `
   .qf-name b { display:block; font-weight:600; font-size:14px; }
   .qf-name small { color:var(--muted); font-size:12px; }
   .qf-amt { font-family:var(--font-num); font-size:13px; color:var(--brass); min-width:52px; text-align:right; }
+  .fl-chart { display:block; width:100%; height:auto; margin-top:12px; }
+  .fl-chart g { transition:opacity .15s; }
+  .fl-small { display:none; }
   .tx-more > summary { cursor:pointer; }
   .tx-more > summary b { font-weight:600; margin-right:6px; }
   .tx-more[open] > summary { margin-bottom:8px; }
@@ -356,6 +359,8 @@ export const css = `
     .fec-controls { grid-template-columns:1fr 1fr; }
     .fec-hint { flex-basis:100%; }
     .fec-table td:first-child { min-width:150px; }
+    .fl-chart { display:none; }
+    .fl-small { display:block; }
     .tx-groups, .tx-pages { display:none; }
     .tx-nav { border:none; background:none; overflow:visible; }
     .fec-root .tx-navsel { display:block; width:100%; background:var(--panel); color:var(--bone); border:1px solid var(--line); padding:10px 12px; font:inherit; font-size:15px; font-weight:600; min-height:44px; }
