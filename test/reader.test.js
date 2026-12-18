@@ -69,6 +69,21 @@ test("a model that cannot start because the other one holds the memory gets it",
   assert.equal(unloaded.length, 0, "nothing is unloaded when the answer starts in time");
 });
 
+test("a model shared with another program is asked with its own context size, and nothing is ever unloaded for it", async () => {
+  sent = [];
+  await play(good(JSON.stringify(page)));
+  assert.equal(sent[0].options.num_ctx, 8192, "the reader's own models keep 8192");
+  sent = []; script = [good(JSON.stringify(page))]; asked = 0;
+  assert.deepEqual(await ask("theirs", "read this", null, { shared: true, numCtx: 24576 }), page);
+  assert.equal(sent[0].options.num_ctx, 24576, "another size would make Ollama reload the model for both programs");
+  assert.equal("keep_alive" in sent[0], false);
+  // slow to start (the other program is using it): with a model of our own this unloaded the other one
+  unloaded.length = 0;
+  script = [(res) => setTimeout(() => good(JSON.stringify(page))(res), 200)]; asked = 0; // 200 ms, more than three stall intervals
+  assert.deepEqual(await ask("theirs", "read this", null, { shared: true, numCtx: 24576 }), page);
+  assert.equal(unloaded.length, 0, "any model in memory may be the other program's");
+});
+
 test("a connection that keeps dropping is reported as the connection, not as a bad page", async () => {
   await assert.rejects(play((res) => res.destroy()), (e) => e.network === true);
   assert.equal(asked, 2);

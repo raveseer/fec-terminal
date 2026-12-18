@@ -11,6 +11,7 @@ import { registerTnExplorer } from "./tnx.js";
 import { registerCandidate } from "./candidate.js";
 import { registerStatehouse } from "./statehouse.js";
 import { registerLocal } from "./local.js";
+import { shared, validUrl } from "./sharedmodel.js";
 import { registerTnState } from "./tnstate.js";
 import { createNames } from "./names.js";
 import { registerMerge } from "./merge.js";
@@ -95,8 +96,10 @@ const FEC_FETCH_TIMEOUT_MS = Number(process.env.FEC_FETCH_TIMEOUT_MS || 45_000);
 // next answer, and let the header say so instead of "available".
 const modelTrouble = new Map();
 const noteModel = (model, err) => { if (err) modelTrouble.set(model, { at: Date.now(), error: String(err).replace(/\s+/g, " ").slice(0, 220) }); else modelTrouble.delete(model); };
-const getModel = () => settingGet("ollama_model") || OLLAMA_MODEL_DEFAULT;
-const getAgentModel = () => settingGet("agent_model") || OLLAMA_TOOL_MODEL_DEFAULT;
+// When another program on this machine shares the Ollama server, its model is used for everything
+// here (server/sharedmodel.js); the two settings below are what applies when nothing is shared.
+const getModel = () => shared.current() || settingGet("ollama_model") || OLLAMA_MODEL_DEFAULT;
+const getAgentModel = () => shared.current() || settingGet("agent_model") || OLLAMA_TOOL_MODEL_DEFAULT;
 
 // cache TTLs by data type — campaign finance data updates at most daily, so cache
 // aggressively to save API calls (and the slow TN site's patience)
@@ -428,6 +431,7 @@ async function ollamaSummary({ kind, entityId, entityName = null, prompt, forceR
 }
 
 async function ollamaChat(prompt) {
+  await shared.model(); // ask the other program again if its last answer is over a minute old
   const model = getModel();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), OLLAMA_TIMEOUT_MS);
@@ -440,7 +444,7 @@ async function ollamaChat(prompt) {
         model,
         stream: false,
         messages: [{ role: "user", content: prompt }],
-        options: { temperature: 0.3 },
+        options: { temperature: 0.3, ...(await shared.options(model)) }, // a shared model keeps the context size it is loaded with
       }),
     });
     // read the body BEFORE disarming the timer — a stalled body would otherwise hang forever
@@ -3282,7 +3286,19 @@ app.get("/api/tn/health", async (_req, res) => res.json(await tnHealth()));
 
 // ---- settings ----
 app.get("/api/settings", (_req, res) => {
-  res.json({ model: getModel(), defaultModel: OLLAMA_MODEL_DEFAULT, persistent });
+  res.json({ model: getModel(), defaultModel: OLLAMA_MODEL_DEFAULT, persistent, shared: shared.status() });
+});
+
+// The address of another program on this machine that says which Ollama model it uses; this app then
+// uses that model for everything. An empty address switches it off.
+app.post("/api/settings/shared-model", async (req, res) => {
+  const url = String(req.body?.url ?? "").trim();
+  if (url && !validUrl(url)) return res.status(400).json({ error: { message: "That is not a web address (it should start with http:// or https://)." } });
+  if (!settingSet("sharedModelUrl", url)) return res.status(500).json({ error: { message: "Failed to save setting." } });
+  await shared.refresh();
+  const s = shared.status();
+  if (url && !s.model) return res.status(400).json({ error: { message: `Saved, but that address did not give a model name (${s.error || "no answer"}). The app keeps its own models until it does.` }, shared: s });
+  res.json({ shared: s, model: getModel(), agentModel: getAgentModel() });
 });
 
 app.post("/api/settings/model", async (req, res) => {
@@ -3346,9 +3362,10 @@ app.get("/api/ollama/health", async (_req, res) => {
       status: "ok", url: OLLAMA_URL, configuredModel: model, modelAvailable: models.includes(model),
       agentModel, agentModelAvailable: models.includes(agentModel), search, models,
       modelError: modelTrouble.get(model)?.error || null, agentModelError: modelTrouble.get(agentModel)?.error || null,
+      shared: shared.status(),
     });
   } catch {
-    res.json({ status: "down", url: OLLAMA_URL, configuredModel: model, agentModel, search });
+    res.json({ status: "down", url: OLLAMA_URL, configuredModel: model, agentModel, search, shared: shared.status() });
   }
 });
 
@@ -3829,6 +3846,7 @@ Write 2–3 sentences identifying what the campaign is prioritizing. Note any un
 
 // Ollama chat with tool-calling. Returns the assistant message (may carry tool_calls).
 async function ollamaChatTools(messages, tools) {
+  await shared.model();
   const model = getAgentModel();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), OLLAMA_TIMEOUT_MS);
@@ -3837,7 +3855,7 @@ async function ollamaChatTools(messages, tools) {
       method: "POST",
       headers: { "content-type": "application/json" },
       signal: controller.signal,
-      body: JSON.stringify({ model, messages, tools, stream: false, options: { temperature: 0.2 } }),
+      body: JSON.stringify({ model, messages, tools, stream: false, options: { temperature: 0.2, ...(await shared.options(model)) } }),
     });
     // read the body BEFORE disarming the timer — a stalled body would otherwise hang forever
     const data = await r.json().catch(() => null);
@@ -5044,6 +5062,12 @@ function runDataRepairs() {
 }
 if (!REHEARSAL) try { runDataRepairs(); } catch (e) { console.warn("[repair]", e.message); }
 
+// Ask the program that shares the Ollama server which model it uses: now, and every minute after, so
+// a switch made there is picked up here without a restart.
+if (!REHEARSAL) {
+  if (shared.url()) shared.refresh().then((m) => console.log(m ? `[model] using ${m}, the model of ${shared.url()}` : `[model] ${shared.url()} named no model (${shared.status().error}); using this app's own until it does`)).catch(() => {});
+  setInterval(() => { shared.refresh().catch(() => {}); }, 60_000).unref(); // does nothing while no address is set
+}
 const server = app.listen(PORT, () => {
   console.log(`FEC Terminal v4 on :${PORT} | FEC key: ${FEC_API_KEY === "DEMO_KEY" ? "DEMO_KEY" : "custom"} | Ollama: ${OLLAMA_URL} (${getModel()}) | cache: ${persistent ? "sqlite" : "memory"}`);
 });

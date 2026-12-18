@@ -30,10 +30,12 @@ let tools = null;
 // Does this model actually load? The server can be up and list a model that it cannot run (in
 // December 2026 an Ollama update left gemma4:31b and mistral-small3.2 unloadable: "Failed to load
 // mmproj model … wrong number of tensors"). One token is enough to find out.
-export async function modelLoads(model) {
+// `numCtx`: the context size to load it with. A model another program shares must be asked for with
+// the size it already has, or this one-word question would reload it.
+export async function modelLoads(model, numCtx = 0) {
   try {
     const r = await fetch(`${OLLAMA_URL}/api/generate`, { method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model, prompt: "OK", stream: false, options: { num_predict: 1 } }), signal: AbortSignal.timeout(240_000) });
+      body: JSON.stringify({ model, prompt: "OK", stream: false, options: { num_predict: 1, ...(numCtx ? { num_ctx: numCtx } : {}) } }), signal: AbortSignal.timeout(240_000) });
     const text = await r.text();
     if (r.ok) return { ok: true };
     let msg = text; try { msg = JSON.parse(text).error || text; } catch { /* plain text */ }
@@ -274,11 +276,13 @@ const THINK = /^(1|true|yes)$/i.test(process.env.LOCAL_OCR_THINK || "");
 // blanks or an impossible length ends it at once, and the same page is asked again — the next try is
 // usually fine. If every try loops, the entries written before the loop are kept and the page says so.
 const BLANK_RUN = 300, MAX_ANSWER = 60_000, TRIES = 4;
-export async function ask(model, prompt, image = null) {
+// opts.numCtx: the context size to ask with (8192 unless given). opts.shared: the model belongs to
+// another program too, so nothing is ever unloaded on its account (see the guard below).
+export async function ask(model, prompt, image = null, opts = {}) {
   let best = "", dropped = 0;
   for (let t = 1; t <= TRIES; t++) {
     let content;
-    try { content = await askOnce(model, prompt, image); }
+    try { content = await askOnce(model, prompt, image, opts); }
     catch (e) {
       if (e.partial != null) { if (e.partial.length > best.length) best = e.partial; continue; }
       if (!/fetch failed|terminated|cut off|ECONN|socket|due to timeout/i.test(e.message)) throw e;
@@ -300,17 +304,20 @@ export async function ask(model, prompt, image = null) {
 // As a guard, when the model asked for has not begun to answer after a minute, the reader unloads its
 // own other model, which clears the jam. keep_alive: 0 means "unload when idle", so it does not cut
 // off an answer in progress. Only models this reader itself used are touched.
+// With a model shared with another program the guard does nothing: the reader then has one model, no
+// second one of its own to be in the way, and any model in memory may be the other program's.
 const STALL_MS = Number(process.env.LOCAL_OCR_STALL_MS || 60_000);
 const ours = new Set();
 const release = (model) => fetch(`${OLLAMA_URL}/api/generate`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ model, keep_alive: 0 }), signal: AbortSignal.timeout(20_000) }).then((r) => r.arrayBuffer()).catch(() => { /* asked again at the next interval */ });
-async function askOnce(model, prompt, image) {
+async function askOnce(model, prompt, image, opts = {}) {
+  if (opts.shared) return askStream(model, prompt, image, () => {}, opts);
   ours.add(model);
   const stalled = setInterval(() => { for (const m of ours) if (m !== model) { console.log(`[local read] ${model} has not started answering; unloading ${m}`); release(m); } }, STALL_MS);
-  try { return await askStream(model, prompt, image, () => clearInterval(stalled)); } finally { clearInterval(stalled); }
+  try { return await askStream(model, prompt, image, () => clearInterval(stalled), opts); } finally { clearInterval(stalled); }
 }
-async function askStream(model, prompt, image, started) {
+async function askStream(model, prompt, image, started, opts = {}) {
   const noThink = !THINK && (await modelCaps(model)).includes("thinking");
-  const body = { model, stream: true, ...(noThink ? { think: false } : {}), format: "json", options: { temperature: 0, num_ctx: 8192 }, messages: [{ role: "user", content: prompt, ...(image ? { images: [image.toString("base64")] } : {}) }] };
+  const body = { model, stream: true, ...(noThink ? { think: false } : {}), format: "json", options: { temperature: 0, num_ctx: opts.numCtx || 8192 }, messages: [{ role: "user", content: prompt, ...(image ? { images: [image.toString("base64")] } : {}) }] };
   const stop = new AbortController(); // ending the request also ends the generation
   const r = await fetch(`${OLLAMA_URL}/api/chat`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal: AbortSignal.any([stop.signal, AbortSignal.timeout(READ_TIMEOUT)]) });
   if (!r.ok) throw new Error(`Ollama (${model}) answered HTTP ${r.status}: ${(await r.text()).slice(0, 160)}`);
@@ -337,7 +344,7 @@ async function askStream(model, prompt, image, started) {
 }
 
 // ---------- one document ----------
-export async function readDocument(file, { models, isStopped = () => false }) {
+export async function readDocument(file, { models, isStopped = () => false, askOpts = {} }) {
   if (!toolsAvailable().pdftotext) throw new Error("PDF tools are missing from this build (poppler-utils).");
   const texts = await pageTexts(file);
   const pages = texts.length;
@@ -374,12 +381,12 @@ export async function readDocument(file, { models, isStopped = () => false }) {
   // rather than swapped in and out for every page.
   for (const w of work.filter((x) => x.scanned)) {
     if (isStopped()) return { stopped: true };
-    try { w.parsed = await ask(models.vision, IMAGE_PROMPT, w.png); } catch (e) { lost(e, w); flags.push(`page ${w.i + 1}: ${e.message}`); }
+    try { w.parsed = await ask(models.vision, IMAGE_PROMPT, w.png, askOpts); } catch (e) { lost(e, w); flags.push(`page ${w.i + 1}: ${e.message}`); }
     w.type = ["summary", "contributions", "inkind", "loans", "expenditures"].includes(w.parsed?.page_type) ? w.parsed.page_type : w.guess;
   }
   for (const w of work.filter((x) => !x.scanned)) {
     if (isStopped()) return { stopped: true };
-    try { w.parsed = await ask(models.text, TEXT_PROMPT(w.text)); } catch (e) { lost(e, w); flags.push(`page ${w.i + 1}: ${e.message}`); }
+    try { w.parsed = await ask(models.text, TEXT_PROMPT(w.text), null, askOpts); } catch (e) { lost(e, w); flags.push(`page ${w.i + 1}: ${e.message}`); }
   }
   if (models.verify && models.verify !== models.vision) {
     // The second reading is only ever compared against rows the first reader found, or against a
@@ -387,7 +394,7 @@ export async function readDocument(file, { models, isStopped = () => false }) {
     // pages) was being read a second time and the answer thrown away — about a fifth of all model time.
     for (const w of work.filter((x) => x.scanned && x.parsed && x.type !== "other" && (x.type === "summary" || cleanRows(x.parsed.rows, x.type, x.i + 1).length > 0))) {
       if (isStopped()) return { stopped: true };
-      try { const b = await ask(models.verify, IMAGE_PROMPT, w.png); w.second = { rows: cleanRows(b?.rows, w.type, w.i + 1), summary: b?.summary || null }; }
+      try { const b = await ask(models.verify, IMAGE_PROMPT, w.png, askOpts); w.second = { rows: cleanRows(b?.rows, w.type, w.i + 1), summary: b?.summary || null }; }
       catch (e) { lost(e, w); flags.push(`page ${w.i + 1}: second reader failed (${e.message})`); }
     }
   }

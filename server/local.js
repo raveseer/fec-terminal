@@ -20,6 +20,7 @@ import path from "node:path";
 import { rawDb, settingGet, settingSet, alertAdd } from "./db.js";
 import { TN_COUNTIES } from "./tnx.js";
 import { readDocument, renderPage, toolsAvailable, ollamaUp, inReadingHours, modelLoads, installedModels, holdOverReport, NO_TOTAL } from "./localread.js";
+import { shared } from "./sharedmodel.js";
 
 const API = "https://ecf-api.easyvoteapp.com";
 const UA = "fec-terminal/4.2 (personal campaign-finance research)";
@@ -411,7 +412,7 @@ export function registerLocal(app) {
   // =====================================================================================
   //  Reading PDFs (text layer or OCR) — one document at a time
   // =====================================================================================
-  const models = () => {
+  const ownModels = () => {
     let saved = {};
     try { saved = JSON.parse(settingGet("localRead") || "null") || {}; } catch { /* defaults */ }
     // Defaults changed in December 2026: an Ollama update left the first pair (gemma4:31b and
@@ -419,6 +420,14 @@ export function registerLocal(app) {
     // families, which is what makes the second reading worth having. Choose others on the Local page.
     return { vision: process.env.LOCAL_OCR_MODEL || "gemma4:26b-a4b", verify: process.env.LOCAL_OCR_VERIFY_MODEL || "qwen3.8:27b", text: process.env.LOCAL_TEXT_MODEL || "gemma4:26b-a4b", ...saved };
   };
+  // When another program shares the Ollama server, its model reads everything here (sharedmodel.js),
+  // and the reader's own choices wait unused. The same model reading a page twice is not a second
+  // reading, so there is none: a row on a scanned page then needs Tesseract or the form's own totals
+  // to agree before it is counted, and more rows go to the review queue.
+  const models = () => { const m = shared.current(); return m ? { vision: m, verify: "", text: m, shared: true } : ownModels(); };
+  const askOptsFor = async (m) => (m.shared ? { shared: true, numCtx: await shared.numCtx(m.vision) } : {});
+  // models this app itself asked for before a switch: still in memory for a while, and nobody else's
+  const ownNames = () => [...new Set([...Object.values(ownModels()), settingGet("ollama_model"), settingGet("agent_model"), process.env.OLLAMA_MODEL, process.env.OLLAMA_TOOL_MODEL].filter((x) => typeof x === "string" && x))];
   const reader = { running: false, stop: false, done: 0, total: 0, current: null, startedAt: null, errors: [], last: null, auto: false, note: null, priority: [], modelDown: null };
   // Background reading (off until switched on under Local → Counties and reader). The reader used to
   // read one batch and stop, and nothing started it again — so after the first evening it sat idle
@@ -479,7 +488,9 @@ export function registerLocal(app) {
     db.prepare("UPDATE local_doc SET extract_status = 'reading' WHERE doc_id = ?").run(doc.doc_id);
     try {
       const file = await pdfPath(doc);
-      const out = await readDocument(file, { models: models(), isStopped: () => reader.stop });
+      await shared.model(); // a switch made in the other program is followed from the next report on
+      const m = models();
+      const out = await readDocument(file, { models: m, isStopped: () => reader.stop, askOpts: await askOptsFor(m) });
       if (out.stopped) { db.prepare("UPDATE local_doc SET extract_status = 'none' WHERE doc_id = ?").run(doc.doc_id); return null; }
       storeReading(doc, out);
       if (doc.filer_id) { try { markRepeats({ filerId: doc.filer_id }); } catch (e) { console.warn("[local repeats]", e.message); } }
@@ -612,17 +623,32 @@ export function registerLocal(app) {
     };
     // Before a background run touches any report: do the models it needs actually load?
     const modelsReady = async () => {
+      await shared.model();
       const m = models();
       for (const name of [...new Set([m.vision, m.verify, m.text].filter(Boolean))]) {
-        const r = await modelLoads(name);
+        const r = await modelLoads(name, m.shared ? await shared.numCtx(name) : 0);
         if (!r.ok) {
           reader.modelDown = { at: Date.now(), model: name, error: r.error };
-          reader.note = `The model ${name} does not load in Ollama (${r.error}). Nothing was read. Fix it there (for example: ollama pull ${name}) or choose another model; the reader checks again every 30 minutes.`;
+          reader.note = `The model ${name} does not load in Ollama (${r.error}). Nothing was read. ${m.shared ? `It is the model named by ${shared.url()}; the reader follows it` : `Fix it there (for example: ollama pull ${name}) or choose another model; the reader`} checks again every 30 minutes.`;
           return false;
         }
       }
       reader.modelDown = null;
       return true;
+    };
+    // Background reading never makes Ollama swap models. While a different large model is in memory
+    // for another program and the shared one is not, loading ours would push theirs out, and theirs
+    // would push ours out again: so wait, a minute at a time, and say why.
+    const giveWay = async () => {
+      for (let waited = false; ; waited = true) {
+        if (reader.stop) return false;
+        const other = models().shared ? await shared.busyWith(ownNames()) : null;
+        if (!other) { if (waited) reader.note = null; reader.waitingFor = null; return true; }
+        reader.waitingFor = other;
+        reader.note = `Waiting: Ollama has ${other} in memory for another program, and loading ${shared.current()} now would push it out. Reading carries on by itself when it is done.`;
+        // look again in a minute; a Stop is noticed within a second
+        for (let left = Number(process.env.LOCAL_GIVE_WAY_MS || 60_000); left > 0 && !reader.stop; left -= 1000) await new Promise((r) => setTimeout(r, 1000));
+      }
     };
     // a report someone asked for by hand goes ahead of the background queue
     const asked = async () => {
@@ -639,7 +665,7 @@ export function registerLocal(app) {
         await asked();
       } else {
         if (!(await ollamaUp())) reader.note = "The model server (Ollama) is not answering; it tries again in ten minutes.";
-        else if (await modelsReady()) for (;;) {
+        else if ((await giveWay()) && (await modelsReady())) for (;;) {
           if (reader.stop) break;
           await asked();
           if (!inReadingHours(autoCfg(), localHour())) { reader.note = "Outside the reading hours; it starts again by itself."; break; }
@@ -652,6 +678,7 @@ export function registerLocal(app) {
           for (const doc of docs) {
             if (reader.stop || reader.repick) break; // repick: someone was followed or unfollowed, so the order has changed
             await asked();
+            if (!(await giveWay())) break;
             await one(doc);
             if (machineTrouble() || !inReadingHours(autoCfg(), localHour())) { halt = true; break; }
           }
@@ -868,13 +895,15 @@ export function registerLocal(app) {
     const started = cfg.enabled ? kickReader() : false;
     res.json({ ok: true, autoCfg: cfg, started, waiting: waitingCount(autoOpts(cfg)), inHours: inReadingHours(cfg, localHour()) });
   });
+  // `models` are the reader's own choices; `shared` says whether another program's model is used instead
   app.get("/api/tn/local/reader/models", async (_req, res) => {
-    try { res.json({ models: models(), installed: await installedModels() }); }
-    catch (e) { res.json({ models: models(), installed: [], error: `Ollama is not answering (${e.message}).` }); }
+    const base = { models: ownModels(), shared: shared.status() };
+    try { res.json({ ...base, installed: await installedModels() }); }
+    catch (e) { res.json({ ...base, installed: [], error: `Ollama is not answering (${e.message}).` }); }
   });
   app.post("/api/tn/local/reader/models", async (req, res) => {
     const clean = (v) => (typeof v === "string" && /^[\w.:\-/]{1,80}$/.test(v) ? v : undefined);
-    const next = { ...models(), ...Object.fromEntries(Object.entries({ vision: clean(req.body?.vision), verify: req.body?.verify === "" ? "" : clean(req.body?.verify), text: clean(req.body?.text) }).filter(([, v]) => v !== undefined)) };
+    const next = { ...ownModels(), ...Object.fromEntries(Object.entries({ vision: clean(req.body?.vision), verify: req.body?.verify === "" ? "" : clean(req.body?.verify), text: clean(req.body?.text) }).filter(([, v]) => v !== undefined)) };
     // a scanned page is an image: refuse a model Ollama says cannot read one
     let installed = [];
     try { installed = await installedModels(); } catch { /* cannot check: save as asked */ }

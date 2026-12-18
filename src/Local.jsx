@@ -66,6 +66,8 @@ function ReaderModels({ r, reload, onErr }) {
       </select>
     );
   };
+  // one model shared with another program on this machine: nothing to choose here
+  if (m.shared) return <div className="tx-note">Every page is read by <b>{m.vision}</b>, the model another program on this machine uses, so the two never compete for memory. If that program switches models, the reader follows. The address is under Admin → One model for everything.</div>;
   if (!open) return <div className="tx-note"><button className="fec-btn ghost sm" onClick={() => setOpen(true)}>Change the reading models</button></div>;
   return (
     <div className="tx-note" style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
@@ -563,7 +565,7 @@ export default function Local({ seed }) {
                   </>}
                 </div>
                 <div className="tx-note">
-                  Reports that exist only as a PDF (paper filings, and online filings the county’s search does not itemize) come first, newest first. A scanned page takes from a quarter of a minute to a minute on this machine: it is read by <b>{r.models.vision}</b>, read again by <b>{r.models.verify || "no second model"}</b>, and printed text is cross-checked with Tesseract{r.tools.tesseract ? "" : " (not installed)"}.
+                  Reports that exist only as a PDF (paper filings, and online filings the county’s search does not itemize) come first, newest first. A scanned page takes from a quarter of a minute to a minute on this machine: it is read by <b>{r.models.vision}</b>, {r.models.shared ? <>with no second reading by another model (one model is shared with another program, and two do not fit in memory)</> : <>read again by <b>{r.models.verify || "no second model"}</b></>}, and printed text is cross-checked with Tesseract{r.tools.tesseract ? "" : " (not installed)"}.{r.models.shared ? " Rows that only one reading supports wait in the review queue." : ""}
                   Pages with a text layer take seconds ({r.models.text}). A batch started here stops if the app is restarted; background reading (below) resumes by itself.
                   {r.last && !r.running && <> Last run: {r.last.done} of {r.last.total} in {Math.round(r.last.seconds / 60)} min{r.last.stopped ? " (stopped)" : ""}.</>}
                 </div>

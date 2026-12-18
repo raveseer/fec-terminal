@@ -17,6 +17,9 @@ services:
       - OLLAMA_MODEL=${OLLAMA_MODEL:-qwen3:8b}
       # Ask AI agent: tool-calling model + optional web search provider/key
       - OLLAMA_TOOL_MODEL=${OLLAMA_TOOL_MODEL:-mistral-small3.2:latest}
+      # One model for everything: the address of another program on this machine that says which
+      # Ollama model it uses. Blank = off. It can also be set under Admin; see .env.example
+      - SHARED_MODEL_URL=${SHARED_MODEL_URL:-}
       - SEARCH_PROVIDER=${SEARCH_PROVIDER:-tavily}
       - SEARCH_API_KEY=${SEARCH_API_KEY:-}
       # 10 min — cold model loads + long prompts on CPU can blow past shorter timeouts

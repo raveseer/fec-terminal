@@ -7106,6 +7106,21 @@ function AdminPanel({ onClose, onMembersRefreshed }) {
     } catch { /* next health poll corrects */ }
   };
 
+  // One model for everything: the address of another program on this machine that names the Ollama
+  // model it uses. While it names one, both model choices below follow it.
+  const [sharedUrl, setSharedUrl] = useState(null); // null = not edited
+  const [sharedMsg, setSharedMsg] = useState(null);
+  const saveShared = async () => {
+    setSharedMsg(null);
+    try {
+      const res = await fetch("/api/settings/shared-model", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ url: sharedUrl || "" }) });
+      const d = await res.json().catch(() => ({}));
+      setSharedMsg(res.ok ? "saved ✓" : d?.error?.message || "Could not save.");
+      if (res.ok) setSharedUrl(null);
+    } catch { setSharedMsg("Could not save."); }
+    fetch("/api/ollama/health").then((r) => r.json()).then(setOll).catch(() => {});
+  };
+
   const [narrSaved, setNarrSaved] = useState(false);
   const changeNarrModel = async (model) => { // moved here from the header — Admin owns model choice now
     setOll((o) => ({ ...o, configuredModel: model, modelAvailable: (o?.models || []).includes(model), modelError: null }));
@@ -7303,14 +7318,14 @@ function AdminPanel({ onClose, onMembersRefreshed }) {
             <div style={{ fontSize: 10, color: "var(--muted)", letterSpacing: ".1em", textTransform: "uppercase", marginBottom: 4 }}>Narrative AI</div>
             {oll?.status === "ok" ? (
               <>
-                <select className="fec-modelsel" value={oll.configuredModel || ""} onChange={(e) => changeNarrModel(e.target.value)}
-                  aria-label="Narrative AI model" title="Model for donor analyses, profiles, dossier narratives (saved permanently)" style={{ maxWidth: 150 }}>
+                <select className="fec-modelsel" value={oll.configuredModel || ""} onChange={(e) => changeNarrModel(e.target.value)} disabled={!!oll.shared?.model}
+                  aria-label="Narrative AI model" title={oll.shared?.model ? "Follows the shared model (see One model for everything)" : "Model for donor analyses, profiles, dossier narratives (saved permanently)"} style={{ maxWidth: 150 }}>
                   {[...new Set([oll.configuredModel, ...(oll.models || [])])].filter(Boolean).map((m) => (
                     <option key={m} value={m}>{m}</option>
                   ))}
                 </select>
                 <div style={{ fontSize: 11, color: oll.modelAvailable === false || oll.modelError ? "#C8723A" : "var(--muted)" }} title={oll.modelError || undefined}>
-                  {oll.modelAvailable === false ? "not pulled — run ollama pull" : oll.modelError ? "installed, but Ollama could not run it — choose another" : "narrative model"}
+                  {oll.modelAvailable === false ? "not pulled — run ollama pull" : oll.modelError ? "installed, but Ollama could not run it — choose another" : oll.shared?.model ? "shared model" : "narrative model"}
                   {narrSaved && <span style={{ color: "var(--olive)" }}> saved ✓</span>}
                 </div>
               </>
@@ -7320,20 +7335,34 @@ function AdminPanel({ onClose, onMembersRefreshed }) {
             <div style={{ fontSize: 10, color: "var(--muted)", letterSpacing: ".1em", textTransform: "uppercase", marginBottom: 4 }}>Ask AI agent</div>
             {oll?.status === "ok" ? (
               <>
-                <select className="fec-modelsel" value={oll.agentModel || ""} onChange={(e) => changeAgentModel(e.target.value)}
-                  aria-label="Ask-AI agent model" title="Tool-calling model for Ask AI (saved permanently)" style={{ maxWidth: 150 }}>
+                <select className="fec-modelsel" value={oll.agentModel || ""} onChange={(e) => changeAgentModel(e.target.value)} disabled={!!oll.shared?.model}
+                  aria-label="Ask-AI agent model" title={oll.shared?.model ? "Follows the shared model (see One model for everything)" : "Tool-calling model for Ask AI (saved permanently)"} style={{ maxWidth: 150 }}>
                   {[...new Set([oll.agentModel, ...(oll.models || [])])].filter(Boolean).map((m) => (
                     <option key={m} value={m}>{m}</option>
                   ))}
                 </select>
                 <div style={{ fontSize: 11, color: oll.agentModelAvailable === false || oll.agentModelError ? "#C8723A" : "var(--muted)" }} title={oll.agentModelError || undefined}>
-                  {oll.agentModelAvailable === false ? "not pulled — run ollama pull" : oll.agentModelError ? "installed, but Ollama could not run it — choose another" : "tool-calling model"}
+                  {oll.agentModelAvailable === false ? "not pulled — run ollama pull" : oll.agentModelError ? "installed, but Ollama could not run it — choose another" : oll.shared?.model ? "shared model" : "tool-calling model"}
                   {agentSaved && <span style={{ color: "var(--olive)" }}> saved ✓</span>}
                 </div>
               </>
             ) : <div style={{ fontSize: 13 }}>{oll?.agentModel || "—"}</div>}
             <div style={{ fontSize: 11, color: "var(--muted)" }}>
               web search: {oll?.search?.configured ? oll.search.provider : "off (local only)"}
+            </div>
+          </div>
+          <div style={{ minWidth: 240 }}>
+            <div style={{ fontSize: 10, color: "var(--muted)", letterSpacing: ".1em", textTransform: "uppercase", marginBottom: 4 }}>One model for everything</div>
+            <div style={{ display: "flex", gap: 6 }}>
+              <input className="fec-ask-input" style={{ flex: 1, minWidth: 0, fontSize: 12, padding: "4px 8px" }} value={sharedUrl ?? oll?.shared?.url ?? ""} onChange={(e) => setSharedUrl(e.target.value)}
+                onKeyDown={(e) => { if (e.key === "Enter" && sharedUrl != null) saveShared(); }} placeholder="address of the other program (blank = off)"
+                aria-label="Address of the program whose Ollama model this app follows" title="Another program on this machine that answers with the Ollama model it uses, for example http://host.docker.internal:8722/api/models. This app then uses that model for analyses, Ask AI and PDF reading, so the two never load different models." />
+              <button className="fec-btn ghost sm" disabled={sharedUrl == null} onClick={saveShared}>Save</button>
+            </div>
+            <div style={{ fontSize: 11, color: oll?.shared?.url && !oll.shared.model ? "#C8723A" : "var(--muted)" }}>
+              {oll?.shared?.model ? <>using <b>{oll.shared.model}</b>, as that program does{oll.shared.error ? ` (it did not answer just now: ${oll.shared.error})` : ""}</>
+                : oll?.shared?.url ? `that address has named no model yet (${oll.shared.error || "no answer"})` : "off: each part uses the model chosen for it"}
+              {sharedMsg && <span style={{ color: sharedMsg.endsWith("✓") ? "var(--olive)" : "var(--rose)" }}> {sharedMsg}</span>}
             </div>
           </div>
           <div>
