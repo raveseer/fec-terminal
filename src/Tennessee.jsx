@@ -873,10 +873,11 @@ function LedgerBackfill() {
         </div>
         {s.running
           ? <button className="fec-btn ghost" onClick={() => act("/api/tn/backfill/stop")}>Stop</button>
-          : <button className="fec-btn ghost" disabled={!left} onClick={() => act("/api/tn/backfill/start")}
+          : <button className="fec-btn ghost" disabled={!left && !s.relist} onClick={() => act("/api/tn/backfill/start")}
               title="One request per filed report, spaced out. A full pass takes a few hours. It carries on by itself after a restart, and Stop keeps what is finished.">
-              {left ? `Load filed reports (${fmtNum(left)} accounts)` : "All accounts loaded"}</button>}
+              {left ? `Load filed reports (${fmtNum(left)} accounts)` : s.relist ? `Load missing reports (${fmtNum(s.relist)} accounts)` : "All accounts loaded"}</button>}
       </div>
+      {s.relist > 0 && <div className="tx-note">{fmtNum(s.relist)} long-running {s.relist === 1 ? "account is" : "accounts are"} still missing {s.relist === 1 ? "its" : "their"} newest reports. The state lists 50 reports a page, oldest first, and only the first page used to be read. {s.running ? "They are being read now, before anything else." : "The load reads them first."}</div>}
       {s.running && (
         <>
           <div className="tx-progress"><i style={{ width: `${s.total ? (s.done / s.total) * 100 : 5}%` }} /></div>
@@ -885,7 +886,7 @@ function LedgerBackfill() {
       )}
       {!s.running && left > 0 && <div className="tx-note">Until an account’s reports are loaded, its donors are missing from By place, the Donors tab and employer matches. The Candidate page reads the reports directly and is not affected.</div>}
       {!s.running && s.last && <div className="tx-note">Last run {timeAgo(s.last.at)}: {s.last.done} of {s.last.total} accounts{s.last.stopped ? " (stopped)" : ""}{s.last.errors?.length ? ` · ${s.last.errors[s.last.errors.length - 1]}` : ""}</div>}
-      {!s.running && s.retryAt && <div className="tx-note">The state site was failing; the load tries again by itself {s.retryAt > Date.now() ? `at ${new Date(s.retryAt).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}` : "within ten minutes"}.</div>}
+      {!s.running && s.retryAt && <div className="tx-note">Not everything could be read from the state site; the load tries again by itself{s.retryAt > Date.now() ? `at ${new Date(s.retryAt).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" })}` : "within ten minutes"}.</div>}
       {s.setAside?.length > 0 && <div className="tx-note" style={{ color: "var(--rose)" }}>Set aside, because the app stopped twice while reading them: {s.setAside.slice(0, 6).join("; ")}{s.setAside.length > 6 ? ` and ${s.setAside.length - 6} more` : ""}. Open the account’s page to load its reports directly.</div>}
       {msg && <div className="tx-note" style={{ color: "var(--rose)" }}>{msg}</div>}
     </div>

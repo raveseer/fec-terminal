@@ -355,38 +355,70 @@ const looksLikeTnHome = (text) =>
   !/Report Name|Beginning Balance|Total Monetary/i.test(text);
 
 // ---- reports filed by a candidate/PAC ----
+// One page of the state's report list. The state shows 50 reports a page, oldest first, under a line
+// such as "62 results found, displaying 1 to 50." `total` is that count, `shown` the rows on this
+// page, and `tableId` the number its paging links carry (?d-<tableId>-p=2).
+export function parseReportList(html) {
+  // Prefer the table that actually holds the report list (has a "Report Name" header).
+  const tables = [...String(html || "").matchAll(/<table[^>]*>([\s\S]*?)<\/table>/g)].map((m) => m[1]);
+  const body = tables.find((t) => /Report Name/i.test(t)) || tables[0];
+  if (!body) return null;
+  const headers = [...body.matchAll(/<th[^>]*>([\s\S]*?)<\/th>/g)].map((m) => stripTags(m[1]));
+  const all = [...body.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)]
+    .map((m) => {
+      const cells = [...m[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((c) => stripTags(c[1]));
+      const links = [...m[1].matchAll(/href="([^"]+)"/g)].map((l) => l[1]).filter((u) => !/replist|cpsearch/.test(u));
+      // report detail link: /tncamp/search/pub/report_full.htm?reportId=NNN&owner=...
+      const reportId = links.map((l) => l.match(/reportId=(\d+)/i)?.[1]).find(Boolean) || null;
+      return { cells, links, reportId };
+    })
+    .filter((r) => r.cells.some((c) => c.trim()));
+  const found = html.match(/([\d,]+) (?:items?|results?) found/i);
+  const total = found ? Number(found[1].replace(/,/g, "")) : /One (?:item|result) found/i.test(html) ? 1 : null;
+  return { headers, rows: all.filter((r) => r.reportId), shown: all.length, total, tableId: html.match(/[?&;]d-(\d+)-p=/)?.[1] || null };
+}
+
 // replist.htm needs an active search session — a bare GET redirects to the search home. Warm a
 // session (seeded with the owner's name), then request replist; retry once if still bounced.
+// Until December 2026 only the first page was read, so an account with more than 50 reports lost
+// its newest ones (the list is oldest first). Every page is read now. If a later page cannot be
+// read, what came is returned with a `note` and `partial`, so no caller takes it for the whole list.
+const LIST_PAGES_MAX = 40; // 2,000 reports; the longest list seen is under 300
+const LIST_PAGE_GAP_MS = Number(process.env.TN_PAGE_GAP_MS ?? 350);
 export async function listReports(tnId, owner = "") {
   return polite(async () => {
     let s = await warmSession(owner);
-    const getReplist = () => s.step(
-      `/public/replist.htm?id=${encodeURIComponent(tnId)}&owner=${encodeURIComponent(owner)}`,
-      { referer: `${TN_BASE}/public/cpresults.htm` },
-    );
-    let page = await getReplist();
-    if (looksLikeTnHome(page.text)) { dropSession(); s = await warmSession(owner); page = await getReplist(); }
-    if (looksLikeTnHome(page.text)) dropSession();
-
-    const html = page.text;
-    if (looksLikeTnHome(html)) {
+    const query = `id=${encodeURIComponent(tnId)}&owner=${encodeURIComponent(owner)}`;
+    const get = async (extra, referer) => {
+      const ask = () => s.step(`/public/replist.htm?${query}${extra}`, { referer });
+      let page = await ask();
+      if (looksLikeTnHome(page.text)) { dropSession(); s = await warmSession(owner); page = await ask(); }
+      if (looksLikeTnHome(page.text)) { dropSession(); return null; }
+      return page.text;
+    };
+    const html = await get("", `${TN_BASE}/public/cpresults.htm`);
+    if (html == null) {
       return { headers: [], rows: [], note: "TREF bounced the report request to its search home — the session could not be established (site may be rate-limiting or temporarily down). Try again shortly." };
     }
-    // Prefer the table that actually holds the report list (has a "Report Name" header).
-    const tables = [...html.matchAll(/<table[^>]*>([\s\S]*?)<\/table>/g)].map((m) => m[1]);
-    const body = tables.find((t) => /Report Name/i.test(t)) || tables[0];
-    if (!body) return { headers: [], rows: [], note: "No report table found — the entity may have no filings on record." };
-    const headers = [...body.matchAll(/<th[^>]*>([\s\S]*?)<\/th>/g)].map((m) => stripTags(m[1]));
-    const rows = [...body.matchAll(/<tr[^>]*>([\s\S]*?)<\/tr>/g)]
-      .map((m) => {
-        const cells = [...m[1].matchAll(/<td[^>]*>([\s\S]*?)<\/td>/g)].map((c) => stripTags(c[1]));
-        const links = [...m[1].matchAll(/href="([^"]+)"/g)].map((l) => l[1]).filter((u) => !/replist|cpsearch/.test(u));
-        // report detail link: /tncamp/search/pub/report_full.htm?reportId=NNN&owner=...
-        const reportId = links.map((l) => l.match(/reportId=(\d+)/i)?.[1]).find(Boolean) || null;
-        return { cells, links, reportId };
-      })
-      .filter((r) => r.cells.some((c) => c.trim()) && r.reportId);
-    return { headers, rows };
+    const first = parseReportList(html);
+    if (!first) return { headers: [], rows: [], note: "No report table found — the entity may have no filings on record." };
+    const rows = [...first.rows], seen = new Set(rows.map((r) => r.reportId));
+    let shown = first.shown, why = null;
+    for (let pg = 2; first.total != null && shown < first.total; pg++) {
+      if (!first.tableId) { why = "the links to its later pages were not found"; break; }
+      if (pg > LIST_PAGES_MAX) { why = `it runs past ${LIST_PAGES_MAX} pages`; break; }
+      if (LIST_PAGE_GAP_MS > 0) await new Promise((r) => setTimeout(r, LIST_PAGE_GAP_MS));
+      const text = await get(`&d-${first.tableId}-p=${pg}`, `${TN_BASE}/public/replist.htm`);
+      const more = text == null ? null : parseReportList(text);
+      if (!more || !more.shown) { why = `page ${pg} did not come back`; break; }
+      const fresh = more.rows.filter((r) => !seen.has(r.reportId));
+      // the same page again means the site ignored the page number: stop rather than count it twice
+      if (more.rows.length && !fresh.length) { why = `page ${pg} repeated an earlier page`; break; }
+      for (const r of fresh) { seen.add(r.reportId); rows.push(r); }
+      shown += more.shown;
+    }
+    return { headers: first.headers, rows, ...(first.total != null ? { total: first.total } : {}),
+      ...(why ? { partial: true, note: `Only ${rows.length} of ${first.total} reports could be listed: ${why}. Try again shortly.` } : {}) };
   });
 }
 

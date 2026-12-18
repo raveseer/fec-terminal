@@ -2363,15 +2363,16 @@ async function cachedListReports(id, owner = "", force = false) {
     // live fetch failed — serve the stale DB list (if any) rather than nothing
     const stored = tnReportListGet(String(id));
     if (stored?.reports?.length) {
-      const fallback = dbListToRows(stored);
+      const fallback = { ...dbListToRows(stored), stale: true }; // `stale`: the state did not answer, this is the stored list
       cacheSet(ck, fallback, TN_BOUNCE_TTL_MS); // short TTL so we retry live soon
       return fallback;
     }
     throw e;
   }
-  if (!(data.rows || []).length && data.note) {
-    // TREF bounce / empty-with-note: don't overwrite the SQLite list, and only negative-cache
-    // briefly so the next request retries the live site instead of trusting the bounce for 24h.
+  if (data.note) {
+    // TREF bounce / empty-with-note, or a list whose later pages could not be read: don't touch the
+    // SQLite list (a part saved with today's date would pass for the whole list tomorrow), and only
+    // cache briefly so the next request retries the live site instead of trusting this for 24h.
     cacheSet(ck, data, TN_BOUNCE_TTL_MS);
     return data;
   }
@@ -2974,6 +2975,7 @@ async function tnLedgerData(id, owner = "", forceRefresh = false, budget = 24) {
       contribs, expenditures,
       totalReceived: sum(contribs), totalSpent: sum(expenditures), reportedReceipts: Math.round(reportedReceipts),
       ...(noteParts.length ? { note: noteParts.join(" ") } : {}),
+      ...(list.stale ? { listStale: true } : {}), // the state did not send the list; the stored one was used
     };
     // a bounced list or an aborted fetch run means this aggregate is unreliable — serve it but
     // don't cache it, so correct data isn't blocked for the full TTL
@@ -3177,10 +3179,10 @@ app.get("/api/tn/reports", async (req, res) => {
       amended: r.cells[2] || null,
       submitted: r.cells[3] || null,
     }));
-    if (reportRows.length) tnReportListSave(id, reportRows);
-    // Also write to short-term cache so things work even without SQLite. A bounced/empty-with-note
-    // list gets only a brief negative cache (see cachedListReports) so a transient bounce isn't sticky.
-    cacheSet(`tn:rep:v2:${id}`, data, (!(data.rows || []).length && data.note) ? TN_BOUNCE_TTL_MS : TTL.tn);
+    if (reportRows.length && !data.note) tnReportListSave(id, reportRows); // a list cut short is shown, not stored
+    // Also write to short-term cache so things work even without SQLite. A bounced or cut-short
+    // list gets only a brief cache (see cachedListReports) so a transient failure isn't sticky.
+    cacheSet(`tn:rep:v2:${id}`, data, data.note ? TN_BOUNCE_TTL_MS : TTL.tn);
 
     // Attach any already-cached detail (current parser version only)
     const enriched = (data.rows || []).map((r) => ({
@@ -3239,10 +3241,8 @@ app.post("/api/tn/reports/prefetch", async (req, res) => {
       const listData = await cachedListReports(tnId, owner);
       const rows = (listData.rows || []).filter((r) => r.reportId);
       job.total = rows.length;
-      tnReportListSave(String(tnId), rows.map((r, i) => ({
-        reportId: r.reportId, election: r.cells[0], reportName: r.cells[1],
-        amended: r.cells[2], submitted: r.cells[3],
-      })));
+      // cachedListReports has already stored a list the state sent; storing it again here only moved
+      // the date of a stored (possibly cut-short) list forward, so it looked current for another day
 
       for (const row of rows) {
         // Skip if already in DB (unless it's a very recent report that might be amended)
@@ -4758,16 +4758,41 @@ const tnBackfillList = (kinds) => {
 const tnBackfillJob = () => { try { return JSON.parse(settingGet("tnBackfillJob") || "null") || {}; } catch { return {}; } };
 const tnBackfillStrikes = () => { try { return JSON.parse(settingGet("tnBackfillStrikes") || "{}") || {}; } catch { return {}; } };
 const tnBackfillFailed = () => { try { return JSON.parse(settingGet("tnBackfillFailed") || "{}") || {}; } catch { return {}; } };
-async function runTnBackfill({ kinds = null, redoDays = 30, limit = 0, resumed = false, tries = 0 } = {}) {
+// The state shows 50 reports a page, oldest first, and only the first page was read until
+// TN_LIST_V 2. An account with a longer history (217 of 1,025 in December 2026: parties, caucuses,
+// long-serving members) was missing its newest reports, and its money coming in read as $0. Those
+// accounts are written down once in `tnRelistTodo`; every load lists them again first, whatever is
+// stored, and reads the reports they lacked. An account leaves the list when its full list came.
+const TN_LIST_V = "2";
+const tnRelistTodo = () => { try { const v = JSON.parse(settingGet("tnRelistTodo") || "[]"); return Array.isArray(v) ? v.map(String) : []; } catch { return []; } };
+function tnRelistArm() {
+  const db = rawDb();
+  if (!db || settingGet("tnListV") === TN_LIST_V) return;
+  // 45, not 50: a row without a link to its report is shown by the state but not stored here
+  const ids = db.prepare("SELECT tn_id id FROM tn_report_list GROUP BY tn_id HAVING COUNT(*) >= 45").all().map((r) => String(r.id));
+  settingSet("tnRelistTodo", JSON.stringify([...new Set([...tnRelistTodo(), ...ids])]));
+  settingSet("tnListV", TN_LIST_V);
+  if (!ids.length) return;
+  if (!tnBackfillJob().wanted) settingSet("tnBackfillJob", JSON.stringify({ wanted: true, relistOnly: true, redoDays: 30, limit: 0, since: Date.now() }));
+  console.log(`[tn backfill] ${ids.length} accounts have a report list that may stop at the state's first page of 50; they will be listed again in full`);
+}
+const tnRelistEntities = (ids) => {
+  const db = rawDb(), get = db.prepare("SELECT MAX(name) name, MAX(kind) kind FROM tn_entity WHERE tn_id = ?"), rank = new Map(tnBackfillList().map((e, i) => [String(e.id), i]));
+  return ids.map((id) => { const r = get.get(id) || {}; return { id, name: r.name || "", kind: r.kind || "pac" }; })
+    .sort((a, b) => (rank.get(a.id) ?? 1e9) - (rank.get(b.id) ?? 1e9)); // candidates, politicians' PACs and parties first
+};
+async function runTnBackfill({ kinds = null, redoDays = 30, limit = 0, resumed = false, tries = 0, relistOnly = false } = {}) {
   if (tnBackfill.running) return { error: "Already running." };
   const done = tnBackfillDone(), cutoff = Date.now() - redoDays * 86_400_000, strikes = tnBackfillStrikes();
-  let list = tnBackfillList(kinds).filter((e) => !(done[e.id] > cutoff));
+  let list = relistOnly ? [] : tnBackfillList(kinds).filter((e) => !(done[e.id] > cutoff));
+  const todo = new Set(tnRelistTodo());
+  if (todo.size) { const have = new Set(list.map((e) => String(e.id))); list = [...tnRelistEntities([...todo]).filter((e) => !have.has(e.id)), ...list]; }
   // accounts that failed before go to the back, so a few that never work cannot hold up the rest
   const failed = tnBackfillFailed();
   list.sort((a, b) => (failed[a.id] || 0) - (failed[b.id] || 0));
   if (limit > 0) list = list.slice(0, limit);
   Object.assign(tnBackfill, { running: true, stop: false, done: 0, total: list.length, current: null, startedAt: Date.now(), errors: [], reports: 0, rows: 0, resumed });
-  const job = { wanted: true, kinds, redoDays, limit, since: Date.now() };
+  const job = { wanted: true, kinds, redoDays, limit, relistOnly, since: Date.now() };
   let bad = 0, siteDown = false, okCount = 0;
   // "No report table" means the account has nothing on file — or that the site is serving something
   // else to everyone. One account cannot tell which; the next one that reads properly settles it.
@@ -4777,19 +4802,23 @@ async function runTnBackfill({ kinds = null, redoDays = 30, limit = 0, resumed =
     for (const e of list) {
       if (tnBackfill.stop) break;
       if (strikes[e.id] >= 2) { tnBackfill.errors.push(`${e.name}: set aside — the server stopped twice while reading this account`); tnBackfill.done++; continue; }
-      tnBackfill.current = e.name;
-      settingSet("tnBackfillJob", JSON.stringify({ ...job, at: e.id, atName: e.name }));
+      const label = e.name || `account ${e.id}`, again = todo.has(String(e.id)); // again: ask the state for the list, whatever is stored
+      tnBackfill.current = label;
+      settingSet("tnBackfillJob", JSON.stringify({ ...job, at: e.id, atName: label }));
       try {
-        const led = await tnLedgerData(e.id, e.name, false, 400);
+        const led = await tnLedgerData(e.id, e.name, again, 400);
         if (/no report table found/i.test(led.note || "") && !(led.contribs || []).length) { bad++; emptyRun.push(e.id); }
-        else if (led.partial || led.note) { bad++; failed[e.id] = (failed[e.id] || 0) + 1; tnBackfill.errors.push(`${e.name}: ${led.note || "not every filed report could be read"}`); }
-        else {
+        else if (led.partial || led.note || (again && led.listStale)) {
+          bad++; failed[e.id] = (failed[e.id] || 0) + 1;
+          tnBackfill.errors.push(`${label}: ${led.note || (led.listStale ? "the state site did not send the list of reports" : "not every filed report could be read")}`);
+        } else {
           bad = 0; okCount++; done[e.id] = Date.now(); delete failed[e.id];
           for (const id of emptyRun) done[id] = Date.now(); // the site is answering properly: those accounts really are empty
           emptyRun = [];
           tnBackfill.reports += led.reportsRead || 0; tnBackfill.rows += (led.contribs || []).length;
+          if (again) { todo.delete(String(e.id)); settingSet("tnRelistTodo", JSON.stringify([...todo])); }
         }
-      } catch (err) { bad++; failed[e.id] = (failed[e.id] || 0) + 1; tnBackfill.errors.push(`${e.name}: ${err.message}`); }
+      } catch (err) { bad++; failed[e.id] = (failed[e.id] || 0) + 1; tnBackfill.errors.push(`${label}: ${err.message}`); }
       if (tnBackfill.errors.length > 30) tnBackfill.errors.shift();
       tnBackfill.done++;
       if (tnBackfill.done % 10 === 0) save();
@@ -4804,8 +4833,10 @@ async function runTnBackfill({ kinds = null, redoDays = 30, limit = 0, resumed =
     settingSet("tnBackfillLast", JSON.stringify({ at: Date.now(), done: tnBackfill.done, total: tnBackfill.total, reports: tnBackfill.reports, rows: tnBackfill.rows,
       stopped: tnBackfill.stop, seconds: Math.round((Date.now() - tnBackfill.startedAt) / 1000), errors: tnBackfill.errors.slice(-5) }));
     tnBackfill.running = false; tnBackfill.current = null;
-    // the state site being down is not a reason to give up on a load someone asked for
-    settingSet("tnBackfillJob", JSON.stringify(siteDown && !tnBackfill.stop && tries < 12 ? { ...job, retryAt: Date.now() + 3_600_000, tries: tries + 1 } : { wanted: false }));
+    // the state site being down is not a reason to give up on a load someone asked for; nor is an
+    // account whose full list did not come this time (a run with a limit is a trial, and ends)
+    const more = siteDown || (todo.size > 0 && !limit);
+    settingSet("tnBackfillJob", JSON.stringify(more && !tnBackfill.stop && tries < 12 ? { ...job, retryAt: Date.now() + 3_600_000, tries: tries + 1 } : { wanted: false }));
   }
   return { ok: true };
 }
@@ -4820,7 +4851,7 @@ function tnBackfillResume(boot) {
     settingSet("tnBackfillStrikes", JSON.stringify(strikes));
     console.warn(`[tn backfill] the server stopped while reading ${job.atName || job.at} (${strikes[job.at]} time${strikes[job.at] === 1 ? "" : "s"}); resuming the load`);
   } else console.log(`[tn backfill] resuming the load ${boot ? "after a restart" : "after the state site failed earlier"}`);
-  runTnBackfill({ kinds: job.kinds || null, redoDays: job.redoDays ?? 30, limit: job.limit || 0, resumed: true, tries: job.retryAt ? job.tries || 0 : 0 }).catch((e) => console.warn("[tn backfill]", e.message));
+  runTnBackfill({ kinds: job.kinds || null, redoDays: job.redoDays ?? 30, limit: job.limit || 0, relistOnly: !!job.relistOnly, resumed: true, tries: job.retryAt ? job.tries || 0 : 0 }).catch((e) => console.warn("[tn backfill]", e.message));
 }
 // The parent process (server/run.js) writes one line to data/exits.log each time this server ends
 // without being asked to. Say so in the alert feed, once per event, with what was running.
@@ -4836,6 +4867,7 @@ try {
   }
 } catch { /* no exits.log: the server has never ended unexpectedly */ }
 if (!REHEARSAL) {
+  try { tnRelistArm(); } catch (e) { console.warn("[tn backfill] could not look for report lists cut short:", e.message); }
   setTimeout(() => tnBackfillResume(true), 45_000).unref();
   setInterval(() => tnBackfillResume(false), 600_000).unref();
 }
@@ -4846,14 +4878,15 @@ app.get("/api/tn/backfill", (_req, res) => {
   res.json({ running: tnBackfill.running, done: tnBackfill.done, total: tnBackfill.total, current: tnBackfill.current, startedAt: tnBackfill.startedAt,
     reports: tnBackfill.reports, rows: tnBackfill.rows, errors: tnBackfill.errors.slice(-5), last: tnBackfillLast(), retryAt: (!tnBackfill.running && tnBackfillJob().retryAt) || null,
     accounts: list.length, loaded: list.filter((e) => done[e.id]).length, cycle: currentCycle(), ledger: tnLedgerCoverageMemo(),
-    resumed: !!tnBackfill.resumed, setAside: list.filter((e) => strikes[e.id] >= 2).map((e) => e.name) });
+    resumed: !!tnBackfill.resumed, setAside: list.filter((e) => strikes[e.id] >= 2).map((e) => e.name),
+    relist: tnRelistTodo().length }); // accounts whose list stopped at the state's first page and has not been read in full yet
 });
 app.post("/api/tn/backfill/start", (req, res) => {
   if (tnBackfill.running) return res.json({ running: true });
   if (!tnBackfillList().length) return res.status(400).json({ error: { message: "The directory is empty — run “Sync current cycles” first." } });
   const kinds = (Array.isArray(req.body?.kinds) ? req.body.kinds : []).filter((k) => k === "candidate" || k === "pac");
   settingSet("tnBackfillStrikes", "{}"); // started by hand: accounts set aside after two crashes get another try
-  runTnBackfill({ kinds, limit: Math.max(0, Number(req.body?.limit) || 0), redoDays: Math.max(0, Math.min(365, Number(req.body?.redoDays ?? 30))) })
+  runTnBackfill({ kinds, limit: Math.max(0, Number(req.body?.limit) || 0), redoDays: Math.max(0, Math.min(365, Number(req.body?.redoDays ?? 30))), relistOnly: req.body?.relistOnly === true })
     .catch((e) => console.warn("[tn backfill]", e.message));
   res.json({ started: true });
 });
@@ -4892,12 +4925,16 @@ async function runTnAuto(trigger = "manual") {
       if (fresh.length > 12) alerts.push({ kind: "tn", subject: "Tennessee registry", ref: `tn-new-more:${startedAt}`, detail: `${fresh.length - 12} more new registrations — see Tennessee → Candidates and PACs` });
     }
     let checked = 0;
+    const cutShort = new Set(tnRelistTodo());
     for (const w of tnWatchList().slice(0, 40)) {
       const known = new Set((tnReportListGet(String(w.tnId))?.reports || []).map((r) => String(r.report_id)));
       let list;
       try { list = await cachedListReports(w.tnId, w.name, true); } catch (e) { notes.push(`${w.name}: ${e.message}`); continue; }
       checked++;
       if (!known.size) continue; // nothing stored to compare against yet
+      // the stored list stopped at the state's first page: what looks new is years old, and the load is fetching it
+      if (cutShort.has(String(w.tnId))) continue;
+      if (list.note || list.stale) continue; // a list cut short or not sent says nothing about what is new
       for (const r of (list.rows || []).filter((x) => x.reportId && !known.has(String(x.reportId))).slice(0, 4)) {
         let detail = null;
         try { detail = await cachedReportDetail(r.reportId, w.tnId); } catch { /* alert without totals */ }
