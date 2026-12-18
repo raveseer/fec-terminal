@@ -421,10 +421,9 @@ export function registerLocal(app) {
     return { vision: process.env.LOCAL_OCR_MODEL || "gemma4:26b-a4b", verify: process.env.LOCAL_OCR_VERIFY_MODEL || "qwen3.8:27b", text: process.env.LOCAL_TEXT_MODEL || "gemma4:26b-a4b", ...saved };
   };
   // When another program shares the Ollama server, its model reads everything here (sharedmodel.js),
-  // and the reader's own choices wait unused. The same model reading a page twice is not a second
-  // reading, so there is none: a row on a scanned page then needs Tesseract or the form's own totals
-  // to agree before it is counted, and more rows go to the review queue.
-  const models = () => { const m = shared.current(); return m ? { vision: m, verify: "", text: m, shared: true } : ownModels(); };
+  // and the reader's own choices wait unused. There is then no second model, so a scanned page gets
+  // its second reading from the same model looking at a sharper picture (`again`, see localread.js).
+  const models = () => { const m = shared.current(); return m ? { vision: m, verify: "", text: m, shared: true, again: true } : ownModels(); };
   const askOptsFor = async (m) => (m.shared ? { shared: true, numCtx: await shared.numCtx(m.vision) } : {});
   // models this app itself asked for before a switch: still in memory for a while, and nobody else's
   const ownNames = () => [...new Set([...Object.values(ownModels()), settingGet("ollama_model"), settingGet("agent_model"), process.env.OLLAMA_MODEL, process.env.OLLAMA_TOOL_MODEL].filter((x) => typeof x === "string" && x))];

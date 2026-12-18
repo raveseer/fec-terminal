@@ -83,7 +83,8 @@ function ReaderModels({ r, reload, onErr }) {
 const FLAG_TEXT = {
   amount_not_in_text: "amount not found in the page text", name_not_in_text: "name not found in the page text",
   amount_single_reader: "amount read by one reader only", name_single_reader: "name read by one reader only",
-  amount_not_confirmed: "second reader did not confirm the amount", name_not_confirmed: "second reader did not confirm the name",
+  amount_not_confirmed: "second reading did not confirm the amount", name_not_confirmed: "second reading did not confirm the name",
+  date_not_confirmed: "second reading did not confirm the date",
   page_total_mismatch: "rows do not add up to the page total", no_page_total_to_check: "no page total to check against",
   no_date: "no date", date_outside_period: "date is outside the reporting period", not_in_portal_data: "not in the county's structured data",
   repeated_in_amended_report: "the same entry is in a later amended report, so this copy is not counted", loan_listed_in_earlier_report: "the same loan is listed on an earlier report, so this copy is not counted",
@@ -91,7 +92,8 @@ const FLAG_TEXT = {
   more_than_report_total: "with these rows the report would come to more than the total it states",
   document_total_mismatch: "report's itemized total does not match", entered_by_hand: "entered by hand",
 };
-const flagText = (f) => (f.startsWith("readers_disagree_on_name:") ? `second reader read the name as “${f.split(":").slice(1).join(":")}”` : FLAG_TEXT[f] || f.replace(/_/g, " "));
+const flagText = (f) => (f.startsWith("readers_disagree_on_name:") ? `second reading has the name as “${f.split(":").slice(1).join(":")}”`
+  : f.startsWith("readers_disagree_on_date:") ? `second reading has the date as ${f.split(":")[1]}` : FLAG_TEXT[f] || f.replace(/_/g, " "));
 const SRC = { portal: ["filed online", "var(--olive)"], "pdf-text": ["from PDF text", "var(--muted)"], ocr: ["OCR", "var(--warn)"], manual: ["entered by hand", "var(--brass)"] };
 // counted on two matching readings although the page prints no total to check against
 const NoTotalPill = ({ n }) => <span className="tx-pill" style={{ borderColor: "var(--warn)", color: "var(--warn)" }} title="Two readings agree on the name and the amount, but the page has no printed total to check them against.">{n > 1 ? `${n} without a page total` : "no page total"}</span>;
@@ -565,7 +567,7 @@ export default function Local({ seed }) {
                   </>}
                 </div>
                 <div className="tx-note">
-                  Reports that exist only as a PDF (paper filings, and online filings the county’s search does not itemize) come first, newest first. A scanned page takes from a quarter of a minute to a minute on this machine: it is read by <b>{r.models.vision}</b>, {r.models.shared ? <>with no second reading by another model (one model is shared with another program, and two do not fit in memory)</> : <>read again by <b>{r.models.verify || "no second model"}</b></>}, and printed text is cross-checked with Tesseract{r.tools.tesseract ? "" : " (not installed)"}.{r.models.shared ? " Rows that only one reading supports wait in the review queue." : ""}
+                  Reports that exist only as a PDF (paper filings, and online filings the county’s search does not itemize) come first, newest first. A scanned page takes from a quarter of a minute to a minute on this machine: it is read by <b>{r.models.vision}</b>, {r.models.shared ? <>then read again by the same model from a sharper picture (one model is shared with another program, and two do not fit in memory)</> : <>read again by <b>{r.models.verify || "no second model"}</b></>}, and printed text is cross-checked with Tesseract{r.tools.tesseract ? "" : " (not installed)"}. A row on a scanned page is counted only when the second reading agrees on its amount, name and date, or when Tesseract finds the amount and name in the printed text; the rest wait in the review queue.
                   Pages with a text layer take seconds ({r.models.text}). A batch started here stops if the app is restarted; background reading (below) resumes by itself.
                   {r.last && !r.running && <> Last run: {r.last.done} of {r.last.total} in {Math.round(r.last.seconds / 60)} min{r.last.stopped ? " (stopped)" : ""}.</>}
                 </div>

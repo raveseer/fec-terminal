@@ -25,6 +25,12 @@ const run = promisify(execFile);
 const OLLAMA_URL = (process.env.OLLAMA_URL || "http://host.docker.internal:11434").replace(/\/$/, "");
 const READ_TIMEOUT = Number(process.env.LOCAL_OCR_TIMEOUT_MS || 600_000);
 const MAX_PAGES = Number(process.env.LOCAL_OCR_MAX_PAGES || 60);
+// When one model does all the reading, a scanned page gets its second reading from the same model
+// looking at a sharper picture. The same picture would not do: asked twice about one picture, a model
+// gives the same answer, mistakes included. Measured on 18 scanned reports in December 2026: one
+// reading counted 29% of the rows, two readings 78% (two different models: 77%), and no counted
+// amount was wrong. 0 turns the second reading off.
+const SHARP_DPI = Number(process.env.LOCAL_OCR_SHARP_DPI ?? 220);
 
 let tools = null;
 // Does this model actually load? The server can be up and list a model that it cannot run (in
@@ -177,7 +183,10 @@ export function holdOverReport(rows, totals) {
 
 // Decide each row's standing. `evidence` differs by page kind:
 //   text page:    { text }                      — the exact text layer
-//   scanned page: { text (tesseract), second }  — second = rows from the independent second reader (or null)
+//   scanned page: { text (tesseract), second }  — second = rows from the second reading (or null): another
+//                 model, or the same model looking at a sharper picture
+// The second reading has to agree on the date as well as the amount and the name. A date is the
+// easiest thing on these forms to misread ("11-7/25", "4/8/25"), and nothing else on the page checks it.
 export function checkRows(rows, { scanned, text = "", second = null, prior = null, pageTotal = null, periodStart = null, periodEnd = null }) {
   const pool = (second || []).map((r) => ({ ...r, used: false }));
   const sum = Math.round(rows.reduce((a, r) => a + r.amount, 0) * 100) / 100;
@@ -188,8 +197,15 @@ export function checkRows(rows, { scanned, text = "", second = null, prior = nul
     const flags = [];
     let amountOk = textHasAmount(text, r.amount), nameOk = textHasName(text, r.name);
     if (scanned) {
-      const hit = pool.find((p) => !p.used && near(p.amount, r.amount) && namesAgree(p.name, r.name)) || pool.find((p) => !p.used && near(p.amount, r.amount));
-      if (hit) { hit.used = true; amountOk = true; if (namesAgree(hit.name, r.name)) nameOk = true; else if (!nameOk) flags.push(`readers_disagree_on_name:${hit.name}`); }
+      // the same entry in the second reading: same amount, and of several that fit (a monthly bank
+      // fee, say) the one with the same name and date
+      const free = (p) => !p.used && near(p.amount, r.amount), sameDay = (p) => (p.date || "") === (r.date || "");
+      const hit = pool.find((p) => free(p) && namesAgree(p.name, r.name) && sameDay(p)) || pool.find((p) => free(p) && namesAgree(p.name, r.name)) || pool.find((p) => free(p) && sameDay(p)) || pool.find(free);
+      if (hit) {
+        hit.used = true; amountOk = true;
+        if (namesAgree(hit.name, r.name)) nameOk = true; else if (!nameOk) flags.push(`readers_disagree_on_name:${hit.name}`);
+        if (r.date && !sameDay(hit)) flags.push(hit.date ? `readers_disagree_on_date:${hit.date}` : "date_not_confirmed");
+      }
       if (!amountOk) flags.push(second ? "amount_not_confirmed" : "amount_single_reader");
       if (!nameOk && !flags.some((f) => f.startsWith("readers_disagree"))) flags.push(second ? "name_not_confirmed" : "name_single_reader");
     } else {
@@ -388,14 +404,19 @@ export async function readDocument(file, { models, isStopped = () => false, askO
     if (isStopped()) return { stopped: true };
     try { w.parsed = await ask(models.text, TEXT_PROMPT(w.text), null, askOpts); } catch (e) { lost(e, w); flags.push(`page ${w.i + 1}: ${e.message}`); }
   }
-  if (models.verify && models.verify !== models.vision) {
+  // Who reads a scanned page the second time: another model looking at the same picture, or (when one
+  // model does everything) the same model looking at a sharper one.
+  const again = models.verify && models.verify !== models.vision ? { model: models.verify } : models.again && SHARP_DPI > 150 ? { model: models.vision, dpi: SHARP_DPI } : null;
+  if (again) {
     // The second reading is only ever compared against rows the first reader found, or against a
     // summary page's figures. A scanned page the first reader found empty (most are: unused schedule
     // pages) was being read a second time and the answer thrown away — about a fifth of all model time.
     for (const w of work.filter((x) => x.scanned && x.parsed && x.type !== "other" && (x.type === "summary" || cleanRows(x.parsed.rows, x.type, x.i + 1).length > 0))) {
       if (isStopped()) return { stopped: true };
-      try { const b = await ask(models.verify, IMAGE_PROMPT, w.png, askOpts); w.second = { rows: cleanRows(b?.rows, w.type, w.i + 1), summary: b?.summary || null }; }
-      catch (e) { lost(e, w); flags.push(`page ${w.i + 1}: second reader failed (${e.message})`); }
+      try {
+        const b = await ask(again.model, IMAGE_PROMPT, again.dpi ? await renderPage(file, w.i + 1, again.dpi) : w.png, askOpts);
+        w.second = { rows: cleanRows(b?.rows, w.type, w.i + 1), summary: b?.summary || null };
+      } catch (e) { lost(e, w); flags.push(`page ${w.i + 1}: second ${again.dpi ? "reading" : "reader"} failed (${e.message})`); }
     }
   }
 

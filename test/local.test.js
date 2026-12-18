@@ -46,15 +46,15 @@ test("text page: a row the model invented is held for review", () => {
 
 test("scanned page: only two agreeing readers plus a matching total pass", () => {
   const a = [{ kind: "contribution", name: "JONES, MARY", amount: 500, date: "2022-03-01" }, { kind: "contribution", name: "ACME PAVING", amount: 1000, date: "2022-03-02" }];
-  const agree = checkRows(a, { scanned: true, text: "", second: [{ name: "Mary Jones", amount: 500 }, { name: "ACME PAVING", amount: 1000 }], pageTotal: 1500 });
+  const agree = checkRows(a, { scanned: true, text: "", second: [{ name: "Mary Jones", amount: 500, date: "2022-03-01" }, { name: "ACME PAVING", amount: 1000, date: "2022-03-02" }], pageTotal: 1500 });
   assert.deepEqual(agree.rows.map((r) => r.review), ["ok", "ok"]);
-  const noTotal = checkRows(a, { scanned: true, text: "", second: [{ name: "Mary Jones", amount: 500 }, { name: "ACME PAVING", amount: 1000 }], pageTotal: null });
+  const noTotal = checkRows(a, { scanned: true, text: "", second: [{ name: "Mary Jones", amount: 500, date: "2022-03-01" }, { name: "ACME PAVING", amount: 1000, date: "2022-03-02" }], pageTotal: null });
   assert.ok(noTotal.rows.every((r) => r.review === "ok" && r.flags.includes(NO_TOTAL)), "no running total on the page: two agreeing readings are enough, and the row says so");
-  const noTotalAlone = checkRows(a, { scanned: true, text: "", second: [{ name: "Mary Jones", amount: 500 }], pageTotal: null });
+  const noTotalAlone = checkRows(a, { scanned: true, text: "", second: [{ name: "Mary Jones", amount: 500, date: "2022-03-01" }], pageTotal: null });
   assert.deepEqual(noTotalAlone.rows.map((r) => r.review), ["ok", "pending"], "a row only one reader saw still waits for a person");
-  const noDate = checkRows([{ ...a[0], date: null }], { scanned: true, text: "", second: [{ name: "Mary Jones", amount: 500 }], pageTotal: null });
+  const noDate = checkRows([{ ...a[0], date: null }], { scanned: true, text: "", second: [{ name: "Mary Jones", amount: 500, date: "2022-03-01" }], pageTotal: null });
   assert.equal(noDate.rows[0].review, "pending", "any other doubt still holds it");
-  const differ = checkRows(a, { scanned: true, text: "", second: [{ name: "Mary Jones", amount: 800 }, { name: "ACME PAVING", amount: 1000 }, { name: "EXTRA ROW", amount: 75 }], pageTotal: 1500 });
+  const differ = checkRows(a, { scanned: true, text: "", second: [{ name: "Mary Jones", amount: 800, date: "2022-03-01" }, { name: "ACME PAVING", amount: 1000, date: "2022-03-02" }, { name: "EXTRA ROW", amount: 75 }], pageTotal: 1500 });
   assert.equal(differ.rows[0].review, "pending");
   assert.ok(differ.rows[0].flags.includes("amount_not_confirmed"));
   assert.equal(differ.missed.length, 2, "rows only the second reader saw are reported");
@@ -62,6 +62,27 @@ test("scanned page: only two agreeing readers plus a matching total pass", () =>
   assert.ok(single.rows.every((r) => r.review === "pending" && r.flags.includes("amount_single_reader")));
   const carried = checkRows(a, { scanned: true, text: "ACME PAVING 1,000.00 Mary Jones 500.00", second: null, prior: 2000, pageTotal: 3500 });
   assert.deepEqual(carried.rows.map((r) => r.review), ["ok", "ok"], "typed scan confirmed by Tesseract, total carried from the page before");
+});
+
+test("scanned page: the second reading has to agree on the date too", () => {
+  const fee = (date) => ({ kind: "expenditure", name: "County Bank", amount: 7, date });
+  // two entries alike but for the date, listed the other way round by the second reading: each finds its own
+  const swapped = checkRows([fee("2024-04-30"), fee("2024-05-31")], { scanned: true, text: "", second: [fee("2024-05-31"), fee("2024-04-30")], pageTotal: 14 });
+  assert.deepEqual(swapped.rows.map((r) => r.review), ["ok", "ok"]);
+  // "11-7/25" read as 7 November by one reading and 11 July by the other
+  const differ = checkRows([{ kind: "contribution", name: "RIVERS, DANA", amount: 250, date: "2025-07-11" }], { scanned: true, text: "", second: [{ name: "Dana Rivers", amount: 250, date: "2025-11-07" }], pageTotal: 250 });
+  assert.equal(differ.rows[0].review, "pending");
+  assert.deepEqual(differ.rows[0].flags, ["readers_disagree_on_date:2025-11-07"]);
+  const unread = checkRows([fee("2024-04-30")], { scanned: true, text: "", second: [{ name: "County Bank", amount: 7, date: null }], pageTotal: 7 });
+  assert.equal(unread.rows[0].review, "pending");
+  assert.deepEqual(unread.rows[0].flags, ["date_not_confirmed"]);
+  // one date wrong among two alike: the right one is counted, the other waits
+  const one = checkRows([fee("2024-04-30"), fee("2024-07-30")], { scanned: true, text: "", second: [fee("2024-04-30"), fee("2024-05-31")], pageTotal: 14 });
+  assert.deepEqual(one.rows.map((r) => r.review), ["ok", "pending"]);
+  assert.ok(one.rows[1].flags.includes("readers_disagree_on_date:2024-05-31"));
+  // a typed page that Tesseract confirms and nobody read twice is judged as before
+  const typed = checkRows([fee("2024-04-30")], { scanned: true, text: "County Bank 7.00", second: null, pageTotal: 7 });
+  assert.equal(typed.rows[0].review, "ok");
 });
 
 test("summary arithmetic and page classification", () => {
