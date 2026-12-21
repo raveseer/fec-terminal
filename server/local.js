@@ -91,6 +91,14 @@ export function queueDates(waiting, perDay, now = Date.now()) {
   return out;
 }
 
+// Which counties are due for their weekly look at the portal. Each is judged by its own last sync.
+// The check used to ask whether ANY sync had run in seven days, and the daily check of the home
+// counties is one, so it never came due and every other county went unchecked. A county that could
+// not be reached is tried again a day later, not every time this is asked.
+export function dueForSync(list, now = Date.now(), tried = new Map(), { every = 7 * DAY, retry = DAY } = {}) {
+  return list.filter((s) => s.customer_id && now - (s.synced_at || 0) > every && now - (tried.get(s.sub) || 0) > retry).map((s) => s.sub);
+}
+
 export function registerLocal(app) {
   const fail = (res, code, message) => res.status(code).json({ error: { message } });
   const db = rawDb();
@@ -1066,11 +1074,22 @@ export function registerLocal(app) {
     res.json({ rows, total: t.n, amount: t.amount });
   });
 
-  // weekly re-sync so the section is never stale when opened
-  if (!REHEARSAL) setInterval(() => {
-    if (state.running) return; // not held up by the reader: each writes in its own synchronous transaction
-    if (Date.now() - Number(settingGet("localSyncAt") || 0) > 7 * DAY && Number(settingGet("localSyncAt") || 0) > 0) sync().catch((e) => console.warn("[local sync]", e.message));
-  }, 6 * 3_600_000).unref();
+  // Weekly re-sync, county by county, so new filings come in without anyone pressing a button. Asked a
+  // few minutes after every start as well as every six hours: an app that is restarted often would
+  // otherwise never reach the six-hour mark.
+  const syncTried = new Map();
+  const syncDue = () => {
+    try {
+      if (state.running || !(Number(settingGet("localSyncAt") || 0) > 0)) return; // not held up by the reader (each writes in its own transaction); never before the section was first opened
+      const subs = dueForSync(sources(), Date.now(), syncTried);
+      if (!subs.length) return;
+      for (const sub of subs) syncTried.set(sub, Date.now());
+      console.log(`[local sync] ${subs.length} ${subs.length === 1 ? "county is" : "counties are"} due for the weekly check`);
+      sync({ subs }).catch((e) => console.warn("[local sync]", e.message));
+    } catch (e) { console.warn("[local sync]", e.message); }
+  };
+  if (!REHEARSAL) setTimeout(syncDue, Number(process.env.LOCAL_SYNC_CHECK_MS || 180_000)).unref();
+  if (!REHEARSAL) setInterval(syncDue, 6 * 3_600_000).unref();
 
   // used by the Tennessee auto-check: re-sync the home counties and describe what is new
   async function checkHome(giftThreshold = 5000) {

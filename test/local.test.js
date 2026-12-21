@@ -9,7 +9,7 @@ import { textHasAmount, textHasName, namesAgree, checkRows, checkTotals, repairT
 // tnstate.js opens the database when it loads: give it a throwaway folder first.
 process.env.DATA_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "fec-test-"));
 const { parseBillVotes } = await import("../server/tnstate.js");
-const { queueDates, registerLocal } = await import("../server/local.js");
+const { queueDates, registerLocal, dueForSync } = await import("../server/local.js");
 const { rawDb, settingSet } = await import("../server/db.js");
 
 test("amount confirmation is literal and does not accept a near miss", () => {
@@ -212,4 +212,21 @@ test("following a candidate or a race changes the reading order and the filer li
   assert.equal(local.repairStored().confirmed, 0, "a second run finds nothing left to do");
   const f3 = await call("get /api/tn/local/filer/:id", { params: { id: "F3" } });
   assert.deepEqual([f3.totals.raised, f3.totals.noTotal, f3.totals.noTotalAmt], [200, 1, 200]);
+});
+
+test("the weekly portal check judges each county by its own last sync", () => {
+  const DAY = 86_400_000, now = 100 * DAY;
+  const list = [
+    { sub: "home", customer_id: 1, synced_at: now - 0.7 * DAY }, // the daily check was here yesterday
+    { sub: "far", customer_id: 2, synced_at: now - 9.5 * DAY },
+    { sub: "edge", customer_id: 3, synced_at: now - 6.9 * DAY },
+    { sub: "never", customer_id: 4, synced_at: null },
+    { sub: "uploads", customer_id: null, synced_at: now - 30 * DAY }, // files put in by hand: no portal to ask
+  ];
+  assert.deepEqual(dueForSync(list, now), ["far", "never"], "yesterday's sync of one county says nothing about the others");
+  const tried = new Map([["far", now - 2 * 3_600_000]]);
+  assert.deepEqual(dueForSync(list, now, tried), ["never"], "a county that could not be reached two hours ago waits a day");
+  tried.set("far", now - 1.1 * DAY);
+  assert.deepEqual(dueForSync(list, now, tried), ["far", "never"]);
+  assert.deepEqual(dueForSync(list.slice(0, 1), now), [], "nothing due: nothing asked");
 });
