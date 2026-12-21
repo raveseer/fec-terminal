@@ -40,6 +40,9 @@ function AutoReader({ r, p, reload, onErr }) {
           : " Off: reports are only read when you start a batch above."}
         {r.note || r.last?.note ? <> {r.note || r.last.note}</> : null}
       </div>
+      {r.asked?.total > 0 && <div className="tx-note">
+        Asked for by hand: <b>{fmtNum(r.asked.done)} of {fmtNum(r.asked.total)}</b> read{r.asked.failed ? <>, {fmtNum(r.asked.failed)} could not be read</> : null}{r.asked.waiting ? <>, {fmtNum(r.asked.waiting)} waiting. They go ahead of everything else, and the list is kept through a restart.</> : "."}
+      </div>}
       {r.modelDown && <div className="tx-note warn">The reader is waiting on Ollama: {r.modelDown.model ? <><b>{r.modelDown.model}</b> does not load</> : "the model did not answer"} ({r.modelDown.error}). It checks again every 30 minutes, or at once when you change a setting here.</div>}
     </div>
   );
@@ -390,7 +393,7 @@ export default function Local({ seed }) {
       const res = await fetch(`/api/tn/local/upload?${new URLSearchParams(up)}`, { method: "POST", headers: { "content-type": "application/pdf" }, body: file });
       const d = await res.json();
       if (!res.ok) throw new Error(d?.error?.message || "Upload failed.");
-      setUpMsg(d.duplicate ? "That file was already uploaded." : d.reading ? "Uploaded. The reader has started on it." : "Uploaded. The reader is busy; open the report and press “Read this report” when it is free.");
+      setUpMsg(d.duplicate ? "That file was already uploaded." : d.reading ? "Uploaded. The reader takes it next." : "Uploaded. The reader is busy; open the report and press “Read this report” when it is free.");
       fileRef.current.value = ""; await loadSrc(); setTick((n) => n + 1); setDocId(d.docId);
     } catch (x) { setUpMsg(x.message); }
   };

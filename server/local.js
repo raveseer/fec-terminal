@@ -21,6 +21,7 @@ import { rawDb, settingGet, settingSet, alertAdd } from "./db.js";
 import { TN_COUNTIES } from "./tnx.js";
 import { readDocument, renderPage, toolsAvailable, ollamaUp, inReadingHours, modelLoads, installedModels, holdOverReport, NO_TOTAL } from "./localread.js";
 import { shared } from "./sharedmodel.js";
+import { createAsked } from "./asked.js";
 
 const API = "https://ecf-api.easyvoteapp.com";
 const UA = "fec-terminal/4.2 (personal campaign-finance research)";
@@ -427,7 +428,10 @@ export function registerLocal(app) {
   const askOptsFor = async (m) => (m.shared ? { shared: true, numCtx: await shared.numCtx(m.vision) } : {});
   // models this app itself asked for before a switch: still in memory for a while, and nobody else's
   const ownNames = () => [...new Set([...Object.values(ownModels()), settingGet("ollama_model"), settingGet("agent_model"), process.env.OLLAMA_MODEL, process.env.OLLAMA_TOOL_MODEL].filter((x) => typeof x === "string" && x))];
-  const reader = { running: false, stop: false, done: 0, total: 0, current: null, startedAt: null, errors: [], last: null, auto: false, note: null, priority: [], modelDown: null };
+  const reader = { running: false, stop: false, done: 0, total: 0, current: null, startedAt: null, errors: [], last: null, auto: false, note: null, modelDown: null };
+  // reports asked for by hand, ahead of the background queue; kept in the settings table (asked.js)
+  const asked = createAsked({ get: settingGet, set: settingSet });
+  const readerState = () => ({ ...reader, priority: asked.list(), asked: asked.status() });
   // Background reading (off until switched on under Local → Counties and reader). The reader used to
   // read one batch and stop, and nothing started it again — so after the first evening it sat idle
   // for weeks. With this on it keeps going until nothing is left, resumes after a restart, and can be
@@ -599,7 +603,8 @@ export function registerLocal(app) {
     let streak = []; // reports that failed one after another
     const one = async (doc) => {
       reader.current = { docId: doc.doc_id, name: doc.name, sub: doc.sub };
-      try { await readOne(doc); streak = []; }
+      let how = "read"; // or "stopped", "later" (the model did not answer: not the report's fault), "failed"
+      try { if (!(await readOne(doc))) how = "stopped"; streak = []; }
       catch (e) {
         reader.errors.push(`${doc.name || doc.doc_id}: ${e.message}`.slice(0, 200)); if (reader.errors.length > 30) reader.errors.shift();
         const model = /reading model did not answer/i.test(e.message); // the model's failure is not held against the report
@@ -607,8 +612,10 @@ export function registerLocal(app) {
         failCount.set(doc.doc_id, n);
         if (model && auto && n < 3) db.prepare("UPDATE local_doc SET extract_status = 'none', error = NULL WHERE doc_id = ? AND extract_status = 'failed'").run(doc.doc_id); // read later, twice at most
         streak.push({ id: doc.doc_id, model });
+        how = model && n < 3 ? "later" : "failed"; // a report the model fails on three times is given up on, as before
       }
       reader.done++;
+      return how;
     };
     // Three in a row is the machine (model unloaded, portal down, disk), not three bad reports: stop,
     // and put them back so they are read later instead of sitting in "failed".
@@ -649,24 +656,35 @@ export function registerLocal(app) {
         for (let left = Number(process.env.LOCAL_GIVE_WAY_MS || 60_000); left > 0 && !reader.stop; left -= 1000) await new Promise((r) => setTimeout(r, 1000));
       }
     };
-    // a report someone asked for by hand goes ahead of the background queue
-    const asked = async () => {
-      while (reader.priority.length && !reader.stop) {
-        const d = db.prepare("SELECT * FROM local_doc WHERE doc_id = ?").get(reader.priority.shift());
-        if (d) { reader.total++; await one(d); }
+    // A report someone asked for by hand goes ahead of the background queue. It leaves the stored
+    // list only when its reading has finished: one cut short by Stop or a restart is still first in
+    // line next time. false = three reports in a row failed, and the run should end.
+    const askedFirst = async () => {
+      for (let id, tried = new Set(); !reader.stop && (id = asked.next()) && !tried.has(id);) {
+        const d = db.prepare("SELECT * FROM local_doc WHERE doc_id = ?").get(id);
+        if (!d) { asked.finish(id, false); continue; }
+        if (auto && !(await giveWay())) break;
+        reader.total++;
+        const how = await one(d);
+        if (how === "stopped") break;
+        if (how === "later") { tried.add(id); asked.later(id); } // once more on a later pass, behind the others
+        else asked.finish(id, how === "read");
+        if (machineTrouble()) return false;
       }
+      return true;
     };
     try {
       if (!auto) {
-        const docs = pickDocs(opts);
+        const docs = opts.askedOnly ? [] : pickDocs(opts);
         reader.total = docs.length;
-        for (const doc of docs) { if (reader.stop) break; await one(doc); if (machineTrouble()) break; }
-        await asked();
+        let trouble = false;
+        for (const doc of docs) { if (reader.stop) break; await one(doc); if ((trouble = machineTrouble())) break; }
+        if (!trouble) await askedFirst();
       } else {
         if (!(await ollamaUp())) reader.note = "The model server (Ollama) is not answering; it tries again in ten minutes.";
         else if ((await giveWay()) && (await modelsReady())) for (;;) {
           if (reader.stop) break;
-          await asked();
+          if (!(await askedFirst())) break;
           if (!inReadingHours(autoCfg(), localHour())) { reader.note = "Outside the reading hours; it starts again by itself."; break; }
           if (!(await ollamaUp())) { reader.note = "The model server (Ollama) is not answering; it tries again in ten minutes."; break; }
           reader.repick = false;
@@ -676,7 +694,7 @@ export function registerLocal(app) {
           let halt = false;
           for (const doc of docs) {
             if (reader.stop || reader.repick) break; // repick: someone was followed or unfollowed, so the order has changed
-            await asked();
+            if (!(await askedFirst())) { halt = true; break; }
             if (!(await giveWay())) break;
             await one(doc);
             if (machineTrouble() || !inReadingHours(autoCfg(), localHour())) { halt = true; break; }
@@ -695,12 +713,20 @@ export function registerLocal(app) {
     if (!cfg.enabled || reader.running || !toolsAvailable().pdftotext || !inReadingHours(cfg, localHour())) return false;
     if (reader.modelDown && Date.now() - reader.modelDown.at < 30 * 60_000) return false; // a model that does not load is re-checked every half hour, not every ten minutes
     const opts = autoOpts(cfg);
-    if (!waitingCount(opts) && !reader.priority.length) return false;
+    if (!waitingCount(opts) && !asked.length) return false;
     runReader(opts).catch((e) => console.warn("[local read]", e.message));
     return true;
   }
-  if (!REHEARSAL) setTimeout(() => { try { kickReader(); } catch (e) { console.warn("[local read]", e.message); } }, 90_000).unref();
-  if (!REHEARSAL) setInterval(() => { try { kickReader(); } catch (e) { console.warn("[local read]", e.message); } }, 600_000).unref();
+  // Reports asked for by hand are read whether or not background reading is switched on. With it on,
+  // they wait for the background run (its hours, its model check); with it off, they get a run of their own.
+  function readAsked() {
+    if (reader.running || kickReader()) return true;
+    if (autoCfg().enabled || !asked.length || !toolsAvailable().pdftotext) return false;
+    runReader({ askedOnly: true }).catch((e) => console.warn("[local read]", e.message));
+    return true;
+  }
+  if (!REHEARSAL) setTimeout(() => { try { readAsked(); } catch (e) { console.warn("[local read]", e.message); } }, 90_000).unref();
+  if (!REHEARSAL) setInterval(() => { try { readAsked(); } catch (e) { console.warn("[local read]", e.message); } }, 600_000).unref();
 
   // =====================================================================================
   //  Routes
@@ -715,7 +741,7 @@ export function registerLocal(app) {
         reports: read[s.sub]?.reports || 0, paper: read[s.sub]?.paper || 0, read: read[s.sub]?.done || 0, failed: read[s.sub]?.failed || 0, pending: pending[s.sub] || 0, reviewDocs: pendingDocs[s.sub] || 0,
         url: s.customer_id ? `https://${s.sub}.easyvotecampaignfinance.com/home/publicfilings` : null, uploads: !s.customer_id })),
       sync: { running: state.running, done: state.done, total: state.total, current: state.current, errors: state.errors.slice(0, 5), at: Number(settingGet("localSyncAt") || 0) || null },
-      reader: { ...reader, tools: toolsAvailable(), models: models(), autoCfg: autoCfg(), hourNow: localHour(), inHours: inReadingHours(autoCfg(), localHour()), waitingAuto: waitingCount(autoOpts()) },
+      reader: { ...readerState(), tools: toolsAvailable(), models: models(), autoCfg: autoCfg(), hourNow: localHour(), inHours: inReadingHours(autoCfg(), localHour()), waitingAuto: waitingCount(autoOpts()) },
       home: homeSubs(), progress: progress(),
     });
   });
@@ -854,17 +880,17 @@ export function registerLocal(app) {
   app.post("/api/tn/local/doc/:id/read", (req, res) => {
     const id = up(req.params.id);
     if (!db.prepare("SELECT 1 FROM local_doc WHERE doc_id = ?").get(id)) return fail(res, 404, "No such document.");
-    if (reader.running) {
-      if (!reader.auto) return res.json({ running: true, message: "The reader is busy — this document was not queued." });
-      if (!reader.priority.includes(id)) reader.priority.push(id);
-      return res.json({ started: true, queued: true, message: "Queued next: the background reader takes it as soon as the current report is finished." });
-    }
-    runReader({ docIds: [id] }).catch((e) => console.warn("[local read]", e.message));
-    res.json({ started: true });
+    // Always put on the stored list first: whatever happens next (a busy reader, a restart), it is not lost.
+    asked.add(id);
+    if (reader.running) return res.json({ started: true, queued: true, asked: asked.status(), message: "Queued next: the reader takes it as soon as the report in hand is finished." });
+    // nothing is running: with background reading on, that run takes it (now, if it may start; an asked
+    // report does not wait for the reading hours); otherwise it gets a run of its own
+    if (!kickReader()) runReader({ askedOnly: true }).catch((e) => console.warn("[local read]", e.message));
+    res.json({ started: true, asked: asked.status() });
   });
 
   // ---- reader queue ----
-  app.get("/api/tn/local/reader", (_req, res) => res.json({ ...reader, tools: toolsAvailable(), models: models(), autoCfg: autoCfg(), hourNow: localHour(), inHours: inReadingHours(autoCfg(), localHour()), waitingAuto: waitingCount(autoOpts()),
+  app.get("/api/tn/local/reader", (_req, res) => res.json({ ...readerState(), tools: toolsAvailable(), models: models(), autoCfg: autoCfg(), hourNow: localHour(), inHours: inReadingHours(autoCfg(), localHour()), waitingAuto: waitingCount(autoOpts()),
     waiting: db.prepare("SELECT sub, SUM(efiled = 0) paper, SUM(efiled = 1) efiled FROM local_doc WHERE kind IN ('cfd','interim') AND extract_status = 'none' GROUP BY sub").all() }));
   app.post("/api/tn/local/reader/start", (req, res) => {
     if (reader.running) return res.json({ running: true });
@@ -1012,10 +1038,9 @@ export function registerLocal(app) {
       ON CONFLICT(filer_id) DO UPDATE SET fetched_at = excluded.fetched_at`).run(filerId, UPLOADS, county, parts?.[1] || null, parts?.[0] || null, filer, office || null, normName(filer), now, now);
     db.prepare("INSERT INTO local_doc (doc_id, filer_id, sub, name, doc_type, kind, submitted, efiled, first_seen) VALUES (?, ?, ?, ?, 'Uploaded PDF', 'cfd', ?, 0, ?)").run(docId, filerId, UPLOADS, name, filed, now);
     db.prepare("UPDATE local_source SET filers = (SELECT COUNT(*) FROM local_filer WHERE sub = ?), docs = (SELECT COUNT(*) FROM local_doc WHERE sub = ?), synced_at = ? WHERE sub = ?").run(UPLOADS, UPLOADS, now, UPLOADS);
-    let queued = !reader.running;
-    if (queued) runReader({ docIds: [docId] }).catch((e) => console.warn("[local read]", e.message));
-    else if (reader.auto) { reader.priority.push(docId); queued = true; }
-    res.json({ ok: true, docId, filerId, reading: queued });
+    asked.add(docId); // read next, and still on the list after a restart
+    if (!reader.running && !kickReader()) runReader({ askedOnly: true }).catch((e) => console.warn("[local read]", e.message));
+    res.json({ ok: true, docId, filerId, reading: true });
   });
 
   // ---- links from the rest of the app ----
