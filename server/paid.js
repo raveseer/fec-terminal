@@ -9,7 +9,7 @@ import { normalizeEmployerName, parseDonorName } from "./identity.js";
 
 export const tidy = (v) => String(v || "").replace(/[\u0091\u0092]/g, "'").replace(/[\u0093\u0094]/g, '"').replace(/&#0?39;|&rsquo;|&apos;/g, "'").replace(/&amp;/g, "&").replace(/&quot;/g, '"');
 // "CHARTER COMMUNICATIONS INC., TENNESSEE PAC" has a comma and still isn't a person called Tennessee Pac
-const ORG_WORD = /\b(PAC|INC|INCORPORATED|LLC|LCC|LLP|PLLC|LTD|CORP|CORPORATION|COMPANY|COMPANIES|COMMITTEE|FUND|GROUP|ASSN|ASSOCIATION|ASSOCIATES|CAUCUS|PARTNERS|HOLDINGS|SERVICES|SOLUTIONS|BANK|UNION|COUNCIL|POLITICAL ACTION)\b/i;
+export const ORG_WORD = /\b(PAC|INC|INCORPORATED|LLC|LCC|LLP|PLLC|LTD|CORP|CORPORATION|COMPANY|COMPANIES|COMMITTEE|FUND|GROUP|ASSN|ASSOCIATION|ASSOCIATES|CAUCUS|PARTNERS|HOLDINGS|SERVICES|SOLUTIONS|BANK|UNION|COUNCIL|POLITICAL ACTION)\b/i;
 export const isOrgName = (name, type = "") => !/^IND/i.test(type || "") && (!parseDonorName(tidy(name)).person || ORG_WORD.test(tidy(name)));
 const SMALL = new Set(["THE", "AND", "&"]);
 // the words of an organization's name, written one way: "Blue Cross Blue Shield of TN" = "BLUE CROSS BLUE SHIELD OF TENNESSEE"
@@ -85,35 +85,42 @@ export function suggestOrgs(orgs, payees, { max = 4 } = {}) {
 
 // ---- run by the index build (server/names-build.js), in its own process ----
 // gift: every state gift to a candidate's account, with who gave it as an organization or an employee
-export function buildGifts(src, out, has) {
+// pgift: the same for gifts to a politician's own PAC, a party or a caucus (`passOn`), from a named organization or its staff
+export function buildGifts(src, out, has, { passOn = new Set() } = {}) {
   out.exec(`CREATE TABLE gift (rid TEXT, date TEXT, amount REAL, dk TEXT, name TEXT, okey TEXT, self INTEGER, employer TEXT);
-    CREATE TABLE org (okey TEXT PRIMARY KEY, name TEXT, self_n INTEGER, self_total REAL, staff_n INTEGER, staff_total REAL, staff INTEGER, last TEXT) WITHOUT ROWID;
+    CREATE TABLE pgift (rid TEXT, date TEXT, amount REAL, dk TEXT, name TEXT, okey TEXT, self INTEGER, employer TEXT);
+    CREATE TABLE org (okey TEXT PRIMARY KEY, name TEXT, self_n INTEGER, self_total REAL, staff_n INTEGER, staff_total REAL, staff INTEGER, last TEXT, pac_n INTEGER, pac_total REAL) WITHOUT ROWID;
     CREATE TABLE orgsug (okey TEXT, payee TEXT, shared INTEGER, same INTEGER, PRIMARY KEY (okey, payee)) WITHOUT ROWID;`);
   if (!has.has("tn_entity")) return { gifts: 0 };
   const accounts = new Set(src.prepare("SELECT DISTINCT tn_id FROM tn_entity WHERE kind = 'candidate'").all().map((r) => r.tn_id));
   const payees = new Map();
   for (const [t, c] of [["tn_contract", "supplier"], ["tn_incentive", "company"]]) if (has.has(t)) for (const r of src.prepare(`SELECT DISTINCT ${c} name FROM ${t}`).all()) { const k = orgKey(r.name); if (k && !payees.has(k)) payees.set(k, { key: k, words: orgWords(r.name), pub: isPublic(r.name) }); }
+  // every vendor in the state checkbook is a name a PAC can be matched to; only the larger ones are offered as look-alikes
+  if (has.has("tn_payment")) for (const r of src.prepare("SELECT MAX(vendor) name, SUM(amount) total FROM tn_payment WHERE okey != '' GROUP BY okey").all()) { const k = orgKey(r.name); if (k && !payees.has(k)) payees.set(k, { key: k, words: orgWords(r.name), pub: isPublic(r.name), small: r.total < 100_000 }); }
   const isPayee = (k) => payees.has(k), soon = new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10);
-  const ins = out.prepare("INSERT INTO gift VALUES (?, ?, ?, ?, ?, ?, ?, ?)"), orgs = new Map(), memo = new Map();
+  const ins = out.prepare("INSERT INTO gift VALUES (?, ?, ?, ?, ?, ?, ?, ?)"), insP = out.prepare("INSERT INTO pgift VALUES (?, ?, ?, ?, ?, ?, ?, ?)"), orgs = new Map(), memo = new Map();
+  const orgOf = (o, name) => orgs.get(o.key) || orgs.set(o.key, { name, words: o.words, sn: 0, st: 0, en: 0, et: 0, pn: 0, pt: 0, who: new Set(), last: "" }).get(o.key);
   const asOrg = (name) => { let o = memo.get(name); if (!o) memo.set(name, (o = donorOrg(name, isPayee))); return o; };
   let gifts = 0;
   for (const r of src.prepare("SELECT recipient_id rid, date, amount, donor_key dk, donor_name nm, employer, entity_type t FROM contributions WHERE source = 'tn' AND kind = 'contribution' AND memo = 0").iterate()) {
-    if (!accounts.has(r.rid)) continue; // a company's staff paying into its own PAC is not a gift to a candidate
+    const toPac = !accounts.has(r.rid);
+    if (toPac && !passOn.has(r.rid)) continue; // a company's staff paying into its own PAC is not a gift to a politician
     const self = isOrgName(r.nm, r.t), o = asOrg(self ? r.nm : r.employer || "");
     const date = /^(19|20)\d\d-\d\d-\d\d$/.test(r.date || "") && r.date <= soon ? r.date : "";
+    if (toPac) { if (!o.key) continue; insP.run(r.rid, date, r.amount, r.dk, r.nm, o.key, self ? 1 : 0, self ? null : r.employer || null); const g = orgOf(o, self ? r.nm : r.employer); g.pn++; g.pt += r.amount; if (date > g.last) g.last = date; continue; }
     ins.run(r.rid, date, r.amount, r.dk, r.nm, o.key || null, self ? 1 : 0, self ? null : r.employer || null);
     gifts++;
     if (!o.key) continue;
-    const g = orgs.get(o.key) || orgs.set(o.key, { name: self ? r.nm : r.employer, words: o.words, sn: 0, st: 0, en: 0, et: 0, who: new Set(), last: "" }).get(o.key);
+    const g = orgOf(o, self ? r.nm : r.employer);
     if (self) { g.sn++; g.st += r.amount; } else { g.en++; g.et += r.amount; g.who.add(r.dk); }
     if (date > g.last) g.last = date;
   }
-  const put = out.prepare("INSERT INTO org VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
-  for (const [k, g] of orgs) put.run(k, tidy(g.name), g.sn, Math.round(g.st * 100) / 100, g.en, Math.round(g.et * 100) / 100, g.who.size, g.last);
-  const worth = [...orgs].filter(([, g]) => g.st + g.et >= 500).map(([key, g]) => ({ key, words: g.words }));
+  const put = out.prepare("INSERT INTO org VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  for (const [k, g] of orgs) put.run(k, tidy(g.name), g.sn, Math.round(g.st * 100) / 100, g.en, Math.round(g.et * 100) / 100, g.who.size, g.last, g.pn, Math.round(g.pt * 100) / 100);
+  const worth = [...orgs].filter(([, g]) => g.st + g.et + g.pt >= 500).map(([key, g]) => ({ key, words: g.words }));
   const sug = out.prepare("INSERT OR IGNORE INTO orgsug VALUES (?, ?, ?, ?)");
-  for (const [k, hits] of suggestOrgs(worth, [...payees.values()])) for (const h of hits) sug.run(k, h.payee, h.shared, h.same ? 1 : 0);
-  out.exec("CREATE INDEX gift_rid ON gift(rid, date); CREATE INDEX gift_org ON gift(okey) WHERE okey IS NOT NULL; CREATE INDEX gift_dk ON gift(dk);");
+  for (const [k, hits] of suggestOrgs(worth, [...payees.values()].filter((p) => !p.small))) for (const h of hits) sug.run(k, h.payee, h.shared, h.same ? 1 : 0);
+  out.exec("CREATE INDEX gift_rid ON gift(rid, date); CREATE INDEX gift_org ON gift(okey) WHERE okey IS NOT NULL; CREATE INDEX gift_dk ON gift(dk); CREATE INDEX pgift_org ON pgift(okey);");
   return { gifts };
 }
 
@@ -133,14 +140,17 @@ export function registerPaid(app, { db, names, lobbyIndex = async () => ({ emplo
   let memo = null;
   function payees() {
     if (memo && Date.now() - memo.at < 5000) return memo.map;
-    const mark = (() => { try { return db.prepare("SELECT (SELECT MAX(fetched_at) FROM tn_contract) || '|' || (SELECT MAX(fetched_at) FROM tn_incentive) m").get().m; } catch { return "none"; } })();
+    const mark = (() => { try { return db.prepare("SELECT (SELECT MAX(fetched_at) FROM tn_contract) || '|' || (SELECT MAX(fetched_at) FROM tn_incentive) m").get().m; } catch { return "none"; } })()
+      + (() => { try { const r = db.prepare("SELECT MAX(fetched_at) m, COUNT(*) n FROM tn_payment").get(); return `|${r.m}|${r.n}`; } catch { return ""; } })();
     if (memo?.mark === mark) { memo.at = Date.now(); return memo.map; }
     const map = new Map();
-    const at = (name) => { const k = orgKey(name); return k ? map.get(k) || map.set(k, { key: k, name, public: isPublic(name), contracts: 0, contractTotal: 0, incentives: 0, incentiveTotal: 0, events: [] }).get(k) : null; };
+    const at = (name) => { const k = orgKey(name); return k ? map.get(k) || map.set(k, { key: k, name, public: isPublic(name), contracts: 0, contractTotal: 0, incentives: 0, incentiveTotal: 0, events: [], paid: 0, paidBy: {} }).get(k) : null; };
     try {
       for (const r of db.prepare("SELECT supplier, contract, descr, begin, expire, amount FROM tn_contract").all()) { const p = at(r.supplier); if (!p) continue; p.contracts++; p.contractTotal += r.amount || 0; if (r.begin) p.events.push({ date: r.begin, what: "contract", ref: r.contract, text: r.descr || "", amount: r.amount }); }
       for (const r of db.prepare("SELECT company, county, landed, total, status FROM tn_incentive").all()) { const p = at(r.company); if (!p) continue; p.incentives++; p.incentiveTotal += r.total || 0; if (r.landed) p.events.push({ date: r.landed, what: "grant", ref: r.county, text: `${r.county} County`, amount: r.total }); }
     } catch { /* neither list has been read yet */ }
+    // what the state checkbook says each was paid, by fiscal year
+    try { for (const r of db.prepare("SELECT okey, MAX(vendor) name, fy, SUM(amount) amount FROM tn_payment WHERE okey != '' GROUP BY okey, fy").all()) { const p = map.get(r.okey) || at(r.name); if (!p) continue; p.paid += r.amount; p.paidBy[r.fy] = (p.paidBy[r.fy] || 0) + r.amount; } } catch { /* the checkbook has not been read yet */ }
     for (const p of map.values()) p.events.sort((a, b) => a.date.localeCompare(b.date));
     memo = { mark, map, at: Date.now() };
     return map;
@@ -172,6 +182,7 @@ export function registerPaid(app, { db, names, lobbyIndex = async () => ({ emplo
       const sorted = list.length > 1 ? [...list].sort((a, b) => money(b) - money(a)) : list, c = list.length === 1 ? { ...list[0], names: [list[0].name], keys: [list[0].key] } : {
         key: sorted[0].key, name: sorted[0].name, public: sorted[0].public, names: sorted.map((p) => p.name), keys: sorted.map((p) => p.key),
         contracts: list.reduce((a, p) => a + p.contracts, 0), contractTotal: list.reduce((a, p) => a + p.contractTotal, 0), incentives: list.reduce((a, p) => a + p.incentives, 0), incentiveTotal: list.reduce((a, p) => a + p.incentiveTotal, 0),
+        paid: list.reduce((a, p) => a + p.paid, 0), paidBy: list.reduce((a, p) => { for (const [fy, v] of Object.entries(p.paidBy)) a[fy] = (a[fy] || 0) + v; return a; }, {}),
         events: list.flatMap((p) => p.events).sort((a, b) => a.date.localeCompare(b.date)) };
       for (const p of list) of.set(p.key, c);
     }
@@ -205,11 +216,11 @@ export function registerPaid(app, { db, names, lobbyIndex = async () => ({ emplo
       const p = payeeOf(o.okey);
       if (!p) continue;
       const m = map.get(p.key) || map.set(p.key, { p, orgs: [], gifts: [] }).get(p.key);
-      m.orgs.push({ key: o.okey, name: o.name, selfN: o.self_n, selfTotal: o.self_total, staffN: o.staff_n, staffTotal: o.staff_total, staff: o.staff, approved: links().same.has(o.okey) });
+      m.orgs.push({ key: o.okey, name: o.name, selfN: o.self_n, selfTotal: o.self_total, staffN: o.staff_n, staffTotal: o.staff_total, staff: o.staff, pacN: o.pac_n || 0, pacTotal: o.pac_total || 0, approved: links().same.has(o.okey) });
     }
-    const q = ix.prepare("SELECT rowid id, rid, date, amount, dk, name, self, employer FROM gift WHERE okey = ?");
+    const q = ix.prepare("SELECT rowid id, rid, date, amount, dk, name, self, employer, 0 pac FROM gift WHERE okey = ?"), qp = ix.prepare("SELECT -rowid id, rid, date, amount, dk, name, self, employer, 1 pac FROM pgift WHERE okey = ?");
     for (const m of map.values()) {
-      for (const o of m.orgs) m.gifts.push(...q.all(o.key));
+      for (const o of m.orgs) { m.gifts.push(...q.all(o.key)); if (o.pacN) m.gifts.push(...qp.all(o.key)); }
       for (const g of m.gifts) g.near = nearest(g.date, m.p.events);
     }
     giftMemo = { tag, map };
@@ -225,34 +236,44 @@ export function registerPaid(app, { db, names, lobbyIndex = async () => ({ emplo
   const officeOf = () => new Map(db.prepare("SELECT tn_id, MAX(year) y, name, office, district, party FROM tn_entity WHERE kind = 'candidate' GROUP BY tn_id").all().map((r) => [r.tn_id, r]));
   const OFFICES = { governor: /^Governor/i, senate: /^Senate/i, house: /^House/i };
 
-  const filters = (req) => ({ who: ["self", "staff"].includes(req.query.who) ? req.query.who : "", office: OFFICES[req.query.office] ? req.query.office : "", days: Math.min(365, Math.max(7, Number(req.query.days) || 90)), near: req.query.near === "1" });
+  // an election cycle is two calendar years, named by the even one; "to" keeps gifts to candidates or to politicians' PACs and parties
+  const cycleOf = (date) => { const y = Number(String(date || "").slice(0, 4)); return y ? String(y + (y % 2)) : ""; };
+  const filters = (req) => ({ who: ["self", "staff"].includes(req.query.who) ? req.query.who : "", office: OFFICES[req.query.office] ? req.query.office : "", days: Math.min(365, Math.max(7, Number(req.query.days) || 90)), near: req.query.near === "1",
+    cycle: /^\d{4}$/.test(qstr(req.query.cycle)) ? req.query.cycle : "", to: ["cand", "pac"].includes(req.query.to) ? req.query.to : "" });
   function pick(gifts, f, offices) {
-    return gifts.filter((g) => (!f.who || Boolean(g.self) === (f.who === "self")) && (!f.office || OFFICES[f.office].test(offices.get(g.rid)?.office || "")) && (!f.near || (g.near && Math.abs(g.near.days) <= f.days)));
+    return gifts.filter((g) => (!f.who || Boolean(g.self) === (f.who === "self")) && (!f.office || OFFICES[f.office].test(offices.get(g.rid)?.office || "")) && (!f.near || (g.near && Math.abs(g.near.days) <= f.days))
+      && (!f.cycle || cycleOf(g.date) === f.cycle) && (!f.to || Boolean(g.pac) === (f.to === "pac")));
   }
+  // what the checkbook shows a company was paid: in the two fiscal years that end in a cycle, or in every year read
+  const paidIn = (p, cycle) => round(cycle ? (p.paidBy[Number(cycle) - 1] || 0) + (p.paidBy[cycle] || 0) : p.paid);
+  let cyclesMemo = null;
+  const cyclesOf = (map) => { const tag = giftMemo?.tag; if (cyclesMemo?.tag !== tag) { const set = new Set(), top = new Date().getFullYear() + 2; for (const m of map.values()) for (const g of m.gifts) { const c = cycleOf(g.date); if (c && Number(c) <= top) set.add(c); } cyclesMemo = { tag, list: [...set].sort().reverse() }; } return cyclesMemo.list; };
   const sum = (l) => round(l.reduce((a, g) => a + g.amount, 0));
 
   app.get("/api/tn/paid", async (req, res) => {
     const map = matched();
     if (!map) return fail(res, 503, "The index of state gifts is being built. Try again in a minute.");
-    const f = filters(req), q = qstr(req.query.q).toUpperCase().trim(), pub = req.query.public === "1", sort = qstr(req.query.sort) || "given", offices = officeOf();
+    const f = filters(req), q = qstr(req.query.q).toUpperCase().trim(), pub = req.query.public === "1", sort = qstr(req.query.sort) || "given", offices = officeOf(), min = Math.max(0, Number(req.query.min) || 0);
     const lob = await lobbyIndex().catch(() => ({ employers: new Map() }));
     const lobKeys = new Set([...(lob.employers?.values() || [])].map((e) => orgKey(e.name)));
     const rows = [];
     for (const { p, orgs, gifts } of map.values()) {
-      if (p.public !== pub) continue;
+      if (p.public !== pub || (min && Math.max(p.contractTotal + p.incentiveTotal, p.paid) < min)) continue; // `min`: leave out names the state pays only a little
       if (q && !p.name.toUpperCase().includes(q) && !orgs.some((o) => o.name.toUpperCase().includes(q))) continue;
       const list = pick(gifts, f, offices);
       if (!list.length) continue;
       const close = list.filter((g) => g.near && Math.abs(g.near.days) <= f.days);
       rows.push({ key: p.key, name: p.name, names: p.names, contracts: p.contracts, contractTotal: round(p.contractTotal), incentives: p.incentives, incentiveTotal: round(p.incentiveTotal),
+        paid: paidIn(p, f.cycle), toPacs: sum(list.filter((g) => g.pac)),
         given: sum(list), gifts: list.length, self: sum(list.filter((g) => g.self)), staff: sum(list.filter((g) => !g.self)), people: new Set(list.filter((g) => !g.self).map((g) => g.dk)).size,
         near: sum(close), nearGifts: close.length, recipients: new Set(list.map((g) => g.rid)).size, last: list.reduce((a, g) => (g.date > a ? g.date : a), ""),
         lobbies: p.keys.some((k) => lobKeys.has(k)) || orgs.some((o) => lobKeys.has(o.key)), oneWord: oneWord(p) && !orgs.every((o) => o.approved), approved: orgs.filter((o) => o.approved).length });
     }
-    const by = { given: (a, b) => b.given - a.given, near: (a, b) => b.near - a.near || b.given - a.given, state: (a, b) => b.contractTotal + b.incentiveTotal - a.contractTotal - a.incentiveTotal, name: (a, b) => a.name.localeCompare(b.name), last: (a, b) => b.last.localeCompare(a.last) };
+    const by = { given: (a, b) => b.given - a.given, near: (a, b) => b.near - a.near || b.given - a.given, state: (a, b) => b.contractTotal + b.incentiveTotal - a.contractTotal - a.incentiveTotal, paid: (a, b) => b.paid - a.paid || b.given - a.given, name: (a, b) => a.name.localeCompare(b.name), last: (a, b) => b.last.localeCompare(a.last) };
     rows.sort(by[sort] || by.given);
     const at = Math.max(0, Number(req.query.offset) || 0);
-    res.json({ days: f.days, total: rows.length, totals: { given: round(rows.reduce((a, r) => a + r.given, 0)), self: round(rows.reduce((a, r) => a + r.self, 0)), staff: round(rows.reduce((a, r) => a + r.staff, 0)), near: round(rows.reduce((a, r) => a + r.near, 0)), nearGifts: rows.reduce((a, r) => a + r.nearGifts, 0) },
+    res.json({ days: f.days, total: rows.length, totals: { given: round(rows.reduce((a, r) => a + r.given, 0)), self: round(rows.reduce((a, r) => a + r.self, 0)), staff: round(rows.reduce((a, r) => a + r.staff, 0)), near: round(rows.reduce((a, r) => a + r.near, 0)), nearGifts: rows.reduce((a, r) => a + r.nearGifts, 0), toPacs: round(rows.reduce((a, r) => a + r.toPacs, 0)), paid: round(rows.reduce((a, r) => a + r.paid, 0)) },
+      cycle: f.cycle, cycles: cyclesOf(map), paidYears: f.cycle ? [Number(f.cycle) - 1, Number(f.cycle)] : null,
       rows: rows.slice(at, at + 100), offset: at, payees: new Set([...companies().values()].filter((p) => p.public === pub)).size, toCheck: suggestions().length });
   });
 
@@ -263,14 +284,16 @@ export function registerPaid(app, { db, names, lobbyIndex = async () => ({ emplo
     if (!p) return fail(res, 404, "That name is not on the state's contract or incentive lists.");
     const m = map.get(key) || { orgs: [], gifts: [] }, f = filters(req), offices = officeOf(), list = pick(m.gifts, f, offices);
     const tally = (keyOf, of) => { const t = new Map(); for (const g of list) { const k = keyOf(g); if (!k) continue; const x = t.get(k) || t.set(k, { ...of(g), total: 0, gifts: 0, near: 0 }).get(k); x.total += g.amount; x.gifts++; if (g.near && Math.abs(g.near.days) <= f.days) x.near += g.amount; } return [...t.values()].map((x) => ({ ...x, total: round(x.total), near: round(x.near) })).sort((a, b) => b.total - a.total); };
-    const who = (rid) => { const e = offices.get(rid); return { rid, recipient: e?.name || rid, office: e?.office || "", district: e?.district || "", party: e?.party || "" }; };
+    const ix = names.handle(), pacName = ix?.prepare("SELECT name FROM who WHERE src = 'tn' AND id = ?");
+    const who = (rid) => { const e = offices.get(rid); return e ? { rid, recipient: e.name, office: e.office || "", district: e.district || "", party: e.party || "" } : { rid, recipient: pacName?.get(rid)?.name || rid, office: "PAC, party or caucus", district: "", party: "" }; };
     res.json({ key, name: p.name, names: p.names, public: p.public, days: f.days, oneWord: oneWord(p),
       contracts: db.prepare("SELECT contract, supplier, type, descr, begin, expire, amount FROM tn_contract").all().filter((r) => p.keys.includes(orgKey(r.supplier))).sort((a, b) => String(b.begin).localeCompare(String(a.begin))).slice(0, 200),
       incentives: db.prepare("SELECT company, county, landed, capital, jobs_new jn, total, status FROM tn_incentive").all().filter((r) => p.keys.includes(orgKey(r.company))).sort((a, b) => String(b.landed).localeCompare(String(a.landed))),
-      contractTotal: round(p.contractTotal), incentiveTotal: round(p.incentiveTotal), orgs: m.orgs.sort((a, b) => b.selfTotal + b.staffTotal - a.selfTotal - a.staffTotal),
+      contractTotal: round(p.contractTotal), incentiveTotal: round(p.incentiveTotal), paid: round(p.paid), paidBy: Object.entries(p.paidBy).map(([fy, amount]) => ({ fy: Number(fy), amount: round(amount) })).sort((a, b) => b.fy - a.fy), cycle: f.cycle, toPacs: sum(list.filter((g) => g.pac)),
+      orgs: m.orgs.sort((a, b) => b.selfTotal + b.staffTotal - a.selfTotal - a.staffTotal),
       given: sum(list), gifts: list.length, near: sum(list.filter((g) => g.near && Math.abs(g.near.days) <= f.days)),
       recipients: tally((g) => g.rid, (g) => who(g.rid)).slice(0, 100), donors: tally((g) => (g.self ? `O|${g.name}` : g.dk), (g) => ({ name: tidy(g.name), dk: g.dk, self: Boolean(g.self), employer: g.employer })).slice(0, 100),
-      list: [...list].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 400).map((g) => ({ date: g.date, amount: g.amount, name: tidy(g.name), dk: g.dk, self: Boolean(g.self), ...who(g.rid), near: g.near && Math.abs(g.near.days) <= f.days ? g.near : null })) });
+      list: [...list].sort((a, b) => b.date.localeCompare(a.date)).slice(0, 400).map((g) => ({ date: g.date, amount: g.amount, name: tidy(g.name), dk: g.dk, self: Boolean(g.self), pac: Boolean(g.pac), ...who(g.rid), near: g.near && Math.abs(g.near.days) <= f.days ? g.near : null })) });
   });
 
   // ---- names that may be the same company, for a person to settle ----

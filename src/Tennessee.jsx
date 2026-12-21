@@ -9,10 +9,10 @@ import { GROUPS, sections, go, visit } from "./route.js";
 import { Follow } from "./parts.jsx";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { fmtUSD, fmtUSDshort, fmtNum, timeAgo, partyColor, downloadCSV, getJSON } from "./lib.js";
-import Local from "./Local.jsx";
+import Local, { LateMoney } from "./Local.jsx";
 import MergeQueue, { CandidateQueue } from "./Merge.jsx";
 import StateMoney from "./StateMoney.jsx";
-import { Industries, PacMoney, Spending, FederalOutside, Platforms, LobbyGifts, CampaignFlow } from "./Flows.jsx";
+import { Industries, PacMoney, Spending, FederalOutside, Platforms, LobbyGifts, CampaignFlow, Through, Addresses } from "./Flows.jsx";
 import { StateDollars, Results, BillVotes, NonprofitLookup, Interests } from "./State.jsx";
 
 
@@ -1817,7 +1817,7 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
       if (seed.shown) return;
       if (s === "candidate") setCandSeed({ name: r.name || "", t });
       else if (s === "local") setLocalSeed({ filerId: r.filer, donor: r.donor, plain: !r.filer && !r.donor, t });
-      else if (["industries", "pacs", "spent", "platforms"].includes(s)) setFlowSeed((f) => ({ ...f, [s]: { ...r, t } }));
+      else if (["industries", "pacs", "through", "addresses", "spent", "platforms"].includes(s)) setFlowSeed((f) => ({ ...f, [s]: { ...r, t } }));
       else if (s === "paid") setMoneySeed({ tab: r.tab, company: r.company, bill: Number(r.bill) || null, votes: r.dk || r.org ? { dk: r.dk, org: r.org, rid: r.rid, name: r.name } : null, t });
     } else if (seed.stateMoney) openMoney(seed.stateMoney);
     else if (seed.candidate) openCandidate(seed.candidate);
@@ -1860,6 +1860,9 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
       {visited.outside && <div style={on("outside")}><OutsideSpending onOpenDonor={onOpenDonor} /></div>}
       {visited.industries && <div style={on("industries")}><Industries seed={flowSeed.industries} onCandidate={openCandidate} onOpenDonor={onOpenDonor} /></div>}
       {visited.pacs && <div style={on("pacs")}><PacMoney seed={flowSeed.pacs} onCandidate={openCandidate} onOpenDonor={onOpenDonor} onOpenEntity={open} /></div>}
+      {visited.through && <div style={on("through")}><Through seed={flowSeed.through} onCandidate={openCandidate} onOpenDonor={onOpenDonor} onPac={(id) => openFlow("pacs", { pac: id })} /></div>}
+      {visited.addresses && <div style={on("addresses")}><Addresses seed={flowSeed.addresses} onCandidate={openCandidate} onOpenDonor={onOpenDonor} onOpenLocal={openLocal} /></div>}
+      {visited.late && <div style={on("late")}><LateMoney onOpenLocal={openLocal} /></div>}
       {visited.spent && <div style={on("spent")}><Spending seed={flowSeed.spent} onCandidate={openCandidate} /></div>}
       {visited.platforms && <div style={on("platforms")}><Platforms seed={flowSeed.platforms} /></div>}
       {visited.place && <div style={on("place")}><ByPlace meta={meta} onOpenDonor={onOpenDonor} onOpenLocal={openLocal} /></div>}

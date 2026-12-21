@@ -11,6 +11,8 @@
 import { rawDb, settingGet, settingSet } from "./db.js";
 import { cached, usa, currentFY, TN_COUNTIES } from "./tnx.js";
 import { xlsxRows, excelDate, csvRows } from "./xlsx.js";
+import { orgKey, isPublic, tidy, ORG_WORD } from "./paid.js";
+import { ofOrg, UNSORTED } from "./industry.js";
 
 const DAY = 86_400_000;
 const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15";
@@ -25,6 +27,39 @@ async function get(url, { binary = false, timeout = 120_000 } = {}) {
   const r = await fetch(url, { headers: { "user-agent": UA, accept: "*/*" }, signal: AbortSignal.timeout(timeout) });
   if (!r.ok) throw new Error(`${new URL(url).hostname} → HTTP ${r.status}`);
   return binary ? Buffer.from(await r.arrayBuffer()) : r.text();
+}
+
+// ---- the state checkbook: what each vendor was paid in a fiscal year (July to June, named by the year it ends) ----
+// Transparent Tennessee's Searchable Checkbook is a Tableau workbook on the same server as the contracts.
+// Its export gives one agency unless every agency is named, so the checkbook's own Agency list is kept
+// here (read Dec 2026): an agency the state adds later has to be added to it.
+export const AGENCIES = ["Advisory Commission-Intergovernmental Relations", "Agriculture", "Attorney General", "Board of Parole", "Bureau of TennCare", "Capital Improvements", "Children's Services", "Claims and Compensation", "Commerce and Insurance", "Commission on Aging and Disability",
+  "Commission on Children and Youth", "Comptroller of the Treasury", "Correction", "Council on Developmental Disabilities", "Court System", "Department of State", "District Attorneys General", "District Public Defenders", "Economic and Community Development", "Education",
+  "Environment and Conservation", "Executive Department", "Finance and Administration", "Financial Institutions", "General Services", "Health", "Health Facilities Commission", "Health Services and Development Agency", "Higher Education", "Human Resources", "Human Services",
+  "Inmate Discipline Oversight Bd", "Labor and Workforce Development", "Legislative", "Mental Health and Substance Abuse Services", "Military", "Post-Conviction Defender Commission", "Revenue", "Safety", "Sports Wagering Advisory Council", "Tennessee Alcoholic Beverage Commission",
+  "Tennessee Arts Commission", "Tennessee Bureau of Investigation", "Tennessee Corrections Institute", "Tennessee Department of Treasury", "Tennessee Emergency Management Authority", "Tennessee Housing Development Agency", "Tennessee Human Rights Commission",
+  "Tennessee Public Utility Commission", "Tennessee Regulatory Authority", "Tennessee Rehabilitation Initiative in Correction", "Tennessee State Museum", "Tourist Development", "Transportation", "Veterans Affairs", "Wildlife Resources Agency"];
+export const fiscalYearOf = (ms) => { const d = new Date(ms); return d.getUTCFullYear() + (d.getUTCMonth() >= 6 ? 1 : 0); };
+export const checkbookUrl = (fy) => `${TABLEAU}/SearchableCheckbookPublic_17861130451500/VendorDetailPhone.csv?:maxrows=0&year(Fiscal%20Year%20Date)=${fy}&Agency=${AGENCIES.map((a) => encodeURIComponent(a).replace(/'/g, "%27")).join(",")}`;
+// rows of the export → [{ vendor, fy, amount }], one per vendor and year; throws when the layout is not the one this was written for
+export function parsePayments(rows) {
+  const head = (rows[0] || []).map((h) => String(h || "").trim().toLowerCase()), v = head.indexOf("vendor"), y = head.findIndex((h) => /fiscal year/.test(h)), a = head.findIndex((h) => /monetary amount/.test(h));
+  if (v < 0 || y < 0 || a < 0) throw new Error("The state checkbook export layout has changed.");
+  const sum = new Map();
+  for (const r of rows.slice(1)) { const vendor = String(r[v] || "").replace(/\s+/g, " ").trim(), fy = Number(r[y]); if (vendor && fy > 2000) sum.set(`${fy}|${vendor}`, (sum.get(`${fy}|${vendor}`) || 0) + money(r[a])); }
+  return [...sum].map(([k, amount]) => ({ fy: Number(k.slice(0, 4)), vendor: k.slice(5), amount: Math.round(amount * 100) / 100 }));
+}
+// The checkbook also names people the state paid. A name is left out when it reads as a person's: two to
+// four plain words with no word a business uses, a first name that is common among the donors on file, a
+// last name that is some donor's, and nothing in between but initials and names.
+const BUSINESS = /\b(PC|PA|PLC|LP|LLLP|DBA|CO|CTR|CENTER|CENTRE|CLINIC|HOSPITAL|CHURCH|MINISTRIES|FOUNDATION|TRUST|TRUSTEE|ESTATE|FARMS?|MOTORS|SUPPLY|ELECTRIC|CONSTRUCTION|CONTRACTORS?|ENGINEERING|CONSULTING|COUNSELING|ENTERPRISES|INDUSTRIES|TECHNOLOGIES|SYSTEMS|PROPERTIES|REALTY|PHARMACY|DENTAL|MEDICAL|LAW|OFFICES?|STORE|SHOP|MARKET|HOTEL|INN|TN|TENNESSEE|USA|AMERICA|OF|THE|AND|FOR|AT|IN|CITY|STATE|UNIV|SSD|EMA|REGIONAL|AIRPORT|AGENCY|SALES|FLEET|HOUSE|HOMES?|CARE|SERVICE|TOWERS?|APTS|APARTMENTS|VILLAGE|MANOR|PLACE|ACADEMY|DISTRICT|CLUB|LODGE|PROJECT|PROGRAM|NETWORK|ALLIANCE|COALITION|SOCIETY|INSTITUTE|LIBRARY|MUSEUM|THEATRE|THEATER|STUDIOS?|GALLERY|RANCH|NURSERY|GARDENS?|PARK|PINES|RIDGE|LOCUMS|STAFFING|TRANSPORT|TRANSPORTATION|LOGISTICS|EXPRESS|TOWING|ROOFING|PLUMBING|PAVING|LANDSCAPING|CLEANING|CATERING|PRINTING|DESIGN|MEDIA|PRODUCTIONS|PUBLISHING|PRESS|NEWS|RADIO|EQUIPMENT|TRACTOR|AUTO|TIRE|GLASS|STEEL|LUMBER|HARDWARE|FLORIST|BBQ|CAFE|GRILL|DINER|RESTAURANT|PIZZA|BAKERY|DAYCARE|CHILDCARE|PRESCHOOL|MONTESSORI|HOSPICE|REHAB|THERAPY|WELLNESS|FITNESS|YMCA|YWCA)\b/;
+const SUFFIX = new Set(["JR", "SR", "II", "III", "IV", "MD", "DDS", "PHD", "ESQ"]);
+export function looksLikePerson(name, given, family = null) {
+  const s = tidy(name).toUpperCase().replace(/[.']/g, "").replace(/\s+/g, " ").trim();
+  if (/[0-9&@/+]/.test(s) || ORG_WORD.test(s) || BUSINESS.test(s) || isPublic(s) || ofOrg(s) !== UNSORTED) return false;
+  const comma = s.indexOf(","), words = (comma > 0 ? `${s.slice(comma + 1)} ${s.slice(0, comma)}` : s).replace(/,/g, " ").split(" ").filter((w) => w && !SUFFIX.has(w)); // "SMITH, JOHN A" reads JOHN A SMITH
+  if (words.length < 2 || words.length > 4 || !given.has(words[0]) || (family && !family.has(words[words.length - 1]))) return false;
+  return words.slice(1, -1).every((w) => w.length === 1 || given.has(w) || (family ? family.has(w) : true));
 }
 
 // "Representatives voting Aye were: A, B, C -- 3." blocks on a bill page → structured votes
@@ -68,6 +103,8 @@ export function registerTnState(app, { normalizeEmployerName, lobbyIndex, fecFet
       contract TEXT NOT NULL, supplier TEXT NOT NULL, norm TEXT, type TEXT, descr TEXT, begin TEXT, expire TEXT, amount REAL, local_avail TEXT, fetched_at INTEGER NOT NULL,
       PRIMARY KEY (contract, supplier));
     CREATE INDEX IF NOT EXISTS idx_contract_norm ON tn_contract(norm);
+    CREATE TABLE IF NOT EXISTS tn_payment (vendor TEXT NOT NULL, okey TEXT, fy INTEGER NOT NULL, amount REAL NOT NULL, fetched_at INTEGER NOT NULL, PRIMARY KEY (vendor, fy));
+    CREATE INDEX IF NOT EXISTS idx_payment_okey ON tn_payment(okey);
     CREATE TABLE IF NOT EXISTS tn_result (
       election TEXT NOT NULL, etype TEXT NOT NULL, office TEXT NOT NULL, county TEXT NOT NULL, candidate TEXT NOT NULL, party TEXT, votes INTEGER NOT NULL,
       PRIMARY KEY (election, etype, office, county, candidate));
@@ -131,6 +168,44 @@ export function registerTnState(app, { normalizeEmployerName, lobbyIndex, fecFet
     });
     settingSet("tnContractAt", String(now));
   });
+
+  // =====================================================================================
+  //  Checkbook payments
+  // =====================================================================================
+  // Eight fiscal years, one request each. A year that has closed is read once; this year and last are read
+  // again each week. Only organizations paid $1,000 or more in the year are kept.
+  const PAY_MIN = 1000, PAY_YEARS = 8;
+  let paying = null, payError = null;
+  const payYears = () => { try { return JSON.parse(settingGet("tnPaymentYears") || "{}"); } catch { return {}; } };
+  // first and last names as donors have written them ("LAST, FIRST M"): what a person's name is made of
+  const donorNames = () => {
+    const g = new Map(), f = new Map(), up = (m, k) => { if (k.length > 1) m.set(k, (m.get(k) || 0) + 1); };
+    try { for (const r of db.prepare("SELECT donor_name nm FROM donor_names").iterate()) { const c = r.nm.indexOf(","); if (c <= 0) continue; up(g, r.nm.slice(c + 1).trim().split(/[\s.]+/)[0].toUpperCase()); up(f, r.nm.slice(0, c).trim().split(/\s+/).pop().toUpperCase().replace(/[^A-Z-]/g, "")); } } catch { /* no donors yet */ }
+    const over = (m, n) => new Set([...m].filter(([, k]) => k >= n).map(([w]) => w));
+    return { given: over(g, 5), family: over(f, 2) };
+  };
+  const syncPayments = (force = false) => once("pay", async () => {
+    const now = fiscalYearOf(Date.now()), have = payYears();
+    const want = Array.from({ length: PAY_YEARS }, (_, i) => now - i).filter((fy) => force || !have[fy] || (fy >= now - 1 && Date.now() - have[fy].at > 7 * DAY));
+    if (!want.length) return;
+    const { given, family } = donorNames();
+    payError = null;
+    try {
+      for (const fy of want) {
+        paying = fy;
+        const all = parsePayments(csvRows(await get(checkbookUrl(fy), { timeout: 300_000 }))).filter((r) => r.fy === fy);
+        if (all.length < (fy === now ? 300 : 5000)) throw new Error(`The state checkbook came back nearly empty for fiscal ${fy}.`);
+        const keep = all.filter((r) => r.amount >= PAY_MIN && !looksLikePerson(r.vendor, given, family)), at = Date.now();
+        tx(() => { db.prepare("DELETE FROM tn_payment WHERE fy = ?").run(fy); const ins = db.prepare("INSERT OR REPLACE INTO tn_payment (vendor, okey, fy, amount, fetched_at) VALUES (?, ?, ?, ?, ?)"); for (const r of keep) ins.run(r.vendor, orgKey(r.vendor), fy, r.amount, at); });
+        have[fy] = { at, vendors: all.length, kept: keep.length, total: Math.round(all.reduce((a, r) => a + r.amount, 0)) };
+        settingSet("tnPaymentYears", JSON.stringify(have));
+      }
+    } catch (e) { payError = e.message; console.warn("[checkbook]", paying, e.message); } finally { paying = null; }
+  });
+  const paymentStatus = () => { const have = payYears(), years = Object.keys(have).map(Number).sort((a, b) => a - b); return { years: years.map((fy) => ({ fy, ...have[fy] })), from: years[0] || null, to: years[years.length - 1] || null, reading: paying, error: payError, min: PAY_MIN, source: "https://www.tn.gov/transparenttn/finances/checkbook.html" }; };
+  // the page asks how far the reading has got; asking also starts it when a year is missing or a week old
+  app.get("/api/tn/state/payments", (_req, res) => { syncPayments(false).catch(() => {}); res.json(paymentStatus()); });
+  app.post("/api/tn/state/payments/load", (_req, res) => { syncPayments(true).catch(() => {}); res.json(paymentStatus()); });
 
   // names that show up elsewhere in the app, so a list can say "also lobbies", "also has contracts"…
   async function crossMaps() {
@@ -383,5 +458,5 @@ export function registerTnState(app, { normalizeEmployerName, lobbyIndex, fecFet
     } catch (e) { fail(res, 502, e.message); }
   });
 
-  return { syncIncentives, syncContracts, counties: TN_COUNTIES, fecFetch };
+  return { syncIncentives, syncContracts, syncPayments, paymentStatus, counties: TN_COUNTIES, fecFetch };
 }

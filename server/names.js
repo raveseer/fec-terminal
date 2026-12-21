@@ -35,7 +35,7 @@ export function createNames({ db, dataDir, busy = () => false }) {
   const fresh = new Map(); // donors first seen since the index was built: key → { name, words, at }
 
   // changes when records are added; cheap enough to ask every minute
-  const signature = () => ["donor_names", "fec_candidate", "fec_committee", "tn_entity", "local_filer", "local_item", "tn_contract", "tn_incentive"]
+  const signature = () => ["donor_names", "fec_candidate", "fec_committee", "tn_entity", "local_filer", "local_item", "tn_contract", "tn_incentive", "tn_payment"]
     .map((t) => { try { return db.prepare(`SELECT COUNT(*) n FROM ${t}`).get().n; } catch { return 0; } }).join("|");
 
   function open(file, info) {

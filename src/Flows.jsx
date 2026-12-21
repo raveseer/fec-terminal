@@ -3,8 +3,8 @@
 // lobbyists who gave. The numbers are worked out in server/flows.js.
 import { go } from "./route.js";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { fmtUSD, fmtUSDshort, fmtNum, timeAgo } from "./lib.js";
-import { post, qs, inputStyle, num, row, plural, partyPill, Seg, useGet, Cycle, Panel, Follow, years } from "./parts.jsx";
+import { fmtUSD, fmtUSDshort, fmtNum, timeAgo, downloadCSV } from "./lib.js";
+import { post, qs, inputStyle, num, row, plural, partyPill, Seg, useGet, Cycle, Panel, Follow, years, Pager } from "./parts.jsx";
 
 const pct = (x) => (x >= 0.0995 ? `${Math.round(x * 100)}%` : `${(x * 100).toFixed(1)}%`);
 const seat = (w) => [w.office && (/^(Senate|House)/.test(w.office) ? `State ${w.office}` : w.office), w.district && Number(w.district) ? `district ${Number(w.district)}` : ""].filter(Boolean).join(", ");
@@ -273,6 +273,7 @@ function FlowChart({ from, spent, name }) {
 export function CampaignFlow({ state, federal, name, onOpenDonor, onPac, onPayee }) {
   const [cycle, setCycle] = useState(""), [d, setD] = useState(null), [b, setB] = useState(null), [err, setErr] = useState(null), key = useMemo(() => JSON.stringify([state, federal]), [state, federal]);
   useEffect(() => { let live = true; setErr(null); post("/api/tn/flow/campaign", { state, federal, cycle }).then((x) => live && setD(x)).catch((e) => live && setErr(e.message)); if (state.length) post("/api/tn/flow/behind", { rids: state, cycle }).then((x) => live && setB(x)).catch(() => live && setB(null)); else setB(null); return () => { live = false; }; }, [key, cycle]); // eslint-disable-line react-hooks/exhaustive-deps
+  const through = useGet(state.length ? `/api/tn/flow/through?${qs({ rid: state.join(","), cycle })}` : null).d;
   if (err) return <Err e={err} />;
   if (!d) return <Busy>Following the money</Busy>;
   const none = !d.from.length && !d.spent.length;
@@ -284,9 +285,152 @@ export function CampaignFlow({ state, federal, name, onOpenDonor, onPac, onPayee
         <div className="tx-note">Itemized gifts and payments only, so the two sides need not match: small gifts, loans and money kept from earlier elections are not shown.{!d.federalSpending ? " Federal spending appears after the next FEC bulk load." : ""}</div></div>
       {b && b.pacs.length > 0 && <div className="tx-panel"><h3>Behind the PACs</h3>
         <div className="sub" style={{ marginBottom: 10 }}>{b.traced > 0 ? <>{fmtUSD(b.traced)} of this came through politicians’ PACs, parties and PACs whose purpose is unclear. Followed back through their own reports, it started with these donors. The amounts are <b>estimates</b>: a PAC’s money is pooled, so each donor is given the share they paid in that election cycle.</> : "Every PAC that gave here belongs to a company or trade group, so there is nothing further to trace."}{b.untraced > 0 ? ` ${fmtUSD(b.untraced)} more came through PACs whose reports have not been read.` : ""}</div>
+        {through?.total > 0 && <ThreeFlow d={through} name={name} onPick={(col, o) => (col === 1 ? onPac?.(o.id) : col === 0 && !o.plain ? onOpenDonor?.(o.name) : null)} />}
         <div className="tx-cols">{b.sources.length > 0 && <Bars title="Where it started" items={b.sources.slice(0, 25).map((s) => ({ ...s, key: s.dk, sub: `through ${s.via.join(", ")}` }))} onPick={(s) => onOpenDonor?.(s.name)} right={(s) => `≈ ${fmtUSDshort(s.total)}`} />}
           <Bars title="PACs that gave" items={b.pacs.slice(0, 25).map((p) => ({ ...p, sub: p.who ? `${p.who}’s` : p.ind || KIND[p.kind] }))} onPick={(p) => onPac?.(p.id)} color="var(--olive)" /></div></div>}
       {!none && <div className="tx-cols"><Bars title="By industry" items={d.industries.map((i) => ({ name: i.industry, total: i.total, sub: plural(i.n, "gift") }))} color="var(--olive)" /><Bars title="Paid to" items={d.payees.slice(0, 25).map((p) => ({ ...p, sub: p.cat }))} onPick={(p) => onPayee?.(p.key)} /></div>}
     </>
+  );
+}
+
+// =============================================================================================
+//  Donor → PAC → candidate
+// =============================================================================================
+// Three columns on one scale: who filled the PACs, the PACs, and whom they paid. Names sit beside the
+// bars, so color only tells the columns apart. Pointing at a bar lights what it connects to.
+const clip = (s, n) => (String(s || "").length > n ? `${String(s).slice(0, n - 1).trimEnd()}…` : String(s || ""));
+function ThreeFlow({ d, onPick, name }) {
+  const [over, setHot] = useState(null), W = 1000, top = 30, gap = 6, bw = 12, X = [300, 500, 745], min = 17;
+  const cols = [d.sources, d.pacs, d.to], rows = Math.max(...cols.map((c) => c.length), 1), H = Math.max(230, top + 14 + rows * 27), room = H - top - 10;
+  // the largest scale at which every column still fits with a line of room for each name
+  const fits = (k) => cols.every((c) => c.reduce((a, o) => a + Math.max(o.total * k, min), 0) + gap * (c.length - 1) <= room);
+  let lo = 0, hi = room / Math.max(d.total, 1);
+  for (let i = 0; i < 24; i++) { const m = (lo + hi) / 2; if (fits(m)) lo = m; else hi = m; }
+  const place = (l) => { const hs = l.map((o) => Math.max(2, o.total * lo)), pitch = hs.map((h) => Math.max(h, min)), all = pitch.reduce((a, b) => a + b, 0) + gap * (l.length - 1); let y = top + Math.max(0, (room - all) / 2); return new Map(l.map((o, i) => { const p = { ...o, y: y + (pitch[i] - hs[i]) / 2, h: hs[i] }; y += pitch[i] + gap; return [o.id, p]; })); };
+  const [A, B, C] = cols.map(place);
+  // each band leaves its bar in the order of where it lands, so bands cross as little as they can
+  const lay = (links, L, R, fl, fr, x1, x2) => {
+    const at = new Map(), ol = new Map(), or = new Map(), ok = links.filter((l) => L.has(l[fl]) && R.has(l[fr]));
+    for (const l of [...ok].sort((p, q) => R.get(p[fr]).y - R.get(q[fr]).y)) { const a = L.get(l[fl]), h = a.total ? (l.total / a.total) * a.h : 0, o = ol.get(a.id) || 0; at.set(l, { y1: a.y + o, h1: h }); ol.set(a.id, o + h); }
+    for (const l of [...ok].sort((p, q) => L.get(p[fl]).y - L.get(q[fl]).y)) { const b = R.get(l[fr]), h = b.total ? (l.total / b.total) * b.h : 0, o = or.get(b.id) || 0; Object.assign(at.get(l), { y2: b.y + o, h2: h }); or.set(b.id, o + h); }
+    return ok.map((l) => ({ ...l, ...at.get(l), a: `${fl}${l[fl]}`, b: `${fr}${l[fr]}`, x1, x2, from: L.get(l[fl]).name, to: R.get(l[fr]).name, left: fl === "s" }));
+  };
+  const links = [...lay(d.sp, A, B, "s", "p", X[0] + bw, X[1]), ...lay(d.pr, B, C, "p", "r", X[1] + bw, X[2])];
+  // the bar under the pointer, unless the picture has changed since and it is no longer there
+  const hot = over && (over[0] === "s" ? A : over[0] === "p" ? B : C).has(over.slice(1)) ? over : null;
+  const lit = hot ? new Set([hot, ...links.filter((l) => l.a === hot || l.b === hot).flatMap((l) => [l.a, l.b])]) : null;
+  const band = (l) => { const m = (l.x1 + l.x2) / 2; return `M${l.x1},${l.y1} C${m},${l.y1} ${m},${l.y2} ${l.x2},${l.y2} L${l.x2},${l.y2 + l.h2} C${m},${l.y2 + l.h2} ${m},${l.y1 + l.h1} ${l.x1},${l.y1 + l.h1} Z`; };
+  const node = (o, col) => {
+    const key = `${"spr"[col]}${o.id}`, can = onPick && !o.other, color = col === 0 ? "var(--olive)" : col === 1 ? "var(--bone)" : "var(--brass)", tx = col === 0 ? X[0] - 9 : X[col] + bw + (col === 1 ? 7 : 9);
+    return (
+      <g key={key} opacity={lit && !lit.has(key) ? 0.3 : 1} onMouseEnter={() => setHot(key)} onMouseLeave={() => setHot(null)} onClick={can ? () => onPick(col, o) : undefined} style={can ? { cursor: "pointer" } : undefined}>
+        <title>{`${o.name}: ${col === 0 && !o.plain ? "about " : ""}${fmtUSD(o.total)}, ${pct(o.total / (d.total || 1))}`}</title>
+        <rect x={X[col]} y={o.y} width={bw} height={o.h} rx={Math.min(3, o.h / 2)} fill={color} opacity={col === 1 ? 0.75 : o.plain ? 0.55 : 1} />
+        <text x={tx} y={o.y + o.h / 2 + 4.5} textAnchor={col === 0 ? "end" : "start"} fontSize={13} fill={o.plain ? "var(--muted)" : "var(--bone)"} stroke={col === 1 ? "var(--panel)" : undefined} strokeWidth={col === 1 ? 4 : undefined} strokeLinejoin="round" paintOrder="stroke">{clip(o.name, col === 0 ? 30 : 24)}<tspan fill="var(--muted)" fontSize={12}>{`  ${col === 0 && !o.plain ? "≈ " : ""}${fmtUSDshort(o.total)}`}</tspan></text>
+      </g>);
+  };
+  return (
+    <svg className="fl-chart" viewBox={`0 0 ${W} ${H}`} role="img" onMouseLeave={() => setHot(null)} aria-label={`${name ? `${name}: ` : ""}${fmtUSD(d.total)} went from ${plural(d.counts.sources, "donor")} through ${plural(d.counts.pacs, "PAC")} to ${plural(d.counts.to, "candidate")}.`}>
+      <text x={X[0] + bw} y={16} textAnchor="end" fontSize={13} fontWeight={600} fill="var(--muted)">Who filled the PACs (estimates)</text><text x={X[1] + bw / 2} y={16} textAnchor="middle" fontSize={13} fontWeight={600} fill="var(--muted)">PACs</text><text x={X[2]} y={16} fontSize={13} fontWeight={600} fill="var(--muted)">Candidates paid</text>
+      {links.map((l, i) => <path key={i} d={band(l)} fill={l.left ? "var(--olive)" : "var(--brass)"} opacity={lit ? (lit.has(l.a) && lit.has(l.b) && (l.a === hot || l.b === hot) ? 0.45 : 0.06) : 0.2}><title>{`${l.from} → ${l.to}: ${l.left ? "about " : ""}${fmtUSD(l.total)}`}</title></path>)}
+      {[...A.values()].map((o) => node(o, 0))}{[...B.values()].map((o) => node(o, 1))}{[...C.values()].map((o) => node(o, 2))}
+    </svg>
+  );
+}
+const PAC_KINDS = [["", "All PACs"], ["politician", "Politicians’ PACs"], ["party", "Parties and caucuses"], ["unsorted", "Unclear"], ["interest", "Companies and trade groups"]];
+export function Through({ seed, onCandidate, onOpenDonor, onPac }) {
+  const from = (x) => ({ src: x?.src || "", pac: x?.pac || "", rid: x?.rid || "" });
+  const [cycle, setCycle] = useState("2026"), [kind, setKind] = useState(""), [q, setQ] = useState(""), [f, setF] = useState(from(seed));
+  useEffect(() => { if (seed?.t) setF(from(seed)); }, [seed?.t]); // eslint-disable-line react-hooks/exhaustive-deps
+  const set = (x) => { const n = { ...f, ...x }; setF(n); go({ view: "tennessee", sub: "through", ...n }); };
+  const { d, err } = useGet(`/api/tn/flow/through?${qs({ cycle, kind, q: f.src ? "" : q.trim().length > 1 ? q.trim() : "", ...f })}`);
+  const pick = (col, o) => { if (o.other || (col === 0 && o.plain)) return; set(col === 0 ? { src: o.id } : col === 1 ? { pac: o.id } : { rid: o.id }); };
+  const chip = (label, text, clear, open) => <span className="tx-pill" style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>{label}: <b style={{ fontWeight: 600 }}>{text}</b>{open && <button className="tx-linkbtn" onClick={open}>open ▸</button>}<button className="tx-linkbtn" onClick={clear} aria-label={`Stop showing only ${text}`}>✕</button></span>;
+  const nameOf = (list, id) => list.find((x) => x.id === id)?.name || id;
+  const csv = () => downloadCSV(`tn-donor-pac-candidate-${cycle || "all"}.csv`, ["from", "to", "amount", "what"], [...d.sp.map((l) => [nameOf(d.sources, l.s), nameOf(d.pacs, l.p), l.total, "donor to PAC, estimated share of what the PAC gave"]), ...d.pr.map((l) => [nameOf(d.pacs, l.p), nameOf(d.to, l.r), l.total, "PAC to candidate, as reported"])]);
+  const narrowed = f.src || f.pac || f.rid || (q.trim().length > 1 && !f.src);
+  return (
+    <>
+      <p className="tx-lede">Money that reached state candidates <b>through a PAC</b>: who filled the PAC, the PAC, and the candidates it paid. Click a donor, a PAC or a candidate to see only the money that ran through it.</p>
+      <div className="tx-panel"><div style={row}>
+        <Cycle value={cycle} onChange={setCycle} list={d?.cycles} /><Seg label="Kind of PAC" value={kind} onChange={setKind} options={PAC_KINDS} />
+        <input style={{ ...inputStyle, width: 200 }} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Find a donor behind the PACs" aria-label="Find a donor behind the PACs" disabled={!!f.src} /></div>
+        {(f.src || f.pac || f.rid) && <div style={{ ...row, marginTop: 10 }}><span className="sub">Showing only</span>
+          {f.src && chip("donor", d?.focus?.src || "…", () => set({ src: "" }), d?.focus?.src ? () => onOpenDonor?.(d.focus.src) : null)}
+          {f.pac && chip("PAC", d?.focus?.pac || "…", () => set({ pac: "" }), () => onPac?.(f.pac))}
+          {f.rid && chip("candidate", d?.focus?.to?.join(", ") || "…", () => set({ rid: "" }), d?.focus?.to?.[0] ? () => onCandidate?.(d.focus.to[0]) : null)}</div>}
+      </div>
+      <Err e={err} />
+      {!d && !err && <Busy>Following the money through the PACs</Busy>}
+      {d && !d.total && <div className="fec-empty">No PAC money to candidates matches{cycle ? ` in ${years(cycle)}` : ""}.</div>}
+      {d && d.total > 0 && <>
+        <div className="tx-kpis">
+          <div className="tx-kpi"><span>{narrowed ? "Through these PACs" : "PAC money to candidates"}</span><b>{fmtUSD(d.total)}</b><small>{cycle ? years(cycle) : "every year on file"}{f.src || (q.trim().length > 1 && !f.src) ? " · the chosen donors’ estimated share" : ""}</small></div>
+          <div className="tx-kpi"><span>Donors behind it</span><b>{fmtNum(d.counts.sources)}</b><small>named on the PACs’ own reports</small></div>
+          <div className="tx-kpi"><span>PACs</span><b>{fmtNum(d.counts.pacs)}</b></div>
+          <div className="tx-kpi"><span>Candidates paid</span><b>{fmtNum(d.counts.to)}</b></div>
+        </div>
+        <div className="tx-panel"><ThreeFlow d={d} onPick={pick} />
+          <div className="fl-small"><Bars title="Who filled the PACs (estimates)" items={d.sources} onPick={(o) => pick(0, o)} color="var(--olive)" right={(o) => `${o.plain ? "" : "≈ "}${fmtUSDshort(o.total)}`} /><Bars title="PACs" items={d.pacs} onPick={(o) => pick(1, o)} color="var(--muted)" /><Bars title="Candidates paid" items={d.to} onPick={(o) => pick(2, o)} /></div>
+          <div className="tx-note">The right half is what candidates reported receiving from each PAC. The left half is an <b>estimate</b>: a PAC’s money is pooled, so each donor is given the share they paid into it in that election cycle, and money that came through another politician’s PAC or a party is followed back up to three PACs deep. A company’s or trade group’s own PAC is not followed further. Only state PACs and state candidates are here. <button className="tx-linkbtn" onClick={csv}>CSV</button></div></div>
+      </>}
+    </>
+  );
+}
+
+// =============================================================================================
+//  Shared addresses
+// =============================================================================================
+export function Addresses({ seed, onCandidate, onOpenDonor, onOpenLocal }) {
+  const [cycle, setCycle] = useState("2026"), [pacs, setPacs] = useState(false), [toPacs, setToPacs] = useState(false), [together, setTogether] = useState(false), [q, setQ] = useState(""), [off, setOff] = useState(0), [pick, setPick] = useOpen("addresses", "address", seed);
+  const flag = (set) => (e) => { set(e.target.checked); setOff(0); };
+  const { d, err } = useGet(`/api/tn/flow/addresses?${qs({ cycle, pacs: pacs ? "1" : "", topacs: toPacs ? "1" : "", together: together ? "1" : "", q: q.trim().length > 1 ? q.trim() : "", offset: off || "" })}`);
+  const csv = () => downloadCSV(`tn-shared-addresses-${cycle || "all"}.csv`, ["address", "city", "state", "zip", "organizations", "names", "gave", "gifts", "recipients", "most_giving_to_one_recipient", "last_gift"], d.rows.map((g) => [g.line, g.city, g.state, g.zip, g.orgs, g.names.join(" | "), g.total, g.gifts, g.recipients, g.together, g.last]));
+  return (
+    <>
+      <p className="tx-lede">Companies that gave to candidates <b>from the same street address</b>. Businesses under one owner often share an address, and each can give up to the limit. A shared address is a lead to check, not proof: office towers, law firms and registered agents house many unrelated companies.</p>
+      <div className="tx-panel"><div style={row}>
+        <Cycle value={cycle} onChange={(v) => { setCycle(v); setOff(0); }} list={d?.cycles} />
+        <input style={{ ...inputStyle, width: 220 }} value={q} onChange={(e) => { setQ(e.target.value); setOff(0); }} placeholder="Street, city, ZIP or company" aria-label="Street, city, ZIP or company" />
+        <label className="sub"><input type="checkbox" checked={together} onChange={flag(setTogether)} /> Only where two or more gave to the same candidate</label>
+        <label className="sub"><input type="checkbox" checked={toPacs} onChange={flag(setToPacs)} /> Count gifts to PACs and parties too</label>
+        <label className="sub"><input type="checkbox" checked={pacs} onChange={flag(setPacs)} /> Include PACs among the givers</label></div></div>
+      <Err e={err} />
+      {pick && <Address key={pick} id={pick} cycle={cycle} pacs={pacs} toPacs={toPacs} onClose={() => setPick("")} onCandidate={onCandidate} onOpenDonor={onOpenDonor} onOpenLocal={onOpenLocal} />}
+      {!d && !err && <Busy>Grouping the addresses</Busy>}
+      {d && !d.rows.length && <div className="fec-empty">No address has two organizations giving{cycle ? ` in ${years(cycle)}` : ""}.</div>}
+      {d?.rows.length > 0 && <>
+        <div className="tx-kpis"><div className="tx-kpi"><span>Addresses with two or more</span><b>{fmtNum(d.total)}</b><small>{cycle ? years(cycle) : "every year on file"}</small></div><div className="tx-kpi"><span>Given from them</span><b>{fmtUSDshort(d.amount)}</b></div></div>
+        <div className="tx-panel" style={{ padding: 0, overflow: "hidden" }}><div className="fec-table-wrap"><table className="fec-table">
+          <thead><tr><th>Address</th><th>Organizations there</th><th style={{ textAlign: "right" }}>Gave</th><th style={{ textAlign: "right" }}>To how many</th><th style={{ textAlign: "right" }}>Most giving to one</th><th>Last gift</th></tr></thead>
+          <tbody>{d.rows.map((g) => <tr key={g.key}>
+            <td><button className="tx-linkbtn" style={link} onClick={() => setPick(g.key)}>{g.line}</button><div className="sub">{[[g.city, g.state].filter(Boolean).join(", "), g.zip].filter(Boolean).join(" ")}</div></td>
+            <td>{g.names.join("; ")}{g.orgs > g.names.length && <span className="sub"> and {fmtNum(g.orgs - g.names.length)} more</span>}<div className="sub">{plural(g.orgs, "organization")}</div></td>
+            <td style={num}>{fmtUSD(g.total)}<div className="sub">{plural(g.gifts, "gift")}</div></td><td style={num}>{fmtNum(g.recipients)}</td>
+            <td style={num}>{g.together > 1 ? `${g.together} of ${g.orgs}` : "—"}</td><td style={{ whiteSpace: "nowrap" }}>{g.last || "—"}</td></tr>)}</tbody></table></div></div>
+        <Pager offset={d.offset} size={100} total={d.total} onGo={setOff} />
+      </>}
+      <div className="tx-note">Addresses come from the line each donor has on the campaign report: state reports that have been read, and county and city reports filed with an address. Suite and floor numbers are set aside, so a group is a building; open one to see each suite. Only names that say they are an organization (LLC, Inc, Company and the like) are grouped, so some businesses are missed and households are left out. “Most giving to one” is how many of the organizations gave to the same candidate or committee. {d?.rows.length > 0 && <button className="tx-linkbtn" onClick={csv}>CSV</button>}</div>
+    </>
+  );
+}
+function Address({ id, cycle, pacs, toPacs, onClose, onCandidate, onOpenDonor, onOpenLocal }) {
+  const { d, err } = useGet(`/api/tn/flow/address?${qs({ key: id, cycle, pacs: pacs ? "1" : "", topacs: toPacs ? "1" : "" })}`), ref = useReveal(id);
+  const open = (r) => (r.src === "local" ? onOpenLocal?.(r.rid) : onCandidate?.(r.name || r.to));
+  return (
+    <Panel title={d ? d.line : "Address"} sub={d ? [[d.city, d.state].filter(Boolean).join(", "), d.zip, cycle ? years(cycle) : "every year on file"].filter(Boolean).join(" · ") : ""} onClose={onClose} refTo={ref}>
+      <Err e={err} />{!d && !err && <span className="fec-spin">Reading the gifts from this address</span>}
+      {d && <>
+        <div className="tx-kpis"><div className="tx-kpi"><span>Organizations</span><b>{fmtNum(d.members.length)}</b></div><div className="tx-kpi"><span>Gave</span><b>{fmtUSD(d.total)}</b><small>{plural(d.giftCount, "gift")}</small></div><div className="tx-kpi"><span>Candidates and committees paid</span><b>{fmtNum(d.recipients.length)}</b></div></div>
+        <div className="tx-cols">
+          <Bars title="Who gave from here" items={d.members.map((m) => ({ ...m, sub: [m.names.length > 1 ? `also written ${m.names.slice(1).join("; ")}` : "", m.units.length ? `suite ${m.units.join(", ")}` : "", plural(m.n, "gift"), m.pac ? "PAC" : ""].filter(Boolean).join(" · ") }))} onPick={(m) => onOpenDonor?.(m.name)} color="var(--olive)" />
+          <Bars title="Whom they gave to" note="Listed first: those that more than one of these organizations gave to." items={d.recipients.slice(0, 40).map((r) => ({ ...r, key: `${r.src}${r.rid}`, sub: [r.from > 1 ? `${r.from} of the ${d.members.length} gave` : "", r.src === "local" ? r.office || "county or city" : seat(r)].filter(Boolean).join(" · "), pick: r.src === "local" ? !!r.rid : r.office !== "PAC" }))} onPick={open} />
+        </div>
+        <div className="tx-panel" style={{ padding: 0, overflow: "hidden" }}><div className="fec-table-wrap" style={{ maxHeight: 460, overflowY: "auto" }}><table className="fec-table">
+          <thead><tr><th>Date</th><th>From</th><th>Gave to</th><th style={{ textAlign: "right" }}>Amount</th></tr></thead>
+          <tbody>{d.gifts.map((g, i) => <tr key={i}><td style={{ whiteSpace: "nowrap" }}>{g.date || "undated"}</td><td>{g.name}{g.unit && <span className="sub"> · suite {g.unit}</span>}</td><td>{g.to}<div className="sub">{g.src === "local" ? g.office || "county or city" : seat(g)}</div></td><td style={num}>{fmtUSD(g.amount)}</td></tr>)}</tbody></table></div></div>
+        {d.giftCount > d.gifts.length && <div className="tx-note">The newest {fmtNum(d.gifts.length)} of {fmtNum(d.giftCount)} gifts are listed.</div>}
+      </>}
+    </Panel>
   );
 }

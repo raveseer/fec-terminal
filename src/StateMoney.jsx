@@ -2,7 +2,7 @@
 // gifts legislators received around each bill they voted on. Facts and dates only; nothing is scored.
 import { go } from "./route.js";
 import { useEffect, useRef, useState } from "react";
-import { post, qs, inputStyle, num, row, plural, partyPill, Seg, useGet, Pager } from "./parts.jsx";
+import { post, qs, inputStyle, num, row, plural, partyPill, Seg, useGet, Pager, Cycle, years } from "./parts.jsx";
 import { fmtUSD, fmtUSDshort, fmtNum, timeAgo, downloadCSV } from "./lib.js";
 
 const DAYS = [30, 60, 90, 180];
@@ -13,9 +13,9 @@ const Days = ({ value, onChange, what }) => <label className="sub" style={{ disp
 // =============================================================================================
 //  One company
 // =============================================================================================
-function Company({ id, onClose, onOpenDonor, onChanged }) {
+function Company({ id, cycle, to, onClose, onOpenDonor, onChanged }) {
   const [days, setDays] = useState(90), [near, setNear] = useState(false), [busy, setBusy] = useState(false), [err2, setErr] = useState(null);
-  const { d, err, reload } = useGet(id ? `/api/tn/paid/company?${qs({ key: id, days, near: near ? "1" : "" })}` : null);
+  const { d, err, reload } = useGet(id ? `/api/tn/paid/company?${qs({ key: id, days, near: near ? "1" : "", cycle, to })}` : null);
   const ref = useRef(null);
   useEffect(() => { ref.current?.scrollIntoView({ behavior: "smooth", block: "start" }); }, [id]);
   const settle = async (org, decision) => { setBusy(true); setErr(null); try { await post("/api/tn/paid/link", { org, payee: org, decision }); await reload(); onChanged?.(); } catch (e) { setErr(e.message); } finally { setBusy(false); } };
@@ -32,7 +32,8 @@ function Company({ id, onClose, onOpenDonor, onChanged }) {
           <div className="tx-kpis">
             <div className="tx-kpi"><span>State contracts</span><b>{d.contracts.length ? fmtUSDshort(d.contractTotal) : "—"}</b><small>{plural(d.contracts.length, "contract")}, at their maximum value</small></div>
             <div className="tx-kpi"><span>State grants</span><b>{d.incentives.length ? fmtUSDshort(d.incentiveTotal) : "—"}</b><small>{plural(d.incentives.length, "FastTrack project")}</small></div>
-            <div className="tx-kpi"><span>Given to state candidates</span><b>{fmtUSD(d.given)}</b><small>{plural(d.gifts, "gift")}</small></div>
+            <div className="tx-kpi"><span>Paid by the state</span><b>{d.paidBy.length ? fmtUSDshort(d.paid) : "—"}</b><small>{d.paidBy.length ? `checkbook, fiscal ${d.paidBy[d.paidBy.length - 1].fy} to ${d.paidBy[0].fy}` : "not in the checkbook years on file"}</small></div>
+            <div className="tx-kpi"><span>Given{d.cycle ? ` in ${years(d.cycle)}` : ""}</span><b>{fmtUSD(d.given)}</b><small>{plural(d.gifts, "gift")}{d.toPacs > 0 ? `, ${fmtUSD(d.toPacs)} of it to politicians’ PACs and parties` : ""}</small></div>
             <div className="tx-kpi"><span>Within {d.days} days</span><b>{fmtUSD(d.near)}</b><small>of a contract start or a grant</small></div>
           </div>
           <div style={{ ...row, marginTop: 12 }}><Days value={days} onChange={setDays} what="a contract start or grant" /><label className="sub"><input type="checkbox" checked={near} onChange={(e) => setNear(e.target.checked)} /> Only those gifts</label></div>
@@ -48,12 +49,14 @@ function Company({ id, onClose, onOpenDonor, onChanged }) {
               <tbody>
                 {d.incentives.map((r, i) => <tr key={`i${i}`}><td style={{ whiteSpace: "nowrap" }}>{r.landed || "—"}</td><td>FastTrack grant, {r.county} County<div className="sub">{plural(r.jn || 0, "new job")} pledged{r.status === "pending" ? " · not under contract yet" : ""}</div></td><td style={num}>{fmtUSD(r.total)}</td></tr>)}
                 {d.contracts.map((r) => <tr key={r.contract}><td style={{ whiteSpace: "nowrap" }}>{r.begin || "—"}</td><td>{r.descr || r.type}<div className="sub">#{r.contract} · ends {r.expire || "—"}</div></td><td style={num}>{fmtUSD(r.amount)}</td></tr>)}
+                {d.paidBy.map((r) => <tr key={`p${r.fy}`}><td style={{ whiteSpace: "nowrap" }}>fiscal {r.fy}</td><td>Paid by the state<div className="sub">state checkbook, July {r.fy - 1} to June {r.fy}</div></td><td style={num}>{fmtUSD(r.amount)}</td></tr>)}
+                {!d.contracts.length && !d.incentives.length && !d.paidBy.length && <tr><td colSpan={3} className="sub">Nothing on the state’s lists.</td></tr>}
               </tbody></table></div></div>
             <div className="tx-panel"><h3>Who received it</h3><ol className="tx-rank">{d.recipients.slice(0, 25).map((r) => <li key={r.rid}><span className="nm">{r.recipient}<span className="sub"> · {[r.office.replace("House of Representatives", "House"), r.district && Number(r.district)].filter(Boolean).join(" ")}</span></span><span className="amt">{fmtUSD(r.total)}</span></li>)}</ol></div>
           </div>
           <div className="tx-panel" style={{ padding: 0, overflow: "hidden" }}><div className="fec-table-wrap" style={{ maxHeight: 520, overflowY: "auto" }}><table className="fec-table">
             <thead><tr><th>Date</th><th>Donor</th><th>Gave to</th><th style={{ textAlign: "right" }}>Amount</th><th>Nearest contract start or grant</th></tr></thead>
-            <tbody>{d.list.map((g, i) => <tr key={i}><td style={{ whiteSpace: "nowrap" }}>{g.date || "undated"}</td><td><button className="tx-linkbtn" style={{ color: "var(--bone)" }} onClick={() => onOpenDonor?.(g.name)}>{g.name}</button><div className="sub">{g.self ? "the company or its PAC" : "employee"}</div></td><td>{g.recipient}<div className="sub">{g.office}</div></td><td style={num}>{fmtUSD(g.amount)}</td>
+            <tbody>{d.list.map((g, i) => <tr key={i}><td style={{ whiteSpace: "nowrap" }}>{g.date || "undated"}</td><td><button className="tx-linkbtn" style={{ color: "var(--bone)" }} onClick={() => onOpenDonor?.(g.name)}>{g.name}</button><div className="sub">{g.self ? "the company or its PAC" : "employee"}</div></td><td>{g.recipient}<div className="sub">{g.pac ? "a politician’s PAC, a party or a caucus" : g.office}</div></td><td style={num}>{fmtUSD(g.amount)}</td>
               <td>{g.near ? <>{apart(g.near.days, g.near.what === "grant" ? "a grant" : `contract #${g.near.ref}`)}<div className="sub">{g.near.date} · {fmtUSDshort(g.near.amount)}</div></> : <span className="sub">—</span>}</td></tr>)}</tbody></table></div></div>
           {d.gifts > d.list.length && <div className="tx-note">The newest {fmtNum(d.list.length)} of {fmtNum(d.gifts)} gifts are listed.</div>}
         </>
@@ -63,43 +66,51 @@ function Company({ id, onClose, onOpenDonor, onChanged }) {
 }
 
 function Companies({ seed, onOpenDonor, onNames }) {
-  const [f, setF] = useState({ q: "", who: "", office: "", days: 90, near: "", public: "", sort: "given" }), [off, setOff] = useState(0), [open, setOpen] = useState(seed?.company || null);
+  const [f, setF] = useState({ q: "", who: "", office: "", days: 90, near: "", public: "", sort: "given", cycle: "", to: "", min: "100000" }), [off, setOff] = useState(0), [open, setOpen] = useState(seed?.company || null);
   useEffect(() => { if (seed?.t) setOpen(seed.company || null); }, [seed?.t]); // eslint-disable-line react-hooks/exhaustive-deps
   const moved = useRef(false);
   useEffect(() => { if (open) moved.current = true; if (moved.current) go({ view: "tennessee", sub: "paid", company: open }); }, [open]);
   const set = (k) => (v) => { setF((x) => ({ ...x, [k]: v })); setOff(0); };
   const { d, err, busy, reload } = useGet(`/api/tn/paid?${qs({ ...f, offset: off || "" })}`);
-  const csv = () => downloadCSV("tn-state-paid-donors.csv", ["company", "contracts", "contract_maximum", "grants", "grant_total", "given_to_state_candidates", "by_company_or_pac", "by_employees", `within_${f.days}_days`, "gifts", "last_gift"], (d?.rows || []).map((r) => [r.names.join(" | "), r.contracts, r.contractTotal, r.incentives, r.incentiveTotal, r.given, r.self, r.staff, r.near, r.gifts, r.last]));
+  // the state checkbook is read in the background; asking how far it has got also starts it
+  const [bookTick, setBookTick] = useState(0), book = useGet(`/api/tn/state/payments?t=${bookTick}`).d, wasReading = useRef(false);
+  useEffect(() => { if (!book?.reading) { if (wasReading.current) { wasReading.current = false; reload(); } return undefined; } wasReading.current = true; const t = setTimeout(() => setBookTick((n) => n + 1), 8000); return () => clearTimeout(t); }, [book]); // eslint-disable-line react-hooks/exhaustive-deps
+  const paidLabel = d?.paidYears ? `fiscal ${d.paidYears[0]} and ${d.paidYears[1]}` : book?.from ? `fiscal ${book.from} to ${book.to}` : "state checkbook";
+  const csv = () => downloadCSV(`tn-state-paid-donors${f.cycle ? `-${f.cycle}` : ""}.csv`, ["company", "contracts", "contract_maximum", "grants", "grant_total", `paid_by_state_${paidLabel.replace(/\W+/g, "_")}`, "given", "to_politicians_pacs_and_parties", "by_company_or_pac", "by_employees", `within_${f.days}_days`, "gifts", "last_gift"], (d?.rows || []).map((r) => [r.names.join(" | "), r.contracts, r.contractTotal, r.incentives, r.incentiveTotal, r.paid, r.given, r.toPacs, r.self, r.staff, r.near, r.gifts, r.last]));
   return (
     <>
-      {open && <Company id={open} onClose={() => setOpen(null)} onOpenDonor={onOpenDonor} onChanged={reload} />}
+      {open && <Company id={open} cycle={f.cycle} to={f.to} onClose={() => setOpen(null)} onOpenDonor={onOpenDonor} onChanged={reload} />}
       <div className="tx-panel"><div style={row}>
         <input style={{ ...inputStyle, width: 220 }} value={f.q} onChange={(e) => set("q")(e.target.value)} placeholder="Company name" aria-label="Company name" />
+        <Cycle value={f.cycle} onChange={set("cycle")} list={d?.cycles} />
         <Seg label="Who gave" value={f.who} onChange={set("who")} options={[["", "Everyone"], ["self", "Company or PAC"], ["staff", "Employees"]]} />
+        <Seg label="Gave to" value={f.to} onChange={set("to")} options={[["", "Candidates and PACs"], ["cand", "Candidates"], ["pac", "Politicians’ PACs and parties"]]} />
         <select style={inputStyle} value={f.office} onChange={(e) => set("office")(e.target.value)} aria-label="Office"><option value="">Every state office</option><option value="governor">Governor</option><option value="senate">State Senate</option><option value="house">State House</option></select>
-        <select style={inputStyle} value={f.sort} onChange={(e) => set("sort")(e.target.value)} aria-label="Sort"><option value="given">Most given</option><option value="near">Most given near a contract or grant</option><option value="state">Most state money</option><option value="last">Latest gift</option><option value="name">Name</option></select>
+        <select style={inputStyle} value={f.sort} onChange={(e) => set("sort")(e.target.value)} aria-label="Sort"><option value="given">Most given</option><option value="near">Most given near a contract or grant</option><option value="state">Largest contracts and grants</option><option value="paid">Most paid by the state</option><option value="last">Latest gift</option><option value="name">Name</option></select>
+        <select style={inputStyle} value={f.min} onChange={(e) => set("min")(e.target.value)} aria-label="State money"><option value="">Any amount of state money</option><option value="100000">$100,000 or more from the state</option><option value="1000000">$1 million or more from the state</option></select>
         <select style={inputStyle} value={f.public} onChange={(e) => set("public")(e.target.value)} aria-label="Kind"><option value="">Companies and nonprofits</option><option value="1">Governments, schools and utilities</option></select>
       </div>
       <div style={{ ...row, marginTop: 10 }}><Days value={f.days} onChange={set("days")} what="a contract start or grant" /><label className="sub"><input type="checkbox" checked={f.near === "1"} onChange={(e) => set("near")(e.target.checked ? "1" : "")} /> Only gifts in that window</label>
-        {busy && <span className="fec-spin" />}{d?.toCheck > 0 && <button className="tx-linkbtn" style={{ marginLeft: "auto" }} onClick={onNames}>{fmtNum(d.toCheck)} more names may be one of these companies ▸</button>}</div></div>
+        {busy && <span className="fec-spin" />}{book?.reading && <span className="sub"><span className="fec-spin" /> Reading the state checkbook for fiscal {book.reading}</span>}{book?.error && !book.reading && <span className="sub" style={{ color: "var(--warn)" }}>The state checkbook could not be read: {book.error}</span>}{d?.toCheck > 0 && <button className="tx-linkbtn" style={{ marginLeft: "auto" }} onClick={onNames}>{fmtNum(d.toCheck)} more names may be one of these companies ▸</button>}</div></div>
       {err && <div className="fec-error" role="alert">{err}</div>}
       {d && <>
         <div className="tx-kpis">
           <div className="tx-kpi"><span>{f.public ? "Public bodies" : "Companies"} with donors</span><b>{fmtNum(d.total)}</b><small>of {fmtNum(d.payees)} the state pays</small></div>
-          <div className="tx-kpi"><span>Given to state candidates</span><b>{fmtUSDshort(d.totals.given)}</b></div>
+          <div className="tx-kpi"><span>Given{f.cycle ? ` in ${years(f.cycle)}` : ""}</span><b>{fmtUSDshort(d.totals.given)}</b><small>{f.to === "pac" ? "to politicians’ PACs, parties and caucuses" : f.to === "cand" ? "to state candidates" : `${fmtUSDshort(d.totals.toPacs)} of it to politicians’ PACs and parties`}</small></div>
           <div className="tx-kpi"><span>By the company or its PAC</span><b>{fmtUSDshort(d.totals.self)}</b><small>employees gave {fmtUSDshort(d.totals.staff)}</small></div>
           <div className="tx-kpi"><span>Within {d.days} days</span><b>{fmtUSDshort(d.totals.near)}</b><small>{plural(d.totals.nearGifts, "gift")} near a contract start or grant</small></div>
         </div>
         {!d.rows.length ? <div className="fec-empty">Nothing matches.</div> :
           <div className="tx-panel" style={{ padding: 0, overflow: "hidden" }}><div className="fec-table-wrap"><table className="fec-table">
-            <thead><tr><th>Company</th><th style={{ textAlign: "right" }}>Contracts and grants</th><th style={{ textAlign: "right" }}>Company or PAC gave</th><th style={{ textAlign: "right" }}>Employees gave</th><th style={{ textAlign: "right" }}>Within {d.days} days</th><th>Last gift</th></tr></thead>
+            <thead><tr><th>Company</th><th style={{ textAlign: "right" }}>Contracts and grants</th><th style={{ textAlign: "right" }}>Paid by the state<div className="sub" style={{ fontWeight: 400 }}>{paidLabel}</div></th><th style={{ textAlign: "right" }}>Company or PAC gave</th><th style={{ textAlign: "right" }}>Employees gave</th><th style={{ textAlign: "right" }}>Within {d.days} days</th><th>Last gift</th></tr></thead>
             <tbody>{d.rows.map((r) => <tr key={r.key}>
               <td><button className="tx-linkbtn" style={{ color: "var(--bone)", fontWeight: 600 }} onClick={() => setOpen(r.key)}>{r.name}</button>{r.lobbies && <span className="tx-pill" style={{ marginLeft: 6 }} title="On the state lobbying roster">lobbies</span>}{r.oneWord && <span className="tx-pill" style={{ marginLeft: 6, borderColor: "var(--warn)", color: "var(--warn)" }} title="Matched on a one-word name, which another business could share">check the name</span>}{r.approved > 0 && <span className="tx-pill" style={{ marginLeft: 6 }}>joined by you</span>}</td>
-              <td style={num}>{fmtUSDshort(r.contractTotal + r.incentiveTotal)}<div className="sub">{[r.contracts ? plural(r.contracts, "contract") : "", r.incentives ? plural(r.incentives, "grant") : ""].filter(Boolean).join(", ")}</div></td>
+              <td style={num}>{r.contracts || r.incentives ? fmtUSDshort(r.contractTotal + r.incentiveTotal) : "—"}<div className="sub">{[r.contracts ? plural(r.contracts, "contract") : "", r.incentives ? plural(r.incentives, "grant") : ""].filter(Boolean).join(", ")}</div></td>
+              <td style={num}>{r.paid ? fmtUSDshort(r.paid) : "—"}</td>
               <td style={num}>{r.self ? fmtUSD(r.self) : "—"}</td><td style={num}>{r.staff ? fmtUSD(r.staff) : "—"}{r.people > 0 && <div className="sub">{plural(r.people, "person", "people")}</div>}</td>
               <td style={num}>{r.near ? fmtUSD(r.near) : "—"}{r.nearGifts > 0 && <div className="sub">{plural(r.nearGifts, "gift")}</div>}</td><td style={{ whiteSpace: "nowrap" }}>{r.last || "—"}</td></tr>)}</tbody></table></div></div>}
         <Pager offset={d.offset} size={100} total={d.total} onGo={setOff} />
-        <div className="tx-note">Contracts are the state’s list of contracts now on file, so a company whose contracts have ended is missing. Amounts are the most each contract can pay, not what was paid. A company with many contracts has one starting near almost any date, so a nearby gift says little there. Gifts are to state candidates’ own accounts. Employees are people who wrote that employer on a campaign report, and may have given for reasons that have nothing to do with it. <button className="tx-linkbtn" onClick={csv}>CSV</button></div>
+        <div className="tx-note">Contracts are the state’s list of contracts now on file, and their amounts are the most each can pay. “Paid by the state” is what the state checkbook shows was paid{book?.from ? `, for fiscal years ${book.from} to ${book.to}` : ""} (a fiscal year runs July to June); it leaves out payments under ${fmtNum(book?.min || 1000)} dollars in a year and names that read as a person’s. A company with many contracts has one starting near almost any date, so a nearby gift says little there. Gifts are to state candidates’ own accounts and to politicians’ own PACs, parties and caucuses; a company’s staff paying into its own PAC is not counted. Employees are people who wrote that employer on a campaign report, and may have given for reasons that have nothing to do with it. <button className="tx-linkbtn" onClick={csv}>CSV</button></div>
       </>}
     </>
   );

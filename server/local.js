@@ -858,6 +858,33 @@ export function registerLocal(app) {
     res.json({ rows, total: agg.n, amount: agg.total });
   });
 
+  // ---- late money: the short reports filed in the last days before an election ----
+  // A gift listed there is usually repeated in the next full report, where it is counted; here every late
+  // gift is shown once with what became of it: counted, counted in the later report, or waiting for review.
+  app.get("/api/tn/local/late", (req, res) => {
+    const sub = qstr(req.query.sub), year = /^\d{4}$/.test(qstr(req.query.year)) ? qstr(req.query.year) : "", words = normName(qstr(req.query.q)).split(" ").filter(Boolean).slice(0, 4), min = Math.max(0, Number(req.query.min) || 0);
+    const where = ["d.kind = 'interim'"], args = [];
+    if (sub) { where.push("d.sub = ?"); args.push(sub); }
+    if (year) { where.push("substr(d.submitted, 1, 4) = ?"); args.push(year); }
+    const w = where.join(" AND "), round = (v) => Math.round(v * 100) / 100;
+    const docs = db.prepare(`SELECT d.doc_id id, d.sub, d.filer_id filerId, d.name, d.submitted filed, d.efiled, d.extract_status status, COALESCE(f.display, d.name) filer, f.office, COALESCE(f.county, s.county) county
+      FROM local_doc d JOIN local_source s ON s.sub = d.sub LEFT JOIN local_filer f ON f.filer_id = d.filer_id WHERE ${w} ORDER BY d.submitted DESC, d.doc_id`).all(...args).map((d) => ({ ...d, efiled: !!d.efiled, gifts: 0, total: 0, biggest: 0, held: 0 }));
+    const byDoc = new Map(docs.map((d) => [d.id, d])), gifts = [], t = { gifts: 0, amount: 0, counted: 0, repeat: 0, held: 0, heldAmount: 0 };
+    for (const i of db.prepare(`SELECT i.id, i.doc_id docId, i.kind, i.name, i.norm, i.date, i.amount, i.city, i.state, i.employer, i.occupation, i.review FROM local_item i JOIN local_doc d ON d.doc_id = i.doc_id
+      WHERE ${w} AND i.kind IN ('contribution','inkind','loan') AND i.review != 'rejected'`).iterate(...args)) {
+      const d = byDoc.get(i.docId), state = i.review === "repeat" ? "repeat" : i.review === "pending" ? "held" : "counted";
+      if (!d) continue;
+      d.gifts++; d.total += i.amount; if (i.amount > d.biggest) d.biggest = i.amount; if (state === "held") d.held++;
+      if (i.amount < min || !words.every((x) => (i.norm || "").includes(x))) continue;
+      t.gifts++; t.amount += i.amount; t[state]++; if (state === "held") t.heldAmount += i.amount;
+      gifts.push({ id: i.id, docId: i.docId, kind: i.kind, name: i.name, date: i.date, amount: i.amount, city: i.city, state: i.state, employer: i.employer, occupation: i.occupation, became: state, filer: d.filer, filerId: d.filerId, office: d.office, county: d.county, filed: d.filed });
+    }
+    gifts.sort(qstr(req.query.sort) === "amount" ? (a, b) => b.amount - a.amount : (a, b) => String(b.filed || "").localeCompare(String(a.filed || "")) || b.amount - a.amount);
+    res.json({ reports: docs.map((d) => ({ ...d, total: round(d.total) })), gifts: gifts.slice(0, 500), totals: { ...t, amount: round(t.amount), heldAmount: round(t.heldAmount), reports: docs.length, read: docs.filter((d) => d.status === "done" || d.efiled).length, unread: docs.filter((d) => d.status === "none" && !d.efiled).length, failed: docs.filter((d) => d.status === "failed").length },
+      counties: db.prepare("SELECT d.sub, s.county, COUNT(*) n FROM local_doc d JOIN local_source s ON s.sub = d.sub WHERE d.kind = 'interim' GROUP BY d.sub ORDER BY n DESC").all(),
+      years: db.prepare("SELECT DISTINCT substr(submitted, 1, 4) y FROM local_doc WHERE kind = 'interim' AND submitted IS NOT NULL ORDER BY y DESC").all().map((r) => r.y).filter((y) => /^\d{4}$/.test(y)) });
+  });
+
   // ---- one document: its rows, flags and page images ----
   const docOut = (id) => {
     const d = db.prepare("SELECT d.*, f.display filer, f.office, COALESCE(f.county, s.county) county FROM local_doc d LEFT JOIN local_filer f ON f.filer_id = d.filer_id JOIN local_source s ON s.sub = d.sub WHERE d.doc_id = ?").get(id);

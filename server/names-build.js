@@ -8,7 +8,8 @@ import { DatabaseSync } from "node:sqlite";
 import { wordsOf } from "./names.js";
 import { mergeDonorGroups } from "./identity.js";
 import { buildGifts } from "./paid.js";
-import { buildFlows } from "./flows.js";
+import { buildFlows, pacKinds } from "./flows.js";
+import { buildAddresses } from "./address.js";
 import { parseLocal, nameKey, compatible, weigh, isPlaceholder } from "./merge.js";
 
 const [from, to] = process.argv.slice(2), t0 = Date.now();
@@ -104,9 +105,17 @@ if (has.has("local_item")) {
   }
 }
 // ---- gifts to state candidates by company and by date, for State money (server/paid.js, server/bills.js) ----
-const { gifts } = buildGifts(src, out, has);
+// politicians' own PACs, parties and caucuses: a gift to one of them is a gift to a politician by another door
+const passOn = (() => {
+  if (!has.has("tn_entity")) return new Set();
+  const ents = src.prepare("SELECT tn_id id, kind, name, officers, MAX(year) year FROM tn_entity GROUP BY tn_id").all(), kinds = pacKinds(ents.filter((e) => e.kind === "pac"), ents.filter((e) => e.kind === "candidate"));
+  return new Set([...kinds].filter(([, k]) => k.kind === "politician" || k.kind === "party").map(([id]) => id));
+})();
+const { gifts } = buildGifts(src, out, has, { passOn });
 // ---- industries, PAC tracing, spending and lobbyists (server/flows.js) ----
 const flows = buildFlows(src, out, has);
+// ---- organizations that give from the same street address (server/address.js) ----
+const addresses = buildAddresses(src, out, has);
 out.exec("COMMIT; INSERT INTO fts(fts) VALUES ('optimize');");
 out.close(); src.close();
-console.log(JSON.stringify({ names: id, pairs, gifts, flows, counts, seconds: Math.round((Date.now() - t0) / 100) / 10 }));
+console.log(JSON.stringify({ names: id, pairs, gifts, flows, addresses, counts, seconds: Math.round((Date.now() - t0) / 100) / 10 }));

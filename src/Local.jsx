@@ -4,6 +4,7 @@
 import { go } from "./route.js";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { fmtUSD, fmtNum, timeAgo, downloadCSV, getJSON } from "./lib.js";
+import { useGet, qs, plural } from "./parts.jsx";
 
 const post = (url, body) => getJSON(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
 const inputStyle = { background: "var(--ink)", color: "var(--bone)", border: "1px solid var(--line)", padding: "7px 10px", fontSize: 13, borderRadius: "var(--radius-sm)", minWidth: 0 };
@@ -619,6 +620,62 @@ export default function Local({ seed }) {
           </div>
         </>
       )}
+    </>
+  );
+}
+
+// =============================================================================================
+//  Late money: gifts reported in the last days before an election
+// =============================================================================================
+const BECAME = { counted: ["counted", "var(--olive)", "Counted in the totals from this report"], repeat: ["in the next report", "var(--muted)", "The same gift is in a later full report and is counted there, once"], held: ["waiting for review", "var(--warn)", "Read from a scanned page and not yet confirmed, so it is in no total"] };
+export function LateMoney({ onOpenLocal }) {
+  const [f, setF] = useState({ sub: "", year: "", q: "", min: "", sort: "" }), [view, setView] = useState("gifts"), [docId, setDocId] = useState(null), [tick, setTick] = useState(0);
+  const set = (k) => (v) => setF((x) => ({ ...x, [k]: v }));
+  const { d, err } = useGet(`/api/tn/local/late?${qs({ ...f, q: f.q.trim().length > 1 ? f.q.trim() : "", t: tick || "" })}`);
+  const right = { textAlign: "right", fontFamily: "var(--font-num)", whiteSpace: "nowrap" }, t = d?.totals;
+  const csv = () => downloadCSV("tn-local-late-gifts.csv", ["report_filed", "gift_date", "donor", "amount", "kind", "city", "state", "employer", "occupation", "given_to", "office", "county", "status"], (d?.gifts || []).map((g) => [g.filed, g.date, g.name, g.amount, g.kind, g.city, g.state, g.employer, g.occupation, g.filer, g.office, g.county, BECAME[g.became][0]]));
+  const openDoc = (id) => { setDocId(id); window.scrollTo({ top: 0, behavior: "smooth" }); };
+  return (
+    <>
+      <p className="tx-lede">Large gifts that arrive in the <b>last ten days before an election</b> are reported at once on a short interim report, days before the next full report. These are the ones the county election commissions have posted.</p>
+      {docId && <DocReview docId={docId} onClose={() => setDocId(null)} onChanged={() => setTick((n) => n + 1)} />}
+      <div className="tx-panel"><div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+        <select style={inputStyle} value={f.sub} onChange={(e) => set("sub")(e.target.value)} aria-label="County"><option value="">Every county ({fmtNum((d?.counties || []).reduce((a, c) => a + c.n, 0))} reports)</option>{(d?.counties || []).map((c) => <option key={c.sub} value={c.sub}>{c.county} ({c.n})</option>)}</select>
+        <select style={inputStyle} value={f.year} onChange={(e) => set("year")(e.target.value)} aria-label="Year filed"><option value="">Every year</option>{(d?.years || []).map((y) => <option key={y} value={y}>{y}</option>)}</select>
+        <div className="tx-seg" role="group" aria-label="Show">{[["gifts", "Gifts"], ["reports", "Reports"]].map(([v, l]) => <button key={v} aria-pressed={view === v} onClick={() => setView(v)}>{l}</button>)}</div>
+        {view === "gifts" && <><input style={{ ...inputStyle, width: 180 }} value={f.q} onChange={(e) => set("q")(e.target.value)} placeholder="Donor name" aria-label="Donor name" />
+          <select style={inputStyle} value={f.min} onChange={(e) => set("min")(e.target.value)} aria-label="Smallest gift"><option value="">Any amount</option><option value="1000">$1,000 and up</option><option value="2500">$2,500 and up</option><option value="5000">$5,000 and up</option></select>
+          <select style={inputStyle} value={f.sort} onChange={(e) => set("sort")(e.target.value)} aria-label="Order"><option value="">Newest report first</option><option value="amount">Largest first</option></select></>}
+      </div></div>
+      {err && <div className="fec-error" role="alert">{err}</div>}
+      {!d && !err && <div className="fec-empty"><span className="fec-spin">Reading the late reports</span></div>}
+      {d && <>
+        <div className="tx-kpis">
+          <div className="tx-kpi"><span>Late reports</span><b>{fmtNum(t.reports)}</b><small>{fmtNum(t.read)} read{t.unread ? `, ${fmtNum(t.unread)} waiting for the reader` : ""}{t.failed ? `, ${fmtNum(t.failed)} could not be read` : ""}</small></div>
+          <div className="tx-kpi"><span>Late gifts and loans</span><b>{fmtUSD(t.amount)}</b><small>{plural(t.gifts, "gift")}{f.q.trim().length > 1 || f.min ? " matching" : ""}</small></div>
+          <div className="tx-kpi"><span>Waiting for review</span><b>{fmtUSD(t.heldAmount)}</b><small>{plural(t.held, "gift")} read from scanned pages</small></div>
+          <div className="tx-kpi"><span>Also in a later report</span><b>{fmtNum(t.repeat)}</b><small>counted there, not twice</small></div>
+        </div>
+        {view === "gifts" && (!d.gifts.length ? <div className="fec-empty">No late gift matches.</div> :
+          <div className="tx-panel" style={{ padding: 0, overflow: "hidden" }}><div className="fec-table-wrap"><table className="fec-table">
+            <thead><tr><th>Report filed</th><th>Donor</th><th style={{ textAlign: "right" }}>Amount</th><th>Given to</th><th>What became of it</th></tr></thead>
+            <tbody>{d.gifts.map((g) => <tr key={g.id}>
+              <td style={{ whiteSpace: "nowrap" }}><button className="tx-linkbtn" onClick={() => openDoc(g.docId)} title="Open the report">{g.filed || "undated"}</button>{g.date && g.date !== g.filed && <div className="sub">gift dated {g.date}</div>}</td>
+              <td>{g.name}<div className="sub">{[g.kind === "loan" ? "loan" : g.kind === "inkind" ? "in kind" : "", [g.city, g.state].filter(Boolean).join(", "), [g.occupation, g.employer].filter(Boolean).join(", ")].filter(Boolean).join(" · ")}</div></td>
+              <td style={right}>{fmtUSD(g.amount)}</td>
+              <td>{g.filerId ? <button className="tx-linkbtn" style={{ color: "var(--bone)" }} onClick={() => onOpenLocal?.(g.filerId)}>{g.filer}</button> : g.filer}<div className="sub">{[g.office, g.county && `${g.county} County`].filter(Boolean).join(" · ")}</div></td>
+              <td><span className="tx-pill" style={{ borderColor: BECAME[g.became][1], color: BECAME[g.became][1] }} title={BECAME[g.became][2]}>{BECAME[g.became][0]}</span></td></tr>)}</tbody></table></div></div>)}
+        {view === "gifts" && t.gifts > d.gifts.length && <div className="tx-note">The first {fmtNum(d.gifts.length)} of {fmtNum(t.gifts)} gifts are listed; the totals above count all of them.</div>}
+        {view === "reports" && (!d.reports.length ? <div className="fec-empty">No late report matches.</div> :
+          <div className="tx-panel" style={{ padding: 0, overflow: "hidden" }}><div className="fec-table-wrap"><table className="fec-table">
+            <thead><tr><th>Filed</th><th>Candidate or committee</th><th style={{ textAlign: "right" }}>Gifts listed</th><th style={{ textAlign: "right" }}>Total</th><th style={{ textAlign: "right" }}>Largest</th><th>Reading</th></tr></thead>
+            <tbody>{d.reports.map((r) => <tr key={r.id}>
+              <td style={{ whiteSpace: "nowrap" }}><button className="tx-linkbtn" onClick={() => openDoc(r.id)}>{r.filed || "undated"}</button></td>
+              <td>{r.filerId ? <button className="tx-linkbtn" style={{ color: "var(--bone)" }} onClick={() => onOpenLocal?.(r.filerId)}>{r.filer}</button> : r.filer}<div className="sub">{[r.office, r.county && `${r.county} County`].filter(Boolean).join(" · ")}</div></td>
+              <td style={right}>{r.gifts || "—"}</td><td style={right}>{r.gifts ? fmtUSD(r.total) : "—"}</td><td style={right}>{r.gifts ? fmtUSD(r.biggest) : "—"}</td>
+              <td className="sub">{r.efiled ? "filed online" : r.status === "done" ? (r.held ? `read, ${plural(r.held, "row")} waiting for review` : r.gifts ? "read" : "read, no gifts listed") : r.status === "failed" ? "could not be read" : r.status === "reading" ? "being read" : "waiting for the reader"}</td></tr>)}</tbody></table></div></div>)}
+        <div className="tx-note">County and city reports only, from the counties whose election commission posts them online. A late gift is usually listed again in the candidate’s next full report; it is counted once, there, and marked here as “in the next report”. Gifts read from scanned pages wait for review before they count. State candidates’ late reports are kept by the Registry of Election Finance and are not in this list. <button className="tx-linkbtn" onClick={csv}>CSV</button></div>
+      </>}
     </>
   );
 }

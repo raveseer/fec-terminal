@@ -21,6 +21,7 @@ import { registerBills } from "./bills.js";
 import { mailConfig, sendMail } from "./mail.js";
 import { newFilings } from "./filings.js";
 import { pacKinds, registerFlows } from "./flows.js";
+import { registerAddresses } from "./address.js";
 import { registerUpkeep, jobDue, nextDue, hourAt, nightHour } from "./upkeep.js";
 import { cacheGet, cacheSet, cacheGetWithAge, cacheGetStale, cacheCount, cacheFlush, settingGet, settingSet, persistent,
          dbStorageStats, dbCompact, tnEntityUpsertMany, tnEntityNewSince,
@@ -4744,6 +4745,7 @@ registerTnState(app, { normalizeEmployerName, lobbyIndex: statehouse.lobbyIndex,
 const paid = persistent ? registerPaid(app, { db: rawDb(), names, lobbyIndex: statehouse.lobbyIndex }) : null;
 const bills = persistent ? registerBills(app, { db: rawDb(), names, paid, lobbyIndex: statehouse.lobbyIndex, settingGet, settingSet, dir: path.join(DATA_DIR, "legiscan"), background: process.env.RESTORE_TEST !== "1" }) : null;
 const flows = persistent && names ? registerFlows(app, { db: rawDb(), names, settingGet }) : null;
+if (persistent && names) registerAddresses(app, { names });
 registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh, TTL, normalizeDonorKey, normDate, ingestScheduleA,
   tnLedgerData, parseTnContributor, normalizeEmployerName, lobbyIndex: statehouse.lobbyIndex, db: rawDb, merge, names, paid, bills });
 

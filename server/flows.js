@@ -59,6 +59,39 @@ export function pacKinds(pacs, candidates) {
   return out;
 }
 
+// ---- donor → PAC → candidate, in three columns ----
+// A PAC's money is pooled, so every dollar it gave is split among the people who filled it by their share.
+// Because each dollar is split the same way, the two halves can be drawn apart: donor → PAC is the donor's
+// share of what the PAC gave, PAC → candidate is what the candidate reported. The first is an estimate.
+//   gifts [{ pac, name, kind, own, rid, to, office, cyc, total }]   sharesOf(pac, cyc) → Map(key → { name, share, … })
+//   src(key, source) keeps only some donors: the PACs and candidates are then cut down to those donors' share
+export const P_OWN = "~own", P_NONE = "~none", P_OTHER = "~other";
+export function tiers(gifts, sharesOf, { src = null, nSrc = 10, nPac = 8, nTo = 10 } = {}) {
+  const pots = new Map(), S = new Map(), P = new Map(), T = new Map(), sp = new Map(), pr = new Map(), round = (v) => Math.round(v * 100) / 100;
+  const bump = (m, k, x, t) => { const g = m.get(k) || m.set(k, { ...x, total: 0 }).get(k); g.total += t; };
+  for (const g of gifts) { const k = `${g.pac}|${g.cyc}`, b = pots.get(k) || pots.set(k, { g, total: 0, to: new Map() }).get(k); b.total += g.total; const t = b.to.get(g.rid) || b.to.set(g.rid, { g, total: 0 }).get(g.rid); t.total += g.total; }
+  for (const { g, total, to } of pots.values()) {
+    const sh = g.own ? null : sharesOf(g.pac, g.cyc);
+    let parts = g.own ? [[P_OWN, { name: "Company and trade PACs’ own money", plain: true }, 1]] : !sh || !sh.size ? [[P_NONE, { name: "Not traced: PAC reports not read", plain: true }, 1]] : [...sh].map(([k, x]) => [k, x, x.share]);
+    if (src) parts = parts.filter(([k, x]) => !x.plain && src(k, x));
+    const f = parts.reduce((a, p) => a + p[2], 0);
+    if (!(f > 0)) continue;
+    bump(P, g.pac, { id: g.pac, name: g.name, kind: g.kind }, total * f);
+    for (const [rid, t] of to) { bump(T, rid, { id: rid, name: t.g.to, office: t.g.office }, t.total * f); bump(pr, `${g.pac}|${rid}`, { p: g.pac, r: rid }, t.total * f); }
+    for (const [k, x, s] of parts) { bump(S, k, { id: k, name: x.name, ind: x.ind, org: x.org ? 1 : 0, plain: !!x.plain }, total * s); bump(sp, `${k}|${g.pac}`, { s: k, p: g.pac }, total * s); }
+  }
+  // the largest of each column by name, the rest as one bar; "own money" and "not traced" always stand apart
+  const shown = (m, n, rest) => {
+    const l = [...m.values()].sort((a, b) => Number(!!a.plain) - Number(!!b.plain) || b.total - a.total), real = l.filter((x) => !x.plain), keep = [...real.slice(0, n), ...l.filter((x) => x.plain)], more = real.slice(n), at = new Map(keep.map((x) => [x.id, x.id]));
+    for (const x of more) at.set(x.id, P_OTHER);
+    return { list: [...keep, ...(more.length ? [{ id: P_OTHER, name: rest(more.length), plain: true, other: more.length, total: more.reduce((a, x) => a + x.total, 0) }] : [])].map((x) => ({ ...x, total: round(x.total) })), at, n: real.length };
+  };
+  const many = (n, one, more) => `${new Intl.NumberFormat("en-US").format(n)} ${n === 1 ? one : more}`;
+  const a = shown(S, nSrc, (n) => many(n, "other donor", "other donors")), b = shown(P, nPac, (n) => many(n, "other PAC", "other PACs")), c = shown(T, nTo, (n) => many(n, "other candidate", "other candidates"));
+  const join = (m, fa, A, fb, B) => { const out = new Map(); for (const l of m.values()) bump(out, `${A.at.get(l[fa])}|${B.at.get(l[fb])}`, { [fa]: A.at.get(l[fa]), [fb]: B.at.get(l[fb]) }, l.total); return [...out.values()].map((l) => ({ ...l, total: round(l.total) })).filter((l) => l.total > 0); };
+  return { total: round([...P.values()].reduce((s, x) => s + x.total, 0)), sources: a.list, pacs: b.list, to: c.list, sp: join(sp, "s", a, "p", b), pr: join(pr, "p", b, "r", c), counts: { sources: a.n, pacs: b.n, to: c.n } };
+}
+
 export function buildFlows(src, out, has) {
   out.exec(`
     CREATE TABLE ind (src TEXT, rid TEXT, cyc TEXT, key TEXT, name TEXT, org INTEGER, ind TEXT, total REAL, n INTEGER, donors INTEGER);
@@ -295,6 +328,20 @@ export function registerFlows(app, { db, names, settingGet }) {
       for (const [k, x] of s) { const e = src.get(k) || src.set(k, { name: x.name, ind: x.ind, org: x.org, dk: x.dk, total: 0, via: new Map() }).get(k), a = g.total * x.share; e.total += a; for (const v of [p.name, ...x.via]) e.via.set(v, (e.via.get(v) || 0) + a); }
     }
     res.json({ pacs: top(via, 80), traced: round(traced), untraced: round(untraced), sources: [...src.values()].sort((a, b) => b.total - a.total).slice(0, 60).map((x) => ({ ...x, total: round(x.total), via: [...x.via].sort((a, b) => b[1] - a[1]).slice(0, 4).map(([n]) => n) })) });
+  });
+
+  // donor → PAC → candidate in three columns, for the whole state or narrowed to one donor, PAC or candidate
+  let passMemo = { ix: null };
+  const passes = (ix) => { if (passMemo.ix !== ix) passMemo = { ix, hits: new Map(), rows: ix.prepare("SELECT o.pac, o.rid, o.cyc, o.total, w.name \"to\", w.office FROM pout o JOIN who w ON w.src = 'tn' AND w.id = o.rid AND w.camp = 1 WHERE o.total > 0").all().filter((g) => pacs(ix).has(g.pac)).map((g) => { const p = pacs(ix).get(g.pac); return { ...g, name: p.name, kind: p.kind, own: !VIA.has(p.kind) }; }) }; return passMemo; };
+  on("get", "/api/tn/flow/through", (req, res, ix) => {
+    const c = cyc(req), kind = qstr(req.query.kind), pac = qstr(req.query.pac), src = qstr(req.query.src), q = qstr(req.query.q).toUpperCase().slice(0, 60), rids = qstr(req.query.rid).split(",").filter((x) => /^\d+$/.test(x)).slice(0, 12), memo = passes(ix), key = JSON.stringify([c, kind, pac, src, q, rids]);
+    if (!memo.hits.has(key)) {
+      const gifts = memo.rows.filter((g) => (!c || g.cyc === c) && (!pac || g.pac === pac) && (!rids.length || rids.includes(g.rid)) && (!kind || g.kind === kind));
+      const t = tiers(gifts, (id, cy) => shares(ix, id, cy), { src: src ? (k) => k === src : q ? (_k, x) => String(x.name || "").toUpperCase().includes(q) : null });
+      if (memo.hits.size > 40) memo.hits.clear();
+      memo.hits.set(key, { ...t, focus: { src: src ? t.sources.find((s) => s.id === src)?.name || "" : "", pac: pac ? pacs(ix).get(pac)?.name || pac : "", to: rids.map((id) => whoOf(ix, "tn", id).name) } });
+    }
+    res.json({ cycles: cyclesOf(ix, "pout"), cycle: c, ...memo.hits.get(key) });
   });
 
   // ---- what campaigns spent ----
