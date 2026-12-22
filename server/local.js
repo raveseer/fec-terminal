@@ -22,6 +22,8 @@ import { TN_COUNTIES } from "./tnx.js";
 import { readDocument, readTyped, renderPage, toolsAvailable, ollamaUp, inReadingHours, modelLoads, installedModels, holdOverReport, NO_TOTAL } from "./localread.js";
 import { shared } from "./sharedmodel.js";
 import { createAsked } from "./asked.js";
+import { isCycle, periodOf, localCycleSql } from "./rollup.js";
+import { createCountySites, SITES, siteOf } from "./countysites.js";
 import { STATE_LATE, LATE_URL, COUNTED_BY_STATE, lateDocId, lateIdOf, parseLateList, lateEmpty, typedBlank } from "./statelate.js";
 
 const API = "https://ecf-api.easyvoteapp.com";
@@ -31,6 +33,7 @@ const REHEARSAL = process.env.RESTORE_TEST === "1"; // started by the weekly tes
 const PDF_DIR = path.join(DATA_DIR, "local-pdf");
 const UPLOAD_DIR = path.join(DATA_DIR, "local-upload"); // reports a person supplied; never pruned
 const UPLOADS = "uploads";
+const SITE_DIR = path.join(DATA_DIR, "local-site"); // reports cut from a county's own archive, kept until they are read
 const PDF_CACHE_MAX = Number(process.env.LOCAL_PDF_CACHE_MB || 1500) * 1024 * 1024;
 const DAY = 86_400_000;
 
@@ -100,8 +103,8 @@ export function dueForSync(list, now = Date.now(), tried = new Map(), { every = 
   return list.filter((s) => s.customer_id && now - (s.synced_at || 0) > every && now - (tried.get(s.sub) || 0) > retry).map((s) => s.sub);
 }
 
-// `askFn` stands in for the reading model in a test
-export function registerLocal(app, { askFn = null } = {}) {
+// `askFn` stands in for the reading model in a test, `siteFetch` and `siteTools` for the county sites and the PDF tools
+export function registerLocal(app, { askFn = null, rollup = null, siteFetch = null, siteTools = {} } = {}) {
   const fail = (res, code, message) => res.status(code).json({ error: { message } });
   const db = rawDb();
   if (!db) { app.all("/api/tn/local*", (_q, res) => fail(res, 503, "Local filings need the SQLite store.")); return { sync: async () => ({}), state: {} }; }
@@ -140,6 +143,8 @@ export function registerLocal(app, { askFn = null } = {}) {
   seed.run(UPLOADS, "", "Uploaded");
   // state late reports (statelate.js): a stand-in source with no portal, and the text each filer typed
   seed.run(STATE_LATE, "", "State");
+  // counties that post reports on their own sites (countysites.js): no portal, so no customer id
+  for (const site of SITES) seed.run(site.sub, "", site.county);
   db.exec("CREATE TABLE IF NOT EXISTS tn_late_report (id TEXT PRIMARY KEY, name TEXT, entered TEXT, submitted TEXT, body TEXT NOT NULL, first_seen INTEGER NOT NULL, fetched_at INTEGER NOT NULL)");
   try { db.exec("ALTER TABLE local_doc ADD COLUMN needs_review INTEGER DEFAULT 0"); } catch { /* already there */ }
   // a crash mid-read leaves rows marked as in progress
@@ -149,6 +154,9 @@ export function registerLocal(app, { askFn = null } = {}) {
 
   const tx = (fn) => { db.exec("BEGIN"); try { const r = fn(); db.exec("COMMIT"); return r; } catch (e) { try { db.exec("ROLLBACK"); } catch { /* already closed */ } throw e; } };
   const sources = () => db.prepare("SELECT * FROM local_source ORDER BY county").all();
+  const sites = createCountySites({ db, tx, normName, settingGet, settingSet, keepDir: SITE_DIR, ...(siteFetch ? { fetcher: siteFetch } : {}), ...siteTools, onNew: () => { progressMemo = null; kickReader(); } });
+  // where a county's own filings can be seen: its portal, or its own site
+  const publicUrl = (sub) => (sub === UPLOADS || sub === STATE_LATE ? null : sites.linkOf(sub) || `https://${sub}.easyvotecampaignfinance.com/home/publicfilings`);
   const sourceOf = (sub) => db.prepare("SELECT * FROM local_source WHERE sub = ?").get(sub);
 
   // =====================================================================================
@@ -233,6 +241,26 @@ export function registerLocal(app, { askFn = null } = {}) {
     }
     return n;
   }
+  // The same report on file twice: a county's own site sometimes posts one report under two links, and a report can sit
+  // both on a site and in an upload. Two reports of one account that cover the same period and list the same entries
+  // (at least 80% of the shorter one's, three or more) are one report: the one with more entries stands, and the
+  // matching rows of the other are marked 'repeat'. Nothing a person has ruled on is touched.
+  function markTwins(docScope, arg) {
+    const key = (r) => `${r.kind}|${r.norm}|${r.amount}|${r.date || ""}`, rowsOf = db.prepare("SELECT id, kind, norm, amount, date, review FROM local_item WHERE doc_id = ? AND source != 'portal'");
+    const mark = db.prepare(`UPDATE local_item SET review = 'repeat', flags = '["same_report_on_file_twice"]' WHERE id = ? AND review IN ('ok','pending')`);
+    let n = 0;
+    for (const g of db.prepare(`SELECT d.filer_id, d.period_start ps, d.period_end pe, json_group_array(d.doc_id) ids FROM local_doc d
+        WHERE ${docScope} AND d.filer_id IS NOT NULL AND d.period_start IS NOT NULL AND d.period_end IS NOT NULL AND d.extract_status = 'done' AND COALESCE(d.name, '') NOT LIKE '%amend%' GROUP BY d.filer_id, d.period_start, d.period_end HAVING COUNT(*) > 1`).all(arg)) {
+      const docs = JSON.parse(g.ids).map((id) => ({ id, rows: rowsOf.all(id).filter((r) => ["ok", "pending", "approved", "edited"].includes(r.review)) })).filter((d) => d.rows.length >= 3).sort((a, b) => b.rows.length - a.rows.length || String(a.id).localeCompare(String(b.id)));
+      for (let i = 1; i < docs.length; i++) {
+        const left = new Map(), hits = [];
+        for (const r of docs[0].rows) left.set(key(r), (left.get(key(r)) || 0) + 1);
+        for (const r of docs[i].rows) { const c = left.get(key(r)) || 0; if (c > 0) { left.set(key(r), c - 1); hits.push(r); } }
+        if (hits.length / docs[i].rows.length >= 0.8) for (const r of hits) n += Number(mark.run(r.id).changes) || 0;
+      }
+    }
+    return n;
+  }
   function markRepeats({ sub = null, filerId = null } = {}) {
     const scope = filerId ? "a.filer_id = ?" : "a.sub = ?", arg = filerId || sub;
     if (!arg) return { amended: 0, loans: 0 };
@@ -263,8 +291,8 @@ export function registerLocal(app, { askFn = null } = {}) {
         JOIN local_doc de ON de.doc_id = b.doc_id
         WHERE ${scope} AND a.kind = 'loan' AND a.source != 'portal' AND a.filer_id IS NOT NULL AND a.review = 'ok' AND b.review IN ('ok','approved','edited')
           AND (COALESCE(de.submitted, '') < COALESCE(da.submitted, '') OR (COALESCE(de.submitted, '') = COALESCE(da.submitted, '') AND b.id < a.id)))`).run(arg);
-    const restated = markRestated(filerId ? "d.filer_id = ?" : "d.sub = ?", arg);
-    return { amended: (Number(amended.changes) || 0) + restated, loans: Number(loans.changes) || 0, loansHeld: Number(held.changes) || 0 };
+    const restated = markRestated(filerId ? "d.filer_id = ?" : "d.sub = ?", arg), twins = markTwins(filerId ? "d.filer_id = ?" : "d.sub = ?", arg);
+    return { amended: (Number(amended.changes) || 0) + restated, loans: Number(loans.changes) || 0, loansHeld: Number(held.changes) || 0, twins };
   }
 
   // ---- alerts for new filings in the user's own counties ----
@@ -454,11 +482,13 @@ export function registerLocal(app, { askFn = null } = {}) {
       if (!fs.existsSync(up0)) throw new Error("The uploaded file is no longer on disk.");
       return up0;
     }
+    const onSite = sites.of(doc); // a report from a county's own site: its PDF may already be in hand
+    if (onSite) { const kept = sites.kept(doc.doc_id); if (kept) return kept; }
     fs.mkdirSync(PDF_DIR, { recursive: true });
     const file = path.join(PDF_DIR, `${doc.doc_id}.pdf`);
     if (fs.existsSync(file) && fs.statSync(file).size > 500) { const t = new Date(); try { fs.utimesSync(file, t, t); } catch { /* read-only */ } return file; }
-    const buf = doc.sub === STATE_LATE ? await lateGet(`/becf/pdfview/${encodeURIComponent(lateIdOf(doc.doc_id))}`, { binary: true }) : await ev(doc.sub, `/documents/${doc.doc_id}/viewfinalredactedpdf`, { binary: true });
-    if (buf.subarray(0, 4).toString("latin1") !== "%PDF") throw new Error(doc.sub === STATE_LATE ? "The Registry did not return a PDF for this report." : "The portal did not return a PDF for this document.");
+    const buf = onSite ? await sites.pdf(doc) : doc.sub === STATE_LATE ? await lateGet(`/becf/pdfview/${encodeURIComponent(lateIdOf(doc.doc_id))}`, { binary: true }) : await ev(doc.sub, `/documents/${doc.doc_id}/viewfinalredactedpdf`, { binary: true });
+    if (buf.subarray(0, 4).toString("latin1") !== "%PDF") throw new Error(onSite ? "The county’s site did not return a PDF for this report." : doc.sub === STATE_LATE ? "The Registry did not return a PDF for this report." : "The portal did not return a PDF for this document.");
     fs.writeFileSync(file, buf);
     prunePdfs();
     return file;
@@ -564,6 +594,8 @@ export function registerLocal(app, { askFn = null } = {}) {
       if (typed) for (const r of out.rows) if (r.review === "ok") { r.review = "repeat"; r.flags = [...r.flags, COUNTED_BY_STATE]; }
       storeReading(doc, out);
       if (doc.filer_id) { try { markRepeats({ filerId: doc.filer_id }); } catch (e) { console.warn("[local repeats]", e.message); } }
+      // a kept copy of a county-site report has done its work: it moves to the ordinary cache, which is pruned by size
+      if (file && sites.kept(doc.doc_id) === file) { try { fs.mkdirSync(PDF_DIR, { recursive: true }); fs.renameSync(file, path.join(PDF_DIR, `${doc.doc_id}.pdf`)); prunePdfs(); } catch { sites.done(doc.doc_id); } }
       return out;
     } catch (e) {
       db.prepare("UPDATE local_doc SET extract_status = 'failed', error = ? WHERE doc_id = ?").run(String(e.message).slice(0, 300), doc.doc_id);
@@ -644,7 +676,7 @@ export function registerLocal(app, { askFn = null } = {}) {
     if (filerId) { where.push("filer_id = ?"); args.push(filerId); }
     else if (subs?.length) { limits.push(`sub IN (${subs.map(() => "?").join(",")})`); limitArgs.push(...subs); }
     if (!includeEfiled) where.push("efiled = 0");
-    if (/^\d{4}-\d{2}-\d{2}$/.test(since)) { limits.push("submitted >= ?"); limitArgs.push(since); }
+    if (/^\d{4}-\d{2}-\d{2}$/.test(since)) { limits.push("(submitted >= ? OR (length(submitted) = 4 AND submitted >= ?))"); limitArgs.push(since, since.slice(0, 4)); } // a county-site report may be known only by its year
     if (limits.length) { // the background reader reads a followed account in full, whatever its date or county
       where.push(auto ? `((${limits.join(" AND ")}) OR filer_id IN (SELECT value FROM json_each(?)) OR sub = ?)` : limits.join(" AND "));
       args.push(...limitArgs, ...(auto ? [followJson(), STATE_LATE] : []));
@@ -806,7 +838,7 @@ export function registerLocal(app, { askFn = null } = {}) {
     res.json({
       sources: sources().filter((s) => s.sub !== STATE_LATE).map((s) => ({ sub: s.sub, county: s.county, syncedAt: s.synced_at, error: s.error, filers: s.filers, docs: s.docs, contribs: s.contribs, dists: s.dists,
         reports: read[s.sub]?.reports || 0, paper: read[s.sub]?.paper || 0, read: read[s.sub]?.done || 0, failed: read[s.sub]?.failed || 0, pending: pending[s.sub] || 0, reviewDocs: pendingDocs[s.sub] || 0,
-        url: s.customer_id ? `https://${s.sub}.easyvotecampaignfinance.com/home/publicfilings` : null, uploads: !s.customer_id })),
+        url: publicUrl(s.sub), uploads: s.sub === UPLOADS, site: !!siteOf(s.sub) })),
       sync: { running: state.running, done: state.done, total: state.total, current: state.current, errors: state.errors.slice(0, 5), at: Number(settingGet("localSyncAt") || 0) || null },
       reader: { ...readerState(), tools: toolsAvailable(), models: models(), autoCfg: autoCfg(), hourNow: localHour(), inHours: inReadingHours(autoCfg(), localHour()), waitingAuto: waitingCount(autoOpts()) },
       home: homeSubs(), progress: progress(),
@@ -851,7 +883,7 @@ export function registerLocal(app, { askFn = null } = {}) {
 
   // ---- filers ----
   app.get("/api/tn/local/filers", (req, res) => {
-    const sub = qstr(req.query.sub), q = normName(qstr(req.query.q)), office = qstr(req.query.office), active = req.query.active === "1";
+    const sub = qstr(req.query.sub), q = normName(qstr(req.query.q)), office = qstr(req.query.office), active = req.query.active === "1", cycle = isCycle(qstr(req.query.cycle)) ? qstr(req.query.cycle) : "";
     const where = [], args = [], fol = followed();
     if (req.query.followed === "1") { where.push("f.filer_id IN (SELECT value FROM json_each(?))"); args.push(fol.json); }
     if (sub) { where.push("f.sub = ?"); args.push(sub); }
@@ -859,18 +891,26 @@ export function registerLocal(app, { askFn = null } = {}) {
     if (office) { where.push("f.office = ?"); args.push(office); }
     if (active) where.push("f.status IN ('Active','Unlisted')");
     const w = where.length ? `WHERE ${where.join(" AND ")}` : "";
-    const rows = db.prepare(`
+    // Raised and spent come from the stored figures (server/rollup.js) for the app's period, the same ones every
+    // other page shows. While the index is being built the rows are added up here over every year instead.
+    const byMoney = q || sub;
+    let rows = db.prepare(`
       SELECT f.filer_id id, f.sub, f.county, f.display name, f.office, f.filer_type type, f.status,
         (SELECT COUNT(*) FROM local_doc d WHERE d.filer_id = f.filer_id) docs,
         (SELECT MAX(submitted) FROM local_doc d WHERE d.filer_id = f.filer_id) latest,
-        (SELECT COALESCE(SUM(amount), 0) FROM local_item i WHERE i.filer_id = f.filer_id AND i.kind IN ('contribution','inkind') AND i.review IN ${COUNTED}) raised,
-        (SELECT COALESCE(SUM(amount), 0) FROM local_item i WHERE i.filer_id = f.filer_id AND i.kind = 'expenditure' AND i.review IN ${COUNTED}) spent,
         (SELECT COUNT(*) FROM local_item i WHERE i.filer_id = f.filer_id AND i.review = 'pending') pending
-      FROM local_filer f ${w} ORDER BY ${q || sub ? "raised DESC, latest DESC" : "latest DESC"} LIMIT 400`).all(...args);
+      FROM local_filer f ${w} ORDER BY latest DESC${byMoney ? "" : " LIMIT 400"}`).all(...args);
+    const rolls = rollup?.many("local", rows.map((r) => r.id), cycle) || null;
+    if (rolls) rows = rows.map((r) => { const x = rolls.get(r.id); return { ...r, raised: x?.itemizedIn || 0, spent: x?.itemizedOut || 0, reportedIn: x?.reportedIn ?? null, reports: x?.reports || 0, listed: x?.listed || 0 }; });
+    else {
+      const sum = db.prepare(`SELECT COALESCE(SUM(CASE WHEN kind IN ('contribution','inkind') THEN amount END), 0) raised, COALESCE(SUM(CASE WHEN kind = 'expenditure' THEN amount END), 0) spent FROM local_item WHERE filer_id = ? AND review IN ${COUNTED}`);
+      rows = rows.map((r) => ({ ...r, ...sum.get(r.id) }));
+    }
+    if (byMoney) rows = rows.sort((a, b) => b.raised - a.raised || String(b.latest || "").localeCompare(String(a.latest || ""))).slice(0, 400);
     const total = db.prepare(`SELECT COUNT(*) n FROM local_filer f ${w}`).get(...args).n;
     const offices = sub ? db.prepare("SELECT office, COUNT(*) n FROM local_filer WHERE sub = ? AND office IS NOT NULL GROUP BY office ORDER BY n DESC, office LIMIT 200").all(sub) : [];
     const races = new Set(fol.list.filter((w) => w.kind === "race" && w.sub === sub).map((w) => officeKey(w.office)));
-    res.json({ filers: rows.map((r) => ({ ...r, followed: fol.ids.get(r.id) || null })), total, offices: offices.map((o) => ({ ...o, followed: races.has(officeKey(o.office)) })), following: fol.ids.size });
+    res.json({ period: periodOf(rolls ? cycle : ""), filers: rows.map((r) => ({ ...r, followed: fol.ids.get(r.id) || null })), total, offices: offices.map((o) => ({ ...o, followed: races.has(officeKey(o.office)) })), following: fol.ids.size });
   });
   app.get("/api/tn/local/filer/:id", (req, res) => {
     const id = up(req.params.id);
@@ -880,19 +920,22 @@ export function registerLocal(app, { askFn = null } = {}) {
       (SELECT COUNT(*) FROM local_item i WHERE i.doc_id = d.doc_id) items, (SELECT COUNT(*) FROM local_item i WHERE i.doc_id = d.doc_id AND i.review = 'pending') pending
       FROM local_doc d WHERE d.filer_id = ? ORDER BY d.submitted DESC`).all(id)
       .map((d) => ({ ...d, totals: d.totals ? JSON.parse(d.totals) : null, flags: d.flags ? JSON.parse(d.flags) : [] }));
-    const donors = db.prepare(`SELECT MAX(name) name, norm, SUM(amount) total, COUNT(*) n, MIN(date) first, MAX(date) last, MAX(city) city, MAX(state) state, MAX(zip) zip, MAX(employer) employer, MAX(occupation) occupation,
-        SUM(kind = 'inkind') inkind, SUM(source != 'portal') machine, SUM(review = 'ok' AND flags LIKE '%${NO_TOTAL}%') noTotal
-      FROM local_item WHERE filer_id = ? AND kind IN ('contribution','inkind') AND review IN ${COUNTED} GROUP BY norm ORDER BY total DESC LIMIT 2000`).all(id);
-    const payees = db.prepare(`SELECT MAX(name) name, SUM(amount) total, COUNT(*) n, MAX(purpose) purpose FROM local_item WHERE filer_id = ? AND kind = 'expenditure' AND review IN ${COUNTED} GROUP BY norm ORDER BY total DESC LIMIT 500`).all(id);
-    const loans = db.prepare(`SELECT name, date, amount, source FROM local_item WHERE filer_id = ? AND kind = 'loan' AND review IN ${COUNTED} ORDER BY date DESC LIMIT 100`).all(id);
-    const sums = db.prepare(`SELECT SUM(CASE WHEN kind IN ('contribution','inkind') AND review IN ${COUNTED} THEN amount END) raised, SUM(CASE WHEN kind = 'expenditure' AND review IN ${COUNTED} THEN amount END) spent,
-      SUM(CASE WHEN kind = 'loan' AND review IN ${COUNTED} THEN amount END) loans, SUM(review = 'pending') pending, SUM(CASE WHEN review = 'pending' THEN amount END) pendingAmt,
-      SUM(review = 'repeat') repeats, SUM(CASE WHEN review = 'repeat' THEN amount END) repeatAmt,
-      SUM(review = 'ok' AND flags LIKE '%${NO_TOTAL}%') noTotal, SUM(CASE WHEN review = 'ok' AND flags LIKE '%${NO_TOTAL}%' THEN amount END) noTotalAmt FROM local_item WHERE filer_id = ?`).get(id);
+    // the app's period: a row belongs to the cycle of its own date, or of the report it is in (server/rollup.js)
+    const cycle = isCycle(qstr(req.query.cycle)) ? qstr(req.query.cycle) : "", rowsOf = "local_item i LEFT JOIN local_doc d ON d.doc_id = i.doc_id", inPeriod = cycle ? ` AND ${localCycleSql("i", "d")} = '${cycle}'` : "";
+    const donors = db.prepare(`SELECT MAX(i.name) name, i.norm, SUM(i.amount) total, COUNT(*) n, MIN(i.date) first, MAX(i.date) last, MAX(i.city) city, MAX(i.state) state, MAX(i.zip) zip, MAX(i.employer) employer, MAX(i.occupation) occupation,
+        SUM(i.kind = 'inkind') inkind, SUM(i.source != 'portal') machine, SUM(i.review = 'ok' AND i.flags LIKE '%${NO_TOTAL}%') noTotal
+      FROM ${rowsOf} WHERE i.filer_id = ? AND i.kind IN ('contribution','inkind') AND i.review IN ${COUNTED}${inPeriod} GROUP BY i.norm ORDER BY total DESC LIMIT 2000`).all(id);
+    const payees = db.prepare(`SELECT MAX(i.name) name, SUM(i.amount) total, COUNT(*) n, MAX(i.purpose) purpose FROM ${rowsOf} WHERE i.filer_id = ? AND i.kind = 'expenditure' AND i.review IN ${COUNTED}${inPeriod} GROUP BY i.norm ORDER BY total DESC LIMIT 500`).all(id);
+    const loans = db.prepare(`SELECT i.name, i.date, i.amount, i.source FROM ${rowsOf} WHERE i.filer_id = ? AND i.kind = 'loan' AND i.review IN ${COUNTED}${inPeriod} ORDER BY i.date DESC LIMIT 100`).all(id);
+    const sums = db.prepare(`SELECT SUM(CASE WHEN i.kind IN ('contribution','inkind') AND i.review IN ${COUNTED} THEN i.amount END) raised, SUM(CASE WHEN i.kind = 'expenditure' AND i.review IN ${COUNTED} THEN i.amount END) spent,
+      SUM(CASE WHEN i.kind = 'loan' AND i.review IN ${COUNTED} THEN i.amount END) loans, SUM(i.review = 'pending') pending, SUM(CASE WHEN i.review = 'pending' THEN i.amount END) pendingAmt,
+      SUM(i.review = 'repeat') repeats, SUM(CASE WHEN i.review = 'repeat' THEN i.amount END) repeatAmt,
+      SUM(i.review = 'ok' AND i.flags LIKE '%${NO_TOTAL}%') noTotal, SUM(CASE WHEN i.review = 'ok' AND i.flags LIKE '%${NO_TOTAL}%' THEN i.amount END) noTotalAmt FROM ${rowsOf} WHERE i.filer_id = ?${inPeriod}`).get(id);
     const reports = docs.filter((d) => d.kind === "cfd" || d.kind === "interim");
     res.json({
       filer: { id: f.filer_id, sub: f.sub, county: f.county, name: f.display, first: f.first, last: f.last, office: f.office, type: f.filer_type, status: f.status,
-        url: f.sub === UPLOADS ? null : `https://${f.sub}.easyvotecampaignfinance.com/home/publicfilings` },
+        url: publicUrl(f.sub), site: !!siteOf(f.sub) },
+      period: periodOf(cycle), roll: rollup?.one("local", f.filer_id, cycle) || null, cycles: (rollup?.cyclesOf("local", f.filer_id) || []).map((r) => r.cycle).filter(Boolean),
       totals: { raised: sums.raised || 0, spent: sums.spent || 0, loans: sums.loans || 0, pending: sums.pending || 0, pendingAmt: sums.pendingAmt || 0, repeats: sums.repeats || 0, repeatAmt: sums.repeatAmt || 0, noTotal: sums.noTotal || 0, noTotalAmt: sums.noTotalAmt || 0 },
       follow: { filer: !!db.prepare("SELECT 1 FROM local_follow WHERE key = ?").get(followKey.filer(f.filer_id)), race: !!(f.office && db.prepare("SELECT 1 FROM local_follow WHERE key = ?").get(followKey.race(f.sub, f.office))),
         watchlist: followed().ids.get(f.filer_id) === "watchlist" },
@@ -904,17 +947,18 @@ export function registerLocal(app, { askFn = null } = {}) {
 
   // ---- search every county's itemized rows by donor or payee name ----
   app.get("/api/tn/local/search", (req, res) => {
-    const q = normName(qstr(req.query.q)), sub = qstr(req.query.sub), kind = qstr(req.query.kind);
-    if (q.length < 2) return res.json({ rows: [], total: 0 });
+    const q = normName(qstr(req.query.q)), sub = qstr(req.query.sub), kind = qstr(req.query.kind), cycle = isCycle(qstr(req.query.cycle)) ? qstr(req.query.cycle) : "";
+    if (q.length < 2) return res.json({ rows: [], total: 0, period: periodOf(cycle) });
     const where = [`i.review IN ${COUNTED}`], args = [];
+    if (cycle) where.push(`${localCycleSql("i", "d")} = '${cycle}'`);
     for (const tok of q.split(" ").slice(0, 4)) { where.push("i.norm LIKE ?"); args.push(`%${tok}%`); }
     if (sub) { where.push("i.sub = ?"); args.push(sub); }
     if (kind === "out") where.push("i.kind = 'expenditure'"); else where.push("i.kind != 'expenditure'");
     const w = where.join(" AND ");
     const rows = db.prepare(`SELECT i.id, i.name, i.kind, i.date, i.amount, i.source, i.city, i.state, i.employer, i.recipient, i.office, i.filer_id filerId, i.doc_id docId, (i.review = 'ok' AND i.flags LIKE '%${NO_TOTAL}%') noTotal, COALESCE(f.county, s.county) county
-      FROM local_item i JOIN local_source s ON s.sub = i.sub LEFT JOIN local_filer f ON f.filer_id = i.filer_id WHERE ${w} ORDER BY i.amount DESC LIMIT 500`).all(...args);
-    const agg = db.prepare(`SELECT COUNT(*) n, COALESCE(SUM(amount), 0) total FROM local_item i WHERE ${w}`).get(...args);
-    res.json({ rows, total: agg.n, amount: agg.total });
+      FROM local_item i JOIN local_source s ON s.sub = i.sub LEFT JOIN local_filer f ON f.filer_id = i.filer_id LEFT JOIN local_doc d ON d.doc_id = i.doc_id WHERE ${w} ORDER BY i.amount DESC LIMIT 500`).all(...args);
+    const agg = db.prepare(`SELECT COUNT(*) n, COALESCE(SUM(i.amount), 0) total FROM local_item i LEFT JOIN local_doc d ON d.doc_id = i.doc_id WHERE ${w}`).get(...args);
+    res.json({ rows, total: agg.n, amount: agg.total, period: periodOf(cycle) });
   });
 
   // ---- late money: the short reports filed in the last days before an election ----
@@ -929,6 +973,9 @@ export function registerLocal(app, { askFn = null } = {}) {
     else if (sub) { where.push("d.sub = ?"); args.push(sub); }
     else if (scope === "county") { where.push("d.sub != ?"); args.push(STATE_LATE); }
     if (year) { where.push("substr(d.submitted, 1, 4) = ?"); args.push(year); }
+    // the app's period: reports filed in the cycle's two years
+    const cycle = isCycle(qstr(req.query.cycle)) ? qstr(req.query.cycle) : "";
+    if (cycle) { where.push("substr(d.submitted, 1, 4) IN (?, ?)"); args.push(String(Number(cycle) - 1), cycle); }
     const w = where.join(" AND "), round = (v) => Math.round(v * 100) / 100;
     const docs = db.prepare(`SELECT d.doc_id id, d.sub, d.filer_id filerId, d.name, d.submitted filed, d.efiled, d.extract_status status, COALESCE(f.display, d.name) filer, f.office, COALESCE(f.county, s.county) county
       FROM local_doc d JOIN local_source s ON s.sub = d.sub LEFT JOIN local_filer f ON f.filer_id = d.filer_id WHERE ${w} ORDER BY d.submitted DESC, d.doc_id`).all(...args).map((d) => ({ ...d, state: d.sub === STATE_LATE, county: d.sub === STATE_LATE ? null : d.county, efiled: !!d.efiled, gifts: 0, total: 0, biggest: 0, held: 0 }));
@@ -946,7 +993,7 @@ export function registerLocal(app, { askFn = null } = {}) {
     gifts.sort(qstr(req.query.sort) === "amount" ? (a, b) => b.amount - a.amount : (a, b) => String(b.filed || "").localeCompare(String(a.filed || "")) || b.amount - a.amount);
     res.json({ reports: docs.map((d) => ({ ...d, total: round(d.total) })), gifts: gifts.slice(0, 500), totals: { ...t, amount: round(t.amount), heldAmount: round(t.heldAmount), reports: docs.length, stateReports: docs.filter((d) => d.state).length, read: docs.filter((d) => d.status === "done" || d.efiled).length, unread: docs.filter((d) => (d.status === "none" || d.status === "reading") && !d.efiled).length, failed: docs.filter((d) => d.status === "failed").length },
       counties: db.prepare("SELECT d.sub, s.county, COUNT(*) n FROM local_doc d JOIN local_source s ON s.sub = d.sub WHERE d.kind = 'interim' AND d.sub != ? GROUP BY d.sub ORDER BY n DESC").all(STATE_LATE),
-      years: db.prepare("SELECT DISTINCT substr(submitted, 1, 4) y FROM local_doc WHERE kind = 'interim' AND submitted IS NOT NULL ORDER BY y DESC").all().map((r) => r.y).filter((y) => /^\d{4}$/.test(y)), stateList: lateStatus() });
+      period: periodOf(cycle), years: db.prepare("SELECT DISTINCT substr(submitted, 1, 4) y FROM local_doc WHERE kind = 'interim' AND submitted IS NOT NULL ORDER BY y DESC").all().map((r) => r.y).filter((y) => /^\d{4}$/.test(y)), stateList: lateStatus() });
   });
   // ask the Registry for its list now, instead of waiting for the next scheduled look
   app.post("/api/tn/local/late/sync", async (_req, res) => { const r = await syncStateLate(); if (r.ok && (r.added || r.changed)) { try { readAsked(); } catch (e) { console.warn("[local read]", e.message); } } res.json({ ...r, stateList: lateStatus() }); });
@@ -1160,13 +1207,14 @@ export function registerLocal(app, { askFn = null } = {}) {
   // giving to county and city campaigns from one place (rows whose address was read from the report)
   app.get("/api/tn/local/place", (req, res) => {
     const zip = qstr(req.query.zip).replace(/\D/g, "").slice(0, 5), city = qstr(req.query.city).trim().toUpperCase();
-    if (zip.length !== 5 && city.length < 2) return res.json({ rows: [], total: 0, amount: 0 });
-    const cond = zip.length === 5 ? "i.zip = ?" : "UPPER(i.city) = ?", arg = zip.length === 5 ? zip : city;
+    const cycle = isCycle(qstr(req.query.cycle)) ? qstr(req.query.cycle) : ""; // the app's period
+    if (zip.length !== 5 && city.length < 2) return res.json({ rows: [], total: 0, amount: 0, period: periodOf(cycle) });
+    const cond = `${zip.length === 5 ? "i.zip = ?" : "UPPER(i.city) = ?"}${cycle ? ` AND ${localCycleSql("i", "d")} = '${cycle}'` : ""}`, arg = zip.length === 5 ? zip : city;
     const rows = db.prepare(`SELECT MAX(i.name) name, i.recipient, i.office, COALESCE(f.county, s.county) county, i.filer_id filerId, COUNT(*) n, SUM(i.amount) total, MAX(i.date) last
-      FROM local_item i JOIN local_source s ON s.sub = i.sub LEFT JOIN local_filer f ON f.filer_id = i.filer_id
+      FROM local_item i JOIN local_source s ON s.sub = i.sub LEFT JOIN local_filer f ON f.filer_id = i.filer_id LEFT JOIN local_doc d ON d.doc_id = i.doc_id
       WHERE ${cond} AND i.kind IN ('contribution','inkind') AND i.review IN ${COUNTED} GROUP BY i.norm, i.filer_id ORDER BY total DESC LIMIT 200`).all(arg);
-    const t = db.prepare(`SELECT COUNT(*) n, COALESCE(SUM(amount), 0) amount FROM local_item i WHERE ${cond} AND i.kind IN ('contribution','inkind') AND i.review IN ${COUNTED}`).get(arg);
-    res.json({ rows, total: t.n, amount: t.amount });
+    const t = db.prepare(`SELECT COUNT(*) n, COALESCE(SUM(i.amount), 0) amount FROM local_item i LEFT JOIN local_doc d ON d.doc_id = i.doc_id WHERE ${cond} AND i.kind IN ('contribution','inkind') AND i.review IN ${COUNTED}`).get(arg);
+    res.json({ rows, total: t.n, amount: t.amount, period: periodOf(cycle) });
   });
 
   // Weekly re-sync, county by county, so new filings come in without anyone pressing a button. Asked a
@@ -1186,6 +1234,17 @@ export function registerLocal(app, { askFn = null } = {}) {
   // The Registry's list of state late reports is one small request, so it is asked for every six hours
   // (a late report matters for days, not weeks) and a few minutes after every start.
   const lateDue = () => { if (Date.now() - Number(settingGet("stateLateAt") || 0) > 5.5 * 3_600_000) syncStateLate().then((r) => { if (r.ok && (r.added || r.changed)) readAsked(); }).catch((e) => console.warn("[state late]", e.message)); };
+  // county sites: a bounded piece of work every twenty minutes (a first look a few minutes after every start)
+  app.get("/api/tn/local/sites", (_req, res) => res.json(sites.status()));
+  app.post("/api/tn/local/sites/sync", (req, res) => {
+    const only = qstr(req.body?.sub);
+    if (only && !siteOf(only)) return fail(res, 400, "That county’s site is not one this app reads.");
+    if (sites.state.running) return res.json({ ok: true, already: true, ...sites.status() });
+    sites.run({ only: only || null, force: !!req.body?.again }).catch((e) => console.warn("[county sites]", e.message));
+    res.json({ ok: true, started: true, ...sites.status() });
+  });
+  app.post("/api/tn/local/sites/auto", (req, res) => { sites.setPaused(req.body?.enabled === false); res.json({ ok: true, ...sites.status() }); });
+  if (!REHEARSAL) { setTimeout(sites.tick, Number(process.env.SITES_CHECK_MS || 420_000)).unref(); setInterval(sites.tick, 20 * 60_000).unref(); }
   if (!REHEARSAL) setTimeout(lateDue, Number(process.env.STATE_LATE_CHECK_MS || 240_000)).unref();
   if (!REHEARSAL) setInterval(lateDue, 3_600_000).unref();
   if (!REHEARSAL) setTimeout(syncDue, Number(process.env.LOCAL_SYNC_CHECK_MS || 180_000)).unref();
@@ -1241,5 +1300,5 @@ export function registerLocal(app, { askFn = null } = {}) {
     return out;
   }
 
-  return { sync, state, checkHome, alertAdd, repairStored, syncStateLate, readOne };
+  return { sync, state, checkHome, alertAdd, repairStored, syncStateLate, readOne, sites };
 }

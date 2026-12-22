@@ -7,11 +7,16 @@
 //   Federal dollars  USAspending.gov — contracts, grants, loans and payments landing in Tennessee
 import { GROUPS, sections, go, visit } from "./route.js";
 import { Follow } from "./parts.jsx";
+import { Period, useCycle, useRollup, RollFigures, currentCycle, periodText, years as yearsOf } from "./period.jsx";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { fmtUSD, fmtUSDshort, fmtNum, timeAgo, partyColor, downloadCSV, getJSON } from "./lib.js";
 import Local, { LateMoney } from "./Local.jsx";
 import MergeQueue, { CandidateQueue } from "./Merge.jsx";
 import StateMoney from "./StateMoney.jsx";
+import LocalInterests from "./Interests.jsx";
+import Penalties from "./Penalties.jsx";
+import Congress, { LobbyGiving } from "./Congress.jsx";
+import Records from "./Records.jsx";
 import { Industries, PacMoney, Spending, FederalOutside, Platforms, LobbyGifts, CampaignFlow, Through, Addresses } from "./Flows.jsx";
 import { StateDollars, Results, BillVotes, NonprofitLookup, Interests } from "./State.jsx";
 
@@ -599,9 +604,8 @@ function Filings({ meta, onOpenEntity }) {
 //  Federal races — FEC totals for every Tennessee congressional candidate
 // =============================================================================================
 function FederalRaces({ onOpenRace }) {
-  const nowY = new Date().getFullYear();
-  const cur = nowY % 2 ? nowY + 1 : nowY;
-  const [cycle, setCycle] = useState(String(cur));
+  // federal races are shown one cycle at a time: the app's period, or the cycle now running when it is "all years"
+  const [appCycle] = useCycle(), cycle = appCycle || currentCycle;
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
   const [fundedOnly, setFundedOnly] = useState(true);
@@ -618,9 +622,7 @@ function FederalRaces({ onOpenRace }) {
       </p>
       <div className="fec-status">
         <span style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
-          <select className="fec-modelsel" value={cycle} onChange={(e) => setCycle(e.target.value)} aria-label="Election cycle" style={{ fontSize: 14, padding: "6px 8px" }}>
-            {Array.from({ length: 8 }, (_, i) => String(cur - i * 2)).map((y) => <option key={y} value={y}>{y} cycle</option>)}
-          </select>
+          <Period cycle={cycle} note={appCycle ? "" : "federal races are shown one cycle at a time"} />
           <label className="fec-check"><input type="checkbox" checked={fundedOnly} onChange={(e) => setFundedOnly(e.target.checked)} /> Only candidates who raised money</label>
         </span>
         {data && <span>{data.candidateCount} candidates · {fmtUSDshort(data.totals.receipts)} raised · {fmtUSDshort(data.totals.cash)} on hand</span>}
@@ -1057,7 +1059,7 @@ function CandidateDonors({ onOpenDonor, seed, onOpenLocal, onStateMoney, onFlow 
   const [found, setFound] = useState(null);
   const [selFed, setSelFed] = useState({});     // committeeId -> bool
   const [selState, setSelState] = useState({}); // tnId -> bool
-  const [cycles, setCycles] = useState([]);
+  const [appCycle] = useCycle(); // the app's period: federal, state and local figures all cover it
   const [who, setWho] = useState("all"); // all | people | orgs
   const [data, setData] = useState(null);
   const [stamp, setStamp] = useState(0);   // bumps when a new donor set is loaded → sub-views refetch
@@ -1090,7 +1092,7 @@ function CandidateDonors({ onOpenDonor, seed, onOpenLocal, onStateMoney, onFlow 
     go({ view: "tennessee", sub: "candidate", name });
     setFinding(web ? "web" : "stored"); setChoosing(false); setError(null); setData(null); setFound(null); setView("donors");
     try {
-      const d = await getJSON(`/api/tn/candidate/find?q=${encodeURIComponent(name)}${web ? "&web=1" : ""}`);
+      const d = await getJSON(`/api/tn/candidate/find?q=${encodeURIComponent(name)}&cycle=${appCycle}${web ? "&web=1" : ""}`);
       setFound(d);
       // one person only: their page opens at once. Several: the reader picks.
       const who = new Set([...d.federal, ...d.state].map((x) => { const [l, f = ""] = x.name.toUpperCase().split(","); return `${l.trim()}|${f.trim()[0] || ""}`; }));
@@ -1103,7 +1105,6 @@ function CandidateDonors({ onOpenDonor, seed, onOpenLocal, onStateMoney, onFlow 
       if (top) for (const pc of top.committees) if (pc.role === "principal") f[pc.id] = true;
       setSelFed(f);
       setSelState(d.state[0] ? { [d.state[0].tnId]: true } : {});
-      setCycles(top ? top.cycles.slice(0, 2) : []);
     } catch (e) { setError(e.message); }
     finally { setFinding(false); }
   };
@@ -1123,7 +1124,8 @@ function CandidateDonors({ onOpenDonor, seed, onOpenLocal, onStateMoney, onFlow 
     const state = (found?.state || []).filter((s) => selState[s.tnId]).map((s) => ({ tnId: s.tnId, name: s.name }));
     const candIds = (found?.federal || []).filter((c) => c.committees.some((pc) => selFed[pc.id])).map((c) => c.candId);
     const local = (found?.local || []).filter((f) => selLocal[f.filerId]).map((f) => ({ filerId: f.filerId }));
-    return { committees, cycles: cycles.filter((c) => cycleOpts.includes(c)), state, local, candIds };
+    // cycles: what a pull from the FEC fetches. cycle: the period every figure on the page covers.
+    return { committees, cycles: appCycle ? [appCycle] : cycleOpts.slice(0, 2), cycle: appCycle, state, local, candIds };
   };
 
   const loadDonors = async (quiet = false) => {
@@ -1171,8 +1173,12 @@ function CandidateDonors({ onOpenDonor, seed, onOpenLocal, onStateMoney, onFlow 
   };
 
   useEffect(() => { if (auto.current && found) { auto.current = false; show(); } }); // after the ticks above have settled
+  useEffect(() => { if (data) loadDonors(); }, [appCycle]); // eslint-disable-line react-hooks/exhaustive-deps -- the period changed: the same accounts, the new years
+  // the stored figures for the accounts shown: the same ones every other page reads (server/rollup.js)
+  const rollIds = data ? [...(data.committees || []).map((c) => `fec:${c}`), ...(found?.federal || []).filter((c) => c.committees.some((pc) => selFed[pc.id])).map((c) => `fec:${c.candId}`), ...(data.stateAccounts || []).map((a) => `tn:${a.tnId}`), ...(data.localAccounts || []).map((a) => `local:${a.filerId}`)] : [];
+  const stored = useRollup(rollIds).d;
   const [top, setTop] = useState(null); // where to start, before a name is typed
-  useEffect(() => { getJSON("/api/tn/candidate/top").then((d) => setTop(d.rows)).catch(() => {}); }, []);
+  useEffect(() => { let live = true; getJSON(`/api/tn/candidate/top?cycle=${appCycle}`).then((d) => live && setTop(d.rows)).catch(() => {}); return () => { live = false; }; }, [appCycle]);
 
   const rows = useMemo(() => {
     const f = filter.trim().toUpperCase();
@@ -1233,18 +1239,7 @@ function CandidateDonors({ onOpenDonor, seed, onOpenLocal, onStateMoney, onFlow 
               {allCommittees.some((c) => c.role !== "principal") && (
                 <div className="sub" style={{ marginBottom: 6 }}>Tick a joint fundraising committee or leadership PAC to see the people behind it; its transfers to the campaign are then left out so nothing is counted twice.</div>
               )}
-              {hasFed && cycleOpts.length > 0 && (
-                <div style={{ marginTop: 8 }}>
-                  <div className="sub" style={{ marginBottom: 5 }}>Two-year periods to include</div>
-                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                    {cycleOpts.map((cy) => (
-                      <button key={cy} className="fec-chip" aria-pressed={cycles.includes(cy)}
-                        onClick={() => setCycles((p) => (p.includes(cy) ? p.filter((x) => x !== cy) : [...p, cy]))}
-                        style={cycles.includes(cy) ? { borderColor: "var(--brass)", color: "var(--brass)" } : undefined}>{Number(cy) - 1}–{cy}</button>
-                    ))}
-                  </div>
-                </div>
-              )}
+              {hasFed && <div style={{ marginTop: 8 }}><Period note="federal, state and local figures all cover it" /></div>}
             </div>
             <div style={{ minWidth: 0 }}>
               <h3 className="tx-h">State accounts <span className="sub" style={{ fontFamily: "var(--font-ui)", fontWeight: 400 }}>· Tennessee Registry of Election Finance</span></h3>
@@ -1266,7 +1261,7 @@ function CandidateDonors({ onOpenDonor, seed, onOpenLocal, onStateMoney, onFlow 
                     <label className="fec-check" style={{ alignItems: "flex-start", flex: 1 }}>
                       <input type="checkbox" style={{ marginTop: 4 }} checked={!!selLocal[f.filerId]} onChange={(e) => setSelLocal((p) => ({ ...p, [f.filerId]: e.target.checked }))} />
                       <span><span style={{ color: "var(--bone)" }}>{f.name}</span>{" "}
-                        <span className="sub">{[f.office, `${f.county} County`, f.raised ? `${fmtUSD(f.raised)} itemized` : "", f.unread ? `${f.unread} report${f.unread === 1 ? "" : "s"} not read yet` : ""].filter(Boolean).join(" · ")}</span></span>
+                        <span className="sub">{[f.office, `${f.county} County`, f.raised ? `${fmtUSD(f.raised)} listed by name, ${periodText(found.period?.cycle ?? "")}` : "", f.unread ? `${f.unread} report${f.unread === 1 ? "" : "s"} not read yet` : ""].filter(Boolean).join(" · ")}</span></span>
                     </label>
                     <button className="tx-linkbtn" onClick={() => onOpenLocal?.(f.filerId)} title="Open this account in Local">open</button>
                   </div>
@@ -1275,7 +1270,7 @@ function CandidateDonors({ onOpenDonor, seed, onOpenLocal, onStateMoney, onFlow 
               </>}
             </div>
             <div className="full" style={{ gridColumn: "1 / -1", display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
-              <button className="fec-btn" onClick={() => { setChoosing(false); show(); }} disabled={loading || (!hasFed && !hasState && !hasLocal) || (hasFed && !hasState && !hasLocal && !cycles.length)}>
+              <button className="fec-btn" onClick={() => { setChoosing(false); show(); }} disabled={loading || (!hasFed && !hasState && !hasLocal)}>
                 {loading ? "Gathering donors…" : data ? "Show these accounts" : "Open candidate page"}</button>
               {found.stored && found.federal.length > 0 && <span className="sub">{found.checkedAt ? `Committees as the FEC listed them ${timeAgo(found.checkedAt)}.` : "Committees from the FEC's bulk files. Check the FEC also finds joint fundraising committees and leadership PACs."}</span>}
               {found.notes.length > 0 && <span className="tx-note warn" style={{ margin: 0 }}>{found.notes.join(" ")}</span>}
@@ -1289,13 +1284,15 @@ function CandidateDonors({ onOpenDonor, seed, onOpenLocal, onStateMoney, onFlow 
       {!found && !finding && !error && top?.length > 0 && (
         <div className="tx-panel">
           <h3>Or start with one of these</h3>
-          <div className="sub" style={{ marginBottom: 4 }}>The state campaigns that have reported the most money.</div>
+          <div className="sub" style={{ marginBottom: 4 }}>The state campaigns with the most money listed by name. <Period plain /></div>
           <div className="tx-pick">{top.map((c) => <button key={c.tnId} onClick={() => { setQ(c.name); find(c.name); }}><b>{c.name}</b><small>{[c.office, c.district && `district ${Number(c.district) || c.district}`, c.party].filter(Boolean).join(" · ")}</small><span>{fmtUSDshort(c.total)}</span></button>)}</div>
         </div>
       )}
 
       {data && (
         <>
+          <div style={{ marginTop: 14 }}><Period cycle={data.period?.cycle ?? appCycle} note="every figure on this page" /></div>
+          {stored?.sum && <RollFigures roll={stored.sum} />}
           <div className="tx-kpis">
             <div className="tx-kpi"><span>Donors</span><b>{fmtNum(data.totals.donors)}</b><small>{fmtNum(data.totals.gifts)} itemized gifts</small></div>
             <div className="tx-kpi"><span>Federal, itemized</span><b>{fmtUSD(data.totals.federal)}</b><small>from FEC filings</small></div>
@@ -1311,6 +1308,7 @@ function CandidateDonors({ onOpenDonor, seed, onOpenLocal, onStateMoney, onFlow 
           </div>
 
           {view === "donors" && seats.slice(0, 2).map((s) => <SeatCard key={`${s.chamber}${s.district}`} {...s} />)}
+          {view === "donors" && body().committees.length > 0 && <LobbyGiving compact to={[...body().committees, ...body().candIds].join(",")} />}
           {view === "geo" && <CandidateGeo key={`g${stamp}`} body={body()} />}
           {view === "employers" && <CandidateEmployers key={`e${stamp}`} body={body()} />}
           {view === "merge" && data.queue && <CandidateQueue queue={data.queue} reload={() => loadDonors(true)} onOpenDonor={onOpenDonor} />}
@@ -1449,13 +1447,17 @@ function ByPlace({ meta, onOpenDonor, onOpenLocal }) {
   const [zip, setZip] = useState(""); const [county, setCounty] = useState(""); const [city, setCity] = useState("");
   const [d, setD] = useState(null); const [err, setErr] = useState(null); const [loading, setLoading] = useState(false);
   const counties = Object.entries(meta?.counties || {}).sort((a, b) => a[1].localeCompare(b[1]));
+  const [cycle] = useCycle(), asked = useRef(null); // the app's period; the place last asked for
   const run = async (pick) => {
-    const qs = pick?.county ? pick : mode === "zip" ? { zip } : mode === "county" ? { county } : { city };
-    if (!Object.values(qs)[0]) return;
+    const place = pick?.county ? pick : pick?.zip || pick?.city ? pick : mode === "zip" ? { zip } : mode === "county" ? { county } : { city };
+    if (!Object.values(place)[0]) return;
+    asked.current = place;
+    const qs = { ...place, cycle };
     setLoading(true); setErr(null); setLoc(null);
-    if (mode !== "county") getJSON(`/api/tn/local/place?${qsOf(qs)}`).then(setLoc).catch(() => setLoc(null));
+    if (!place.county) getJSON(`/api/tn/local/place?${qsOf(qs)}`).then(setLoc).catch(() => setLoc(null));
     try { setD(await getJSON(`/api/tn/place?${qsOf(qs)}`)); } catch (e) { setErr(e.message); setD(null); } finally { setLoading(false); }
   };
+  useEffect(() => { if (asked.current) run(asked.current); }, [cycle]); // eslint-disable-line react-hooks/exhaustive-deps -- the period changed: the same place, the new years
   const src = (s) => (s === "tn" ? "state" : "federal");
   return (
     <>
@@ -1481,7 +1483,7 @@ function ByPlace({ meta, onOpenDonor, onOpenLocal }) {
       {d && (
         <>
           <div className="tx-kpis">
-            <div className="tx-kpi"><span>{d.label}{d.county ? ` · ${d.county.name} County` : ""}</span><b>{fmtUSD(d.totals.total)}</b><small>{fmtNum(d.totals.count)} gifts stored</small></div>
+            <div className="tx-kpi"><span>{d.label}{d.county ? ` · ${d.county.name} County` : ""}</span><b>{fmtUSD(d.totals.total)}</b><small>{fmtNum(d.totals.count)} gifts stored · {periodText(d.period?.cycle ?? "")}</small></div>
             <div className="tx-kpi"><span>Donors</span><b>{fmtNum(d.totals.donors)}</b></div>
             <div className="tx-kpi"><span>Recipients</span><b>{fmtNum(d.totals.recipients)}</b></div>
             {d.bySource.map((s) => <div className="tx-kpi" key={s.source}><span>{s.source === "tn" ? "To state campaigns" : "To federal committees"}</span><b>{fmtUSDshort(s.total)}</b><small>{fmtNum(s.count)} gifts</small></div>)}
@@ -1523,8 +1525,11 @@ function OutsideSpending({ onOpenDonor }) {
   );
 }
 function StateOutside() {
-  const nowY = new Date().getFullYear();
-  const [year, setYear] = useState(String(nowY));
+  // The state's search answers one report year at a time, so the app's period shows as its two years, one at a
+  // time; with "all years" chosen it is the year now running.
+  const nowY = new Date().getFullYear(), [cycle] = useCycle();
+  const choices = cycle ? [String(cycle), String(Number(cycle) - 1)].filter((y) => Number(y) <= nowY) : [String(nowY)];
+  const [picked, setYear] = useState(""), year = choices.includes(picked) ? picked : choices[0] || String(nowY);
   const [d, setD] = useState(null); const [err, setErr] = useState(null); const [open, setOpen] = useState({});
   useEffect(() => { let live = true; setD(null); setErr(null); setOpen({}); getJSON(`/api/tn/ie?year=${year}`).then((x) => live && setD(x)).catch((e) => live && setErr(e.message)); return () => { live = false; }; }, [year]);
   const max = Math.max(...(d?.races || []).map((r) => r.support + r.oppose), 1);
@@ -1532,9 +1537,10 @@ function StateOutside() {
     <>
       <NonprofitLookup />
       <div className="fec-status">
-        <select className="fec-modelsel" value={year} onChange={(e) => setYear(e.target.value)} aria-label="Report year" style={{ fontSize: 14, padding: "6px 8px" }}>
-          {Array.from({ length: 10 }, (_, i) => String(nowY - i)).map((y) => <option key={y} value={y}>Report year {y}</option>)}
-        </select>
+        <span style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+          {choices.length > 1 && <div className="tx-seg" role="group" aria-label="Report year">{[...choices].reverse().map((y) => <button key={y} aria-pressed={year === y} onClick={() => setYear(y)}>Reports for {y}</button>)}</div>}
+          <Period cycle={cycle || String(nowY + (nowY % 2))} note={`reports for ${year} shown; the state’s search gives one year at a time`} />
+        </span>
         {d && <span>{fmtUSD(d.total)} across {fmtNum(d.count)} expenditures · {fmtNum(d.races.length)} candidates targeted</span>}
       </div>
       {err && <div className="fec-error" role="alert">{err}</div>}
@@ -1803,6 +1809,9 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
   const [localSeed, setLocalSeed] = useState(null); // { filerId, t }
   const [flowSeed, setFlowSeed] = useState({}); // page → what it should open
   const [moneySeed, setMoneySeed] = useState(null); // { company } or { votes: { dk | org, name, rid } }, t
+  const [interestSeed, setInterestSeed] = useState(null); // { fid, t }: a statement of interests to open
+  const [penaltySeed, setPenaltySeed] = useState(null); // { tab, q, t }: the penalties page, on a tab or a name
+  const [congressSeed, setCongressSeed] = useState(null); // { tab, t }
   const [visited, setVisited] = useState({ registry: true, candidate: true });
   const meta = useMeta();
   const show = (s) => { setSection(s); setLastIn((l) => ({ ...l, [groupOf(s)[0]]: s })); setVisited((v) => (v[s] ? v : { ...v, [s]: true })); };
@@ -1816,8 +1825,11 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
       show(s);
       if (seed.shown) return;
       if (s === "candidate") setCandSeed({ name: r.name || "", t });
-      else if (s === "local") setLocalSeed({ filerId: r.filer, donor: r.donor, plain: !r.filer && !r.donor, t });
+      else if (s === "local") setLocalSeed({ filerId: r.filer, donor: r.donor, upload: r.upload, plain: !r.filer && !r.donor && !r.upload, t });
       else if (["industries", "pacs", "through", "addresses", "spent", "platforms"].includes(s)) setFlowSeed((f) => ({ ...f, [s]: { ...r, t } }));
+      else if (s === "interests") setInterestSeed({ fid: r.fid || "", t });
+      else if (s === "penalties") setPenaltySeed({ tab: r.tab || "state", q: r.q || "", t });
+      else if (s === "congress") setCongressSeed({ tab: r.tab || "votes", t });
       else if (s === "paid") setMoneySeed({ tab: r.tab, company: r.company, bill: Number(r.bill) || null, votes: r.dk || r.org ? { dk: r.dk, org: r.org, rid: r.rid, name: r.name } : null, t });
     } else if (seed.stateMoney) openMoney(seed.stateMoney);
     else if (seed.candidate) openCandidate(seed.candidate);
@@ -1863,6 +1875,10 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
       {visited.through && <div style={on("through")}><Through seed={flowSeed.through} onCandidate={openCandidate} onOpenDonor={onOpenDonor} onPac={(id) => openFlow("pacs", { pac: id })} /></div>}
       {visited.addresses && <div style={on("addresses")}><Addresses seed={flowSeed.addresses} onCandidate={openCandidate} onOpenDonor={onOpenDonor} onOpenLocal={openLocal} /></div>}
       {visited.late && <div style={on("late")}><LateMoney onOpenLocal={openLocal} onOpenEntity={open} /></div>}
+      {visited.interests && <div style={on("interests")}><LocalInterests seed={interestSeed} /></div>}
+      {visited.penalties && <div style={on("penalties")}><Penalties seed={penaltySeed} /></div>}
+      {visited.congress && <div style={on("congress")}><Congress seed={congressSeed} /></div>}
+      {visited.records && <div style={on("records")}><Records onUpload={(county) => { setLocalSeed({ upload: county, t: Date.now() }); show("local"); go({ view: "tennessee", sub: "local", upload: county }); window.scrollTo({ top: 0 }); }} /></div>}
       {visited.spent && <div style={on("spent")}><Spending seed={flowSeed.spent} onCandidate={openCandidate} /></div>}
       {visited.platforms && <div style={on("platforms")}><Platforms seed={flowSeed.platforms} /></div>}
       {visited.place && <div style={on("place")}><ByPlace meta={meta} onOpenDonor={onOpenDonor} onOpenLocal={openLocal} /></div>}

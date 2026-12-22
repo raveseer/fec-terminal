@@ -10,6 +10,8 @@ import { mergeDonorGroups } from "./identity.js";
 import { buildGifts } from "./paid.js";
 import { buildFlows, pacKinds } from "./flows.js";
 import { buildAddresses } from "./address.js";
+import { buildRollup } from "./rollup.js";
+import { buildPlaces, profileBlocks } from "./profile.js";
 import { parseLocal, nameKey, compatible, weigh, isPlaceholder } from "./merge.js";
 
 const [from, to] = process.argv.slice(2), t0 = Date.now();
@@ -40,8 +42,10 @@ function block(kind, rows) {
   counts[kind] = id - lo + 1;
 }
 
-const received = new Map(); // itemized money on file, by committee or state account
-for (const r of src.prepare("SELECT source, recipient_id id, SUM(amount) total, COUNT(*) n FROM contributions WHERE kind = 'contribution' AND memo = 0 AND recipient_id IS NOT NULL GROUP BY source, recipient_id").iterate()) received.set(`${r.source}|${r.id}`, r);
+// ---- one figure per account and cycle, which every page reads (server/rollup.js) ----
+const rollup = buildRollup(src, out, has);
+const received = new Map(); // itemized money on file over every year, by committee or state account
+for (const r of out.prepare("SELECT src, id, SUM(in_item) total, SUM(n_in) n FROM roll WHERE src IN ('fec', 'tn') GROUP BY src, id HAVING SUM(n_in) > 0").iterate()) received.set(`${r.src}|${r.id}`, r);
 const got = (source, key) => received.get(`${source}|${key}`);
 const byMoney = (a, b) => (b.total || 0) - (a.total || 0);
 
@@ -116,6 +120,9 @@ const { gifts } = buildGifts(src, out, has, { passOn });
 const flows = buildFlows(src, out, has);
 // ---- organizations that give from the same street address (server/address.js) ----
 const addresses = buildAddresses(src, out, has);
+// ---- the one search (server/profile.js): more kinds of names, and every gift filed under the street it came from ----
+for (const [kind, rows] of profileBlocks(src, out, has)) block(kind, rows);
+const places = buildPlaces(src, out, has);
 out.exec("COMMIT; INSERT INTO fts(fts) VALUES ('optimize');");
 out.close(); src.close();
-console.log(JSON.stringify({ names: id, pairs, gifts, flows, addresses, counts, seconds: Math.round((Date.now() - t0) / 100) / 10 }));
+console.log(JSON.stringify({ names: id, pairs, gifts, flows, addresses, rollup, places, counts, seconds: Math.round((Date.now() - t0) / 100) / 10 }));

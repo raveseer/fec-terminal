@@ -78,6 +78,8 @@ export const css = `
   .app-nav button[aria-selected="true"]::after { content:""; position:absolute; left:10px; right:10px; bottom:-1px; height:3px;
     background:var(--brass); border-radius:3px 3px 0 0; }
   .app-tools { display:flex; align-items:center; gap:8px; flex-shrink:0; }
+  .app-period { display:flex; align-items:center; gap:6px; font-size:12px; color:var(--muted); }
+  .app-period select { background:var(--ink); color:var(--bone); border:1px solid var(--line); border-radius:var(--radius-sm); padding:5px 8px; font-size:13px; font-family:var(--font-num); }
   .status-pill { display:inline-flex; align-items:center; gap:6px; font-size:12px; color:var(--muted); padding:4px 9px;
     border:1px solid var(--line); border-radius:999px; white-space:nowrap; }
   .icon-btn { background:none; border:1px solid var(--line); color:var(--muted); min-width:34px; height:34px; padding:0 9px;
@@ -343,6 +345,13 @@ export const css = `
     .fec-barfill { transition:width .4s ease; }
     .fec-spin::after { content:"…"; animation:fecPulse 1.2s infinite; }
     @keyframes fecPulse { 50% { opacity:.3; } }
+  }
+  /* the bar holds five pages, the period and the tools: one row on a wide screen, two rows otherwise */
+  @media (min-width: 1500px) { .app-bar-in { max-width:1440px; } }
+  @media (max-width: 1499px) {
+    .app-bar-in { flex-wrap:wrap; gap:0 12px; padding-top:6px; }
+    .app-tools { margin-left:auto; }
+    .app-nav { order:3; flex-basis:100%; height:40px; margin:0 -6px; }
   }
   @media (max-width: 860px) {
     .app-bar-in { flex-wrap:wrap; gap:0 12px; padding:8px 14px 0; }

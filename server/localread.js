@@ -90,6 +90,25 @@ async function pageTexts(file) {
   if (pages.length > 1 && !pages[pages.length - 1].trim()) pages.pop();
   return pages;
 }
+// Every page of a PDF as text, without a model: the text layer where a page has one, else what Tesseract
+// makes of its picture. Enough to tell what kind of page it is (countysites.js cuts a county's long scan
+// into reports with it).
+export async function pagesAsText(file, dpi = 150) {
+  const layers = await pageTexts(file), out = [];
+  for (let i = 0; i < layers.length; i++) out.push((layers[i].match(/[A-Za-z0-9]/g) || []).length > 200 ? layers[i] : await tesseractText(await renderPage(file, i + 1, dpi)));
+  return out;
+}
+// Some pages of some PDFs, in the order given, as one new PDF: parts = [{ file, page }] (pages count from 1).
+export async function joinPages(parts, outFile) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "lj-"));
+  try {
+    const singles = [];
+    for (const [i, p] of parts.entries()) { const one = path.join(dir, `p${i}.pdf`); await run("pdfseparate", ["-f", String(p.page), "-l", String(p.page), p.file, one], { timeout: 120_000 }); singles.push(one); }
+    if (singles.length === 1) fs.copyFileSync(singles[0], outFile);
+    else await run("pdfunite", [...singles, outFile], { timeout: 300_000 });
+    return outFile;
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
 async function tesseractText(png) {
   if (!toolsAvailable().tesseract) return "";
   const f = path.join(os.tmpdir(), `lt-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.png`);

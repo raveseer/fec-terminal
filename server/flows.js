@@ -309,9 +309,11 @@ export function registerFlows(app, { db, names, settingGet }) {
     for (const r of ix.prepare(`SELECT pkey, payee, cat, amount FROM pay WHERE src = 'tn' AND fid = ? ${c ? "AND cyc = ?" : ""}`).iterate(...(c ? [p.id, c] : [p.id]))) { add(paid, r.cat, { cat: r.cat }, r.amount); add(payees, r.pkey, { key: r.pkey, name: r.payee, cat: r.cat }, r.amount); }
     const total = inn.reduce((a, r) => a + r.total, 0);
     let sources = null;
-    if (VIA.has(p.kind)) { const s = [...shares(ix, p.id, c || String(Math.max(0, ...cyclesOf(ix, "pin", `pac = '${p.id.replace(/\D/g, "")}'`).map(Number))) || "2026").values()]; if (s.some((x) => x.via.size)) sources = s.sort((a, b) => b.share - a.share).slice(0, 25).map((x) => ({ name: x.name, ind: x.ind, org: x.org, share: x.share, via: [...x.via] })); }
+    // tracing follows one cycle at a time: the period asked for, or the PAC's newest cycle when every year is shown (the page says which)
+    const tracedFor = c || String(Math.max(0, ...cyclesOf(ix, "pin", `pac = '${p.id.replace(/\D/g, "")}'`).map(Number)) || "") || "2026";
+    if (VIA.has(p.kind)) { const s = [...shares(ix, p.id, tracedFor).values()]; if (s.some((x) => x.via.size)) sources = s.sort((a, b) => b.share - a.share).slice(0, 25).map((x) => ({ name: x.name, ind: x.ind, org: x.org, share: x.share, via: [...x.via] })); }
     return res.json({ pac: { ...p, got: round(total), gave: round(out.reduce((a, r) => a + r.total, 0)) }, loaded: loaded(p.id), cycles: [...new Set([...cyclesOf(ix, "pin", `pac = '${p.id.replace(/\D/g, "")}'`), ...cyclesOf(ix, "pout", `pac = '${p.id.replace(/\D/g, "")}'`)])].sort().reverse(),
-      donors: top(m, 60).map((d) => ({ ...d, share: total ? d.total / total : 0 })), donorCount: m.size, industries: top(by, 12), to: reach(ix, out), spent: top(paid, 12), payees: top(payees, 25), sources });
+      donors: top(m, 60).map((d) => ({ ...d, share: total ? d.total / total : 0 })), donorCount: m.size, industries: top(by, 12), to: reach(ix, out), spent: top(paid, 12), payees: top(payees, 25), sources, tracedFor: sources ? tracedFor : null, cycle: c });
   });
   on("post", "/api/tn/flow/behind", (req, res, ix) => { // one candidate's PAC money, traced
     const ids = (Array.isArray(req.body?.rids) ? req.body.rids : []).map(String).filter((x) => /^\d+$/.test(x)).slice(0, 12), c = /^\d{4}$/.test(String(req.body?.cycle || "")) ? String(req.body.cycle) : "";

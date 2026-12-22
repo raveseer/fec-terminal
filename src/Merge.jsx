@@ -3,6 +3,7 @@
 // their other giving; it can be undone at any time.
 import { useCallback, useEffect, useState } from "react";
 import { fmtUSD, fmtNum, timeAgo, getJSON } from "./lib.js";
+import { Period } from "./period.jsx";
 
 const post = (url, body) => getJSON(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
 const inputStyle = { background: "var(--ink)", color: "var(--bone)", border: "1px solid var(--line)", padding: "7px 10px", fontSize: 13, borderRadius: "var(--radius-sm)", minWidth: 0 };
@@ -122,7 +123,7 @@ export default function MergeQueue({ onOpenDonor }) {
       {view === "waiting" && (data?.building ? <div className="tx-panel"><span className="fec-spin">Comparing the donors; this takes about half a minute after a restart</span></div> : data && (
         <div className="tx-panel" style={{ padding: 0, overflow: "hidden" }}>
           <div style={{ display: "flex", justifyContent: "space-between", gap: 10, padding: "12px 16px", alignItems: "center", flexWrap: "wrap", borderBottom: "1px solid var(--line)" }}>
-            <span className="sub">{fmtNum(data.total)} local donor{data.total === 1 ? "" : "s"}, {fmtUSD(data.amount)} in local gifts{data.builtAt ? ` · compared ${timeAgo(data.builtAt)}` : ""}</span>
+            <span className="sub">{fmtNum(data.total)} local donor{data.total === 1 ? "" : "s"}, {fmtUSD(data.amount)} in local gifts{data.builtAt ? ` · compared ${timeAgo(data.builtAt)}` : ""}</span><Period cycle="" note="a donor is matched on everything they ever gave" />
             {f.strength === "strong" && data.single > 1 && <button className="fec-btn ghost sm" disabled={d.busy} onClick={() => window.confirm(`Merge ${data.single} local donors at once? Each has strong evidence and only one possible match. You can undo all of them together.`) && d.strong(f, data.single)}>Approve all {fmtNum(data.single)} with a single match</button>}
           </div>
           {data.items.length === 0 && <div className="sub" style={{ padding: 16 }}>Nothing is waiting with these settings.</div>}

@@ -13,6 +13,8 @@ import { searchCandidatesPacs } from "./tn.js";
 import { cached, usa, currentFY, TN_COUNTIES } from "./tnx.js";
 import { mergeDonorGroups, parseDonorName } from "./identity.js";
 import { isOrgName } from "./paid.js";
+import { cycleOf } from "./flows.js";
+import { isCycle, periodOf, localCycleOf, giftCycleSql } from "./rollup.js";
 import { parseLocal, nameKey, compatible, weigh, isPlaceholder } from "./merge.js";
 import { wordsOf, parseQuery, matches as wordsMatch } from "./names.js";
 import { probeGet, probeSet, settingGet, settingSet,
@@ -31,7 +33,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const GENERIC_EMPLOYER = /^(\(BLANK\)|SELF-EMPLOYED|NOT EMPLOYED|RETIRED|HOMEMAKER|STUDENT|NONE|N A|NA|INFORMATION REQUESTED.*|REQUESTED|UNKNOWN|ENTREPRENEUR|SELF|DISABLED)$/;
 
 export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh, TTL, normalizeDonorKey, normDate, ingestScheduleA,
-  tnLedgerData, parseTnContributor, normalizeEmployerName, lobbyIndex, db = () => null, merge = null, names = null, paid = null, bills = null }) {
+  tnLedgerData, parseTnContributor, normalizeEmployerName, lobbyIndex, db = () => null, merge = null, names = null, paid = null, bills = null, rollup = null }) {
   const fail = (res, code, message) => res.status(code).json({ error: { message } });
 
   // =====================================================================================
@@ -92,7 +94,7 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
   // County and city accounts that could be this candidate's: every word typed, or the same first and
   // last name as the federal or state candidate found. A name is all there is to go on, so the page
   // offers them and the user says whether it is the same person.
-  function localAccounts(q, people) {
+  function localAccounts(q, people, cycle = "") {
     const d = db();
     if (!d) return [];
     try {
@@ -103,16 +105,24 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
       const hit = (f) => (p.words.length && wordsMatch(wordsOf([f.name, f.first, f.last, f.committee]), p))
         || known.some((k) => String(f.last || "").toUpperCase().trim() === k.last && String(f.first || "").toUpperCase().trim().split(" ")[0] === k.first);
       const ids = d.prepare("SELECT filer_id id, display name, first, last, committee FROM local_filer").all().filter(hit).slice(0, 40).map((f) => f.id);
-      return ids.length ? rows(ids).map(({ first, last, committee, ...f }) => ({ ...f, raised: round2(f.raised) })).sort((a, b) => b.raised - a.raised).slice(0, 12) : [];
+      // raised: the stored figure for the app's period (server/rollup.js), or every year added up while the index is being built
+      const rolls = ids.length ? rollup?.many("local", ids, cycle) : null;
+      return ids.length ? rows(ids).map(({ first, last, committee, ...f }) => ({ ...f, raised: round2(rolls ? rolls.get(f.filerId)?.itemizedIn : f.raised) })).sort((a, b) => b.raised - a.raised).slice(0, 12) : [];
     } catch { return []; }
   }
 
-  app.get("/api/tn/candidate/top", (_req, res) => res.json({ rows: (names?.top("state", 12, (e) => e.kind === "candidate" && e.total > 0) || []).map((e) => ({ tnId: e.key, name: e.name, office: e.office, district: e.district, party: e.party, total: e.total })) }));
+  // where to start: the state campaigns with the most money listed by name in the app's period
+  app.get("/api/tn/candidate/top", (req, res) => {
+    const cycle = isCycle(qstr(req.query.cycle)) ? qstr(req.query.cycle) : "", stored = rollup?.top(cycle, 12);
+    if (stored) return res.json({ period: periodOf(cycle), rows: stored.map((e) => ({ tnId: e.id, name: e.name, office: e.office, district: e.district, party: e.party, total: e.total })) });
+    res.json({ period: periodOf(""), rows: (names?.top("state", 12, (e) => e.kind === "candidate" && e.total > 0) || []).map((e) => ({ tnId: e.key, name: e.name, office: e.office, district: e.district, party: e.party, total: e.total })) });
+  });
   app.get("/api/tn/candidate/find", async (req, res) => {
     const q = qstr(req.query.q).trim();
     const toks = tokensOf(q);
     if (!toks.length) return fail(res, 400, "Type a candidate's name (at least two letters).");
-    const out = { q, federal: [], state: [], notes: [], stored: req.query.web !== "1" };
+    const out = { q, federal: [], state: [], notes: [], stored: req.query.web !== "1" }, cycle = isCycle(qstr(req.query.cycle)) ? qstr(req.query.cycle) : "";
+    out.period = periodOf(cycle);
     const storedFederal = () => {
       const claimed = new Set(); // a committee reused across candidacies (House → Senate) is listed once
       return fecCandidatesTN(toks).slice(0, 6).map(storedCandidate).map((s) => ({ ...s, committees: s.committees.filter((x) => !claimed.has(x.id) && claimed.add(x.id)) }));
@@ -121,7 +131,7 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
       out.federal = storedFederal();
       out.state = stateAccounts(tnEntitySearch({ q: toks.join(" "), limit: 200 }).rows.filter((r) => hasAll(r.name, toks)));
       out.checkedAt = out.federal.length && out.federal.every((f) => f.checkedAt) ? Math.min(...out.federal.map((f) => f.checkedAt)) : null;
-      out.local = localAccounts(q, [...out.federal, ...out.state].map((x) => x.name));
+      out.local = localAccounts(q, [...out.federal, ...out.state].map((x) => x.name), cycle);
       return res.json(out);
     }
     try {
@@ -161,7 +171,7 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
     }
     rows = [...rows, ...tnEntitySearch({ q: toks.join(" "), limit: 200 }).rows.filter((r) => hasAll(r.name, toks))]; // what was already stored stays listed
     out.state = stateAccounts(rows);
-    out.local = localAccounts(q, [...out.federal, ...out.state].map((x) => x.name));
+    out.local = localAccounts(q, [...out.federal, ...out.state].map((x) => x.name), cycle);
     out.checkedAt = Date.now();
     res.json(out);
   });
@@ -280,9 +290,14 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
   // their money isn't counted twice.
   const builtCache = new Map(); // short-lived: the three views of one selection share one build
   async function buildDonors(body) {
-    const committees = cleanCommittees(body?.committees), cycles = cleanCycles(body?.cycles), state = cleanState(body?.state), local = cleanLocal(body?.local);
+    const committees = cleanCommittees(body?.committees), state = cleanState(body?.state), local = cleanLocal(body?.local);
+    // The app's period: one two-year cycle for federal, state and local alike, or "" for every year on file.
+    // (A caller that names no period gets the federal cycles it lists and every year of the rest, as before.)
+    const period = typeof body?.cycle === "string" ? (isCycle(body.cycle) ? body.cycle : "") : null;
+    const cycles = period == null ? cleanCycles(body?.cycles) : period ? [period] : [];
+    const inPeriod = (day, year) => !period || cycleOf(day || "", year) === period;
     if (!committees.length && !state.length && !local.length) throw Object.assign(new Error("Pick at least one federal committee, state account or local account."), { status: 400 });
-    const sig = JSON.stringify({ committees, cycles, state, local, merges: merge?.state.version || 0, paid: paid?.tag() });
+    const sig = JSON.stringify({ committees, cycles, period, state, local, merges: merge?.state.version || 0, paid: paid?.tag() });
     const hit = builtCache.get(sig);
     if (hit && Date.now() - hit.at < 45_000 && !pull.running && !wantsRefresh()) return hit.value;
 
@@ -318,7 +333,7 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
         const byYear = new Map(), slots = new Map();
         for (const c of led.contribs || []) {
           const who = parseTnContributor(c);
-          if (!who.name) continue;
+          if (!who.name || !inPeriod(normDate(c.date), c.year)) continue;
           const amt = Number(c.amount) || 0;
           const k = normalizeDonorKey(who.name, who.state);
           let d = slots.get(k);
@@ -333,7 +348,7 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
           y.count++; y.total += amt; byYear.set(c.year, y);
         }
         groups.push(...slots.values());
-        for (const e of led.expenditures || []) stateSpending.push({ account: acct.name, name: e.name, purpose: e.purpose || "", amount: Number(e.amount) || 0, date: normDate(e.date), type: e.type || "" });
+        for (const e of led.expenditures || []) if (inPeriod(normDate(e.date), e.year)) stateSpending.push({ account: acct.name, name: e.name, purpose: e.purpose || "", amount: Number(e.amount) || 0, date: normDate(e.date), type: e.type || "" });
         stateAccounts.push({ tnId: acct.tnId, name: acct.name || led.name, reportsRead: led.reportsRead, reportsTotal: led.reportsTotal, partial: Boolean(led.partial),
           itemized: led.totalReceived, reportedReceipts: led.reportedReceipts ?? null, spent: led.totalSpent ?? null, note: led.note,
           years: [...byYear.values()].map((y) => ({ ...y, total: Math.round(y.total) })).sort((a, b) => String(b.year).localeCompare(String(a.year))) });
@@ -348,9 +363,12 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
       for (const id of local) {
         const f = d0.prepare("SELECT f.filer_id id, f.display name, f.office, f.sub, COALESCE(f.county, s.county) county FROM local_filer f JOIN local_source s ON s.sub = f.sub WHERE f.filer_id = ?").get(id);
         if (!f) continue;
-        const items = d0.prepare("SELECT name, norm, kind, date, amount, city, state, zip, employer, occupation, purpose, review FROM local_item WHERE filer_id = ? AND review IN ('ok','approved','edited','pending')").all(id);
+        const items = d0.prepare(`SELECT i.name, i.norm, i.kind, i.date, i.amount, i.city, i.state, i.zip, i.employer, i.occupation, i.purpose, i.review, d.period_end pe, d.period_start ps, d.submitted sub
+          FROM local_item i LEFT JOIN local_doc d ON d.doc_id = i.doc_id WHERE i.filer_id = ? AND i.review IN ('ok','approved','edited','pending')`).all(id);
         let itemized = 0, held = 0, heldAmt = 0;
         for (const r of items) {
+          // a row with no date of its own belongs to the period of the report it is in (server/rollup.js)
+          if (period && localCycleOf(r.date, r.pe, r.ps, r.sub) !== period) continue;
           if (r.review === "pending") { held++; heldAmt += r.amount; continue; }
           if (r.kind === "expenditure") { stateSpending.push({ account: f.name, name: r.name, purpose: r.purpose || "", amount: Number(r.amount) || 0, date: r.date, type: "" }); continue; }
           if (r.kind !== "contribution" && r.kind !== "inkind") continue;
@@ -394,7 +412,7 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
     delete queue.byRef;
     const systems = (d) => Number(d.federal !== 0) + Number(d.stateAmt !== 0) + Number(d.localAmt !== 0);
     const value = {
-      donors, coverage, stateAccounts, legislator: state.find((a) => bills?.memberOf(a.tnId))?.tnId || null, localAccounts: localAccountsRead, queue, stateSpending, committees, cycles,
+      donors, coverage, stateAccounts, period: periodOf(period || ""), legislator: state.find((a) => bills?.memberOf(a.tnId))?.tnId || null, localAccounts: localAccountsRead, queue, stateSpending, committees, cycles,
       conduits: { ...conduits, total: Math.round(conduits.total) }, transfersDropped: Math.round(transfersDropped), mergedRecords: before - donors.length,
       totals: { donors: donors.length, federal: Math.round(donors.reduce((a, d) => a + d.federal, 0)), state: Math.round(donors.reduce((a, d) => a + d.stateAmt, 0)),
         local: Math.round(donors.reduce((a, d) => a + d.localAmt, 0)), both: donors.filter((d) => systems(d) > 1).length, gifts: donors.reduce((a, d) => a + d.count, 0) },
@@ -577,7 +595,9 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
     // federal: the 100 largest disbursements per committee and period (one cached call each)
     const fedRows = [];
     const bulk = (() => { try { return db().prepare("SELECT payee name, purpose, amount FROM fec_spend WHERE cmte_id = ? AND cycle = ? AND memo = 0"); } catch { return null; } })(); // the FEC's whole file, once loaded
-    for (const c of b.committees) for (const cy of b.cycles) {
+    // every year on file: the cycles the FEC's file holds for the committee (nothing new is asked of the FEC)
+    const onFile = (c) => { try { return db().prepare("SELECT DISTINCT cycle FROM fec_spend WHERE cmte_id = ? ORDER BY cycle DESC").all(c).map((r) => String(r.cycle)); } catch { return []; } };
+    for (const c of b.committees) for (const cy of (b.cycles.length ? b.cycles : onFile(c))) {
       const all = bulk?.all(c, String(cy));
       if (all?.length) { fedRows.push(...all); continue; }
       try {
@@ -590,13 +610,14 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
     out.federal.payees = roll(fedRows, (r) => r.name);
     out.federal.purposes = roll(fedRows, (r) => r.purpose, 15);
     // outside spending for/against the federal candidacy (Schedule E)
-    for (const id of candIds) for (const cy of b.cycles.slice(0, 3)) {
+    for (const id of candIds) for (const cy of (b.cycles.length ? b.cycles : [CUR_CYCLE, CUR_CYCLE - 2, CUR_CYCLE - 4].map(String)).slice(0, 3)) {
       try {
         const d = await fecFetch("schedules/schedule_e/by_candidate/", { candidate_id: id, cycle: cy, per_page: "100", election_full: "false" });
         for (const r of d.results || []) out.outside.push({ candId: id, cycle: cy, committee: r.committee_name, committeeId: r.committee_id, support: r.support_oppose_indicator === "S", total: Math.round(Number(r.total) || 0), count: r.count });
       } catch (e) { out.notes.push(`Outside spending ${id} ${cy}: ${e.message}`); }
     }
     out.outside.sort((x, y) => y.total - x.total);
+    out.period = b.period;
     res.json(out);
   }));
 
@@ -613,10 +634,11 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
       label = `${TN_COUNTIES[county]} County`;
     } else if (city.length >= 2) label = `${city}, TN`;
     else return fail(res, 400, "Give a 5-digit ZIP, a Tennessee county, or a city.");
-    const r = contribPlace({ zips, city: zips.length ? "" : city, state: "TN", limit: 100 });
+    const cycle = isCycle(qstr(req.query.cycle)) ? qstr(req.query.cycle) : ""; // the app's period
+    const r = contribPlace({ zips, city: zips.length ? "" : city, state: "TN", limit: 100, only: cycle ? { sql: `${giftCycleSql()} = '${cycle}'`, key: cycle } : null });
     let countyOfZip = null;
     if (zips.length === 1) { try { const f = (await zipCounty())[zip]; countyOfZip = f ? { fips: f, name: TN_COUNTIES[f] } : null; } catch { /* optional */ } }
-    res.json({ label, zips: zips.length, county: countyOfZip, ...r,
+    res.json({ label, zips: zips.length, county: countyOfZip, period: periodOf(cycle), ...r,
       note: "Covers gifts stored with a ZIP code: Tennessee state filings read through the Registry or Candidate donors, federal gifts loaded from the bulk individual file, and anything pulled from the FEC since ZIPs were added." });
   }));
 

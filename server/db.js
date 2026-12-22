@@ -437,6 +437,13 @@ export function dbStorageStats() {
   } catch { return null; }
 }
 
+// When the app is told to stop: fold the write-ahead log into the database file, so that a clean stop leaves
+// nothing that depends on the log file surviving. (Node does not close the database on exit.)
+export function dbCheckpoint() {
+  if (!db) return false;
+  try { db.exec("PRAGMA wal_checkpoint(TRUNCATE)"); return true; } catch { return false; }
+}
+
 // Reclaim free pages (VACUUM rewrites the file — seconds to a minute on a large store; the server
 // is blocked while it runs, so it is only ever triggered by hand from Admin).
 export function dbCompact() {
@@ -1852,13 +1859,15 @@ export function contribExistingCount(source, subIds) {
 // ---- place lookups (who gives from a ZIP / city, and to whom) ----
 // zips: array of 5-digit ZIPs (a county is passed as its ZIP list); city+state as the fallback for
 // rows stored before ZIPs were captured. Contributions only, memo rows excluded.
-export function contribPlace({ zips = [], city = "", state = "", limit = 100 } = {}) {
+// only: { sql, key } narrows the rows further (the app's period, as server/rollup.js writes it)
+export function contribPlace({ zips = [], city = "", state = "", limit = 100, only = null } = {}) {
   const empty = { totals: { total: 0, count: 0, donors: 0, recipients: 0 }, donors: [], recipients: [], bySource: [] };
   const zl = (zips || []).map(String).filter((z) => /^\d{5}$/.test(z)).slice(0, 400);
   if (!db || (!zl.length && !city)) return empty;
-  return memoized(`place:${zl.join(",")}|${city}|${state}|${limit}`, () => {
+  return memoized(`place:${zl.join(",")}|${city}|${state}|${limit}|${only?.key || ""}`, () => {
     try {
       const conds = ["kind = 'contribution'", "memo = 0"], args = [];
+      if (only?.sql) conds.push(only.sql);
       if (zl.length) { conds.push(`zip IN (${zl.map(() => "?").join(",")})`); args.push(...zl); }
       else { conds.push("city = ? COLLATE NOCASE"); args.push(city); if (state) { conds.push("state = ? COLLATE NOCASE"); args.push(state); } }
       db.exec(`CREATE TEMP TABLE IF NOT EXISTS place_hit (

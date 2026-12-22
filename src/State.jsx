@@ -2,6 +2,7 @@
 // company or group to incentives, contracts, lobbying, federal awards and campaign giving.
 import { useEffect, useState } from "react";
 import { fmtUSD, fmtUSDshort, fmtNum, timeAgo, downloadCSV, getJSON } from "./lib.js";
+import { Period } from "./period.jsx";
 
 const inputStyle = { background: "var(--ink)", color: "var(--bone)", border: "1px solid var(--line)", padding: "7px 10px", fontSize: 13, borderRadius: "var(--radius-sm)", minWidth: 0 };
 const qs = (o) => new URLSearchParams(Object.fromEntries(Object.entries(o).filter(([, v]) => v !== "" && v != null))).toString();
@@ -37,6 +38,7 @@ export function OrgPage({ name, onClose, onOpenLocal }) {
       {!d && !err && <span className="fec-spin">Looking across state, federal and local records</span>}
       {d && (
         <>
+          <div style={{ marginTop: 10 }}><Period cycle="" note="gifts cover every year; awards and contracts carry their own dates" /></div>
           <div className="tx-kpis">
             <div className="tx-kpi"><span>State incentives</span><b>{fmtUSDshort(d.incentives.reduce((a, r) => a + r.total, 0))}</b><small>{d.incentives.length} FastTrack project{d.incentives.length === 1 ? "" : "s"}</small></div>
             <div className="tx-kpi"><span>State contracts</span><b>{fmtUSDshort(d.contracts.reduce((a, r) => a + r.amount, 0))}</b><small>{d.contracts.length} active</small></div>

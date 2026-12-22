@@ -5,6 +5,7 @@ import { go } from "./route.js";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { fmtUSD, fmtNum, timeAgo, downloadCSV, getJSON } from "./lib.js";
 import { useGet, qs, plural } from "./parts.jsx";
+import { Period, useCycle } from "./period.jsx";
 
 const post = (url, body) => getJSON(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
 const inputStyle = { background: "var(--ink)", color: "var(--bone)", border: "1px solid var(--line)", padding: "7px 10px", fontSize: 13, borderRadius: "var(--radius-sm)", minWidth: 0 };
@@ -91,7 +92,7 @@ const FLAG_TEXT = {
   date_not_confirmed: "second reading did not confirm the date",
   page_total_mismatch: "rows do not add up to the page total", no_page_total_to_check: "no page total to check against",
   no_date: "no date", date_outside_period: "date is outside the reporting period", not_in_portal_data: "not in the county's structured data",
-  repeated_in_amended_report: "the same entry is in a later amended report, so this copy is not counted", loan_listed_in_earlier_report: "the same loan is listed on an earlier report, so this copy is not counted",
+  repeated_in_amended_report: "the same entry is in a later amended report, so this copy is not counted", same_report_on_file_twice: "the same report is on file twice (posted under two links, or uploaded as well), so this copy is not counted", loan_listed_in_earlier_report: "the same loan is listed on an earlier report, so this copy is not counted",
   same_amount_loan_on_earlier_report: "a loan of the same amount is already counted from an earlier report — probably the same loan listed again",
   more_than_report_total: "with these rows the report would come to more than the total it states",
   document_total_mismatch: "report's itemized total does not match", entered_by_hand: "entered by hand",
@@ -121,6 +122,47 @@ function FollowButton({ on, via, onToggle, children, title }) {
   return <button className={`fec-btn ${on ? "" : "ghost"} sm`} aria-pressed={!!on} disabled={busy} onClick={click} title={title || "Followed accounts are read first, and you are alerted when they file"}>{on ? "★ " : "☆ "}{children || (on ? "Following" : "Follow")}{via ? ` (${via})` : ""}</button>;
 }
 // Who is followed, how far their reports are, and when they are done
+// Counties that post reports on their own web sites: how far along the listing is, and what is still to be read.
+function CountySites({ onErr }) {
+  const [d, setD] = useState(null);
+  const load = useCallback(() => getJSON("/api/tn/local/sites").then(setD).catch((e) => onErr(e.message)), [onErr]);
+  useEffect(() => { load(); const t = setInterval(load, 30_000); return () => clearInterval(t); }, [load]);
+  if (!d) return null;
+  return (
+    <div className="tx-panel" style={{ padding: 0, overflow: "hidden" }}>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 10, padding: "12px 16px", alignItems: "center", flexWrap: "wrap" }}>
+        <h3 className="tx-h" style={{ margin: 0 }}>Counties that post reports on their own sites</h3>
+        <span style={{ display: "flex", gap: 8, alignItems: "center" }}>
+          {d.running && <span className="fec-spin">Looking at {d.current || "the sites"}</span>}
+          <button className="fec-btn ghost sm" disabled={d.running} onClick={() => post("/api/tn/local/sites/sync", {}).then(setD).catch((e) => onErr(e.message))} title="Does the next piece of work now instead of waiting for the next turn">Look now</button>
+          <button className="fec-btn ghost sm" onClick={() => post("/api/tn/local/sites/auto", { enabled: d.paused }).then(setD).catch((e) => onErr(e.message))}>{d.paused ? "Resume" : "Pause"}</button>
+        </span>
+      </div>
+      <div className="fec-table-wrap">
+        <table className="fec-table">
+          <thead><tr><th>County</th><th>Where</th><th style={{ textAlign: "right" }}>Listed</th><th style={{ textAlign: "right" }}>Reports found</th><th style={{ textAlign: "right" }}>Read</th><th style={{ textAlign: "right" }}>Waiting for the reader</th><th>Looked at</th></tr></thead>
+          <tbody>
+            {d.sites.map((s) => (
+              <tr key={s.sub}>
+                <td><b style={{ fontWeight: 600 }}>{s.county}</b>{s.error && <div style={{ color: "var(--warn)", fontSize: 12 }}>{s.error}</div>}</td>
+                <td><a className="fec-extlink" href={s.url} target="_blank" rel="noopener noreferrer">{s.what} ↗</a></td>
+                <td style={{ textAlign: "right" }}>{fmtNum(s.partsDone)} of {fmtNum(s.parts)} {s.unit}</td>
+                <td style={{ textAlign: "right" }}>{fmtNum(s.reports)}</td>
+                <td style={{ textAlign: "right" }}>{fmtNum(s.read)}{s.failed ? <span style={{ color: "var(--warn)" }}> · {s.failed} failed</span> : ""}</td>
+                <td style={{ textAlign: "right" }}>{fmtNum(s.waiting)}</td>
+                <td className="sub">{s.checkedAt ? timeAgo(s.checkedAt) : "not yet"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+      <div className="tx-note" style={{ padding: "0 16px 12px" }}>
+        These sites are looked at a little at a time, with a pause between requests{d.paused ? " (paused now)" : ""}. Blount keeps one long scan for each candidate; it is cut into reports at each cover page, so a report there is named by the dates it covers. Every report goes through the same reader and review queue.
+        {d.notRead.map((n) => <span key={n.county}> <b>{n.county} County is not read:</b> {n.why} <a className="fec-extlink" href={n.url} target="_blank" rel="noopener noreferrer">its page ↗</a></span>)}
+      </div>
+    </div>
+  );
+}
 function Follows({ p, onChange }) {
   if (!p) return null;
   return (
@@ -303,8 +345,8 @@ function DocReview({ docId, onClose, onChanged }) {
 //  One filer
 // =============================================================================================
 function FilerPage({ id, onClose, onOpenDoc, onFollow, refreshKey }) {
-  const [d, setD] = useState(null); const [err, setErr] = useState(null); const [msg, setMsg] = useState(null);
-  const load = useCallback(() => getJSON(`/api/tn/local/filer/${id}`).then(setD).catch((e) => setErr(e.message)), [id]);
+  const [d, setD] = useState(null); const [err, setErr] = useState(null); const [msg, setMsg] = useState(null); const [cycle] = useCycle();
+  const load = useCallback(() => getJSON(`/api/tn/local/filer/${id}?cycle=${cycle}`).then(setD).catch((e) => setErr(e.message)), [id, cycle]);
   useEffect(() => { setD(null); setErr(null); setMsg(null); load(); }, [id, load, refreshKey]);
   if (err) return <div className="tx-panel"><div className="fec-error">{err}</div></div>;
   if (!d) return <div className="tx-panel"><span className="fec-spin">Loading</span></div>;
@@ -317,13 +359,15 @@ function FilerPage({ id, onClose, onOpenDoc, onFollow, refreshKey }) {
         <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "baseline", flexWrap: "wrap" }}>
           <h3 style={{ margin: 0 }}>{filer.name} <span className="sub" style={{ fontFamily: "var(--font-ui)", fontWeight: 400 }}>· {filer.office || "office not listed"} · {filer.county} County · {filer.status || ""}</span></h3>
           <span style={{ display: "flex", gap: 8, alignItems: "center" }}>
-            {filer.url && <a className="fec-extlink" href={filer.url} target="_blank" rel="noopener noreferrer">County portal ↗</a>}
+            {filer.url && <a className="fec-extlink" href={filer.url} target="_blank" rel="noopener noreferrer">{filer.site ? "County’s own site ↗" : "County portal ↗"}</a>}
             <FollowButton on={d.follow.filer} onToggle={(on) => follow({ filerId: filer.id, on })} />
             {filer.office && <FollowButton on={d.follow.race} onToggle={(on) => follow({ sub: filer.sub, office: filer.office, on })} title={`Every account for ${filer.office} in ${filer.county} County`}>{d.follow.race ? "Following this race" : "Follow this race"}</FollowButton>}
             <button className="fec-btn ghost sm" onClick={onClose}>Close</button>
           </span>
         </div>
+        <div style={{ marginTop: 10 }}><Period cycle={d.period?.cycle ?? cycle} note={d.cycles?.length ? `this account has rows in ${d.cycles.map((c) => `${c - 1}–${c}`).join(", ")}` : ""} /></div>
         <div className="tx-kpis">
+          {d.roll && (d.roll.reportedIn != null || d.roll.reportedOut != null) && <div className="tx-kpi" title="Total receipts and disbursements as the account’s own reports state them, for the reports that have been read"><span>Reports say</span><b>{fmtUSD(d.roll.reportedIn ?? 0)}</b><small>raised · {fmtUSD(d.roll.reportedOut ?? 0)} spent · {fmtNum(d.roll.reports)} of {fmtNum(d.roll.listed)} reports read</small></div>}
           <div className="tx-kpi"><span>Itemized contributions</span><b>{fmtUSD(totals.raised)}</b><small>{fmtNum(donors.length)} donors</small></div>
           <div className="tx-kpi"><span>Itemized spending</span><b>{fmtUSD(totals.spent)}</b><small>{fmtNum(payees.length)} payees</small></div>
           <div className="tx-kpi"><span>Loans</span><b>{fmtUSD(totals.loans)}</b></div>
@@ -389,7 +433,7 @@ function FilerPage({ id, onClose, onOpenDoc, onFollow, refreshKey }) {
 // =============================================================================================
 export default function Local({ seed }) {
   const moved = useRef(false); // the reader has opened an account here, so closing it changes the address too
-  const [view, setView] = useState("filers");
+  const [view, setView] = useState("filers"); const [cycle] = useCycle();
   const [src, setSrc] = useState(null); const [err, setErr] = useState(null);
   const [sub, setSub] = useState(""); const [q, setQ] = useState(""); const [office, setOffice] = useState(""); const [active, setActive] = useState(false); const [mine, setMine] = useState(false);
   const [list, setList] = useState(null); const [filerId, setFilerId] = useState(null); const [docId, setDocId] = useState(null);
@@ -398,7 +442,7 @@ export default function Local({ seed }) {
   const first = useRef(true);
   useEffect(() => { if (filerId) moved.current = true; if (moved.current) go({ view: "tennessee", sub: "local", filer: filerId }); }, [filerId]);
   const [up, setUp] = useState({ county: "", filer: "", office: "", name: "", filed: "" }); const [upMsg, setUpMsg] = useState(null); const fileRef = useRef(null);
-  useEffect(() => { if (seed?.filerId) { setSub(""); setOffice(""); setQ(""); setDocId(null); setView("filers"); setFilerId(seed.filerId); } else if (seed?.donor) { setSub(""); setDocId(null); setSkind("in"); setSq(seed.donor); setView("search"); first.current = false; } else if (seed?.plain) { setDocId(null); setFilerId(null); } }, [seed?.filerId, seed?.donor, seed?.t]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (seed?.filerId) { setSub(""); setOffice(""); setQ(""); setDocId(null); setView("filers"); setFilerId(seed.filerId); } else if (seed?.donor) { setSub(""); setDocId(null); setSkind("in"); setSq(seed.donor); setView("search"); first.current = false; } else if (seed?.upload) { setDocId(null); setFilerId(null); setSub(""); setView("sources"); setUp((u) => ({ ...u, county: seed.upload })); setUpMsg(`Reports that came back from ${seed.upload} County go in the form below: one PDF at a time, with the candidate or committee it belongs to.`); } else if (seed?.plain) { setDocId(null); setFilerId(null); } }, [seed?.filerId, seed?.donor, seed?.upload, seed?.t]); // eslint-disable-line react-hooks/exhaustive-deps
   const upload = async (e) => {
     e.preventDefault();
     const file = fileRef.current?.files?.[0];
@@ -427,16 +471,16 @@ export default function Local({ seed }) {
   useEffect(() => { if (!busy) return undefined; const t = setInterval(() => { loadSrc(); setTick((n) => n + 1); }, 4000); return () => clearInterval(t); }, [busy, loadSrc]);
   useEffect(() => {
     let live = true;
-    const t = setTimeout(() => { getJSON(`/api/tn/local/filers?${new URLSearchParams({ sub, q, office, ...(active ? { active: "1" } : {}), ...(mine ? { followed: "1" } : {}) })}`).then((x) => live && setList(x)).catch((e) => live && setErr(e.message)); }, 200);
+    const t = setTimeout(() => { getJSON(`/api/tn/local/filers?${new URLSearchParams({ sub, q, office, cycle, ...(active ? { active: "1" } : {}), ...(mine ? { followed: "1" } : {}) })}`).then((x) => live && setList(x)).catch((e) => live && setErr(e.message)); }, 200);
     return () => { live = false; clearTimeout(t); };
-  }, [sub, q, office, active, mine, followTick, src?.sync.at, src?.sync.running]);
+  }, [sub, q, office, active, mine, cycle, followTick, src?.sync.at, src?.sync.running]);
   useEffect(() => { if (view !== "review") return; getJSON(`/api/tn/local/review?${new URLSearchParams(sub ? { sub } : {})}`).then(setQueue).catch((e) => setErr(e.message)); }, [view, sub, tick]);
   useEffect(() => {
     if (sq.trim().length < 2) { setFound(null); return undefined; }
     let live = true;
-    const t = setTimeout(() => getJSON(`/api/tn/local/search?${new URLSearchParams({ q: sq, kind: skind === "out" ? "out" : "", ...(sub ? { sub } : {}) })}`).then((x) => live && setFound(x)).catch((e) => live && setErr(e.message)), 250);
+    const t = setTimeout(() => getJSON(`/api/tn/local/search?${new URLSearchParams({ q: sq, kind: skind === "out" ? "out" : "", cycle, ...(sub ? { sub } : {}) })}`).then((x) => live && setFound(x)).catch((e) => live && setErr(e.message)), 250);
     return () => { live = false; clearTimeout(t); };
-  }, [sq, skind, sub]);
+  }, [sq, skind, sub, cycle]);
   const openDoc = (id) => { setDocId(id); window.scrollTo({ top: 0, behavior: "smooth" }); };
   const pendingAll = src ? src.sources.reduce((a, s) => a + (s.reviewDocs || 0), 0) : 0;
   const county = src?.sources.find((s) => s.sub === sub);
@@ -479,6 +523,7 @@ export default function Local({ seed }) {
               {(list?.following > 0 || mine) && <label style={{ fontSize: 13, color: "var(--muted)", display: "flex", gap: 6, alignItems: "center" }}><input type="checkbox" checked={mine} onChange={(e) => { setMine(e.target.checked); if (e.target.checked) { setSub(""); setOffice(""); } }} /> Followed only ({list?.following ?? 0})</label>}
               <label style={{ fontSize: 13, color: "var(--muted)", display: "flex", gap: 6, alignItems: "center" }}><input type="checkbox" checked={active} onChange={(e) => setActive(e.target.checked)} /> Active accounts only</label>
               {list && <span className="sub">{fmtNum(list.total)} filer{list.total === 1 ? "" : "s"}{list.total > list.filers.length ? ` · showing ${list.filers.length}` : ""}</span>}
+              {list && <Period cycle={list.period?.cycle ?? cycle} note="raised and spent" />}
             </div>
             <div className="fec-table-wrap" style={{ maxHeight: 640, overflowY: "auto" }}>
               <table className="fec-table">
@@ -515,6 +560,7 @@ export default function Local({ seed }) {
               <button aria-pressed={skind === "out"} onClick={() => setSkind("out")}>Money out</button>
             </div>
             {found && <span className="sub">{fmtNum(found.total)} rows · {fmtUSD(found.amount)}{found.total > found.rows.length ? ` · largest ${found.rows.length} shown` : ""}</span>}
+            {found && <Period cycle={found.period?.cycle ?? cycle} />}
             {found?.rows.length > 0 && <button className="tx-linkbtn" onClick={() => downloadCSV(`local-${skind}-${sq}.csv`, ["Name", "Type", "Date", "Amount", "To / from", "Office", "County", "City", "State", "Employer", "Source"], found.rows.map((x) => [x.name, x.kind, x.date, x.amount, x.recipient, x.office, x.county, x.city, x.state, x.employer, x.source]))}>CSV</button>}
           </div>
           <div className="tx-note">Searches itemized rows across {sub ? "the selected county" : "every county"}. Paper reports only show up here once they have been read; rows waiting for review are left out.</div>
@@ -622,7 +668,7 @@ export default function Local({ seed }) {
                 <tbody>{src.sources.map((s) => (
                   <tr key={s.sub}>
                     <td>{!s.uploads && <input type="checkbox" aria-label={`Watch ${s.county} County`} checked={src.home.includes(s.sub)} onChange={(e) => post("/api/tn/local/home", { subs: e.target.checked ? [...src.home, s.sub] : src.home.filter((x) => x !== s.sub) }).then(loadSrc)} />}</td>
-                    <td><button className="tx-linkbtn" style={{ color: "var(--bone)", fontWeight: 500 }} onClick={() => { setSub(s.sub); setView("filers"); }}>{s.uploads ? "Uploaded by you" : s.county}</button> {s.url && <a className="fec-extlink" href={s.url} target="_blank" rel="noopener noreferrer">portal ↗</a>}{s.error && <div style={{ color: "var(--warn)", fontSize: 12 }}>{s.error}</div>}</td>
+                    <td><button className="tx-linkbtn" style={{ color: "var(--bone)", fontWeight: 500 }} onClick={() => { setSub(s.sub); setView("filers"); }}>{s.uploads ? "Uploaded by you" : s.county}</button> {s.url && <a className="fec-extlink" href={s.url} target="_blank" rel="noopener noreferrer">{s.site ? "county site ↗" : "portal ↗"}</a>}{s.error && <div style={{ color: "var(--warn)", fontSize: 12 }}>{s.error}</div>}</td>
                     <td style={{ textAlign: "right" }}>{fmtNum(s.filers)}</td><td style={{ textAlign: "right" }}>{fmtNum(s.docs)}</td><td style={{ textAlign: "right" }}>{fmtNum(s.contribs)}</td>
                     <td style={{ textAlign: "right" }}>{fmtNum(s.paper)}</td><td style={{ textAlign: "right" }}>{fmtNum(src.progress?.subs[s.sub]?.read ?? s.read)}{s.paper > 0 && src.progress?.subs[s.sub]?.waiting > 0 ? <div className="sub">{Math.floor((src.progress.subs[s.sub].read / src.progress.subs[s.sub].paper) * 100)}%{src.progress.subs[s.sub].doneAt ? ` · done ${doneBy(src.progress.subs[s.sub].doneAt)}` : ""}</div> : ""}{s.failed ? <span style={{ color: "var(--warn)" }}> · {s.failed} failed</span> : ""}</td><td style={{ textAlign: "right" }}>{s.reviewDocs ? fmtNum(s.reviewDocs) : ""}</td>
                     <td className="sub">{s.syncedAt ? timeAgo(s.syncedAt) : "not yet"}</td>
@@ -630,8 +676,9 @@ export default function Local({ seed }) {
                 ))}</tbody>
               </table>
             </div>
-            <div className="tx-note" style={{ padding: "0 16px 12px" }}>“Mine” counties are re-checked by the automatic Tennessee check (Directory), which alerts on new filings, and are the default for the reader. The other {95 - src.sources.filter((s) => !s.uploads).length} counties do not publish filings through this portal; their reports are on paper at each election commission.</div>
+            <div className="tx-note" style={{ padding: "0 16px 12px" }}>“Mine” counties are re-checked by the automatic Tennessee check (Directory), which alerts on new filings, and are the default for the reader. Counties marked “county site” post PDFs on their own web sites instead of the portal; those are listed and read the same way. The other {95 - new Set(src.sources.filter((s) => !s.uploads).map((s) => s.county)).size} counties do not publish filings in a way this app can read; their reports are on paper at each election commission.</div>
           </div>
+          <CountySites onErr={setErr} />
         </>
       )}
     </>
@@ -648,9 +695,9 @@ const BECAME = {
   held: ["waiting for review", "var(--warn)", "The reader was not sure of this row, so a person has to confirm it"],
 };
 export function LateMoney({ onOpenLocal, onOpenEntity }) {
-  const [f, setF] = useState({ scope: "", sub: "", year: "", q: "", min: "", sort: "" }), [view, setView] = useState("gifts"), [docId, setDocId] = useState(null), [tick, setTick] = useState(0), [asking, setAsking] = useState(false), [said, setSaid] = useState(null);
+  const [cycle] = useCycle(), [f, setF] = useState({ scope: "", sub: "", q: "", min: "", sort: "" }), [view, setView] = useState("gifts"), [docId, setDocId] = useState(null), [tick, setTick] = useState(0), [asking, setAsking] = useState(false), [said, setSaid] = useState(null);
   const set = (k) => (v) => setF((x) => ({ ...x, [k]: v, ...(k === "scope" && v === "state" ? { sub: "" } : {}) }));
-  const { d, err } = useGet(`/api/tn/local/late?${qs({ ...f, q: f.q.trim().length > 1 ? f.q.trim() : "", t: tick || "" })}`);
+  const { d, err } = useGet(`/api/tn/local/late?${qs({ ...f, cycle, q: f.q.trim().length > 1 ? f.q.trim() : "", t: tick || "" })}`);
   // while state reports wait for the reader, look again now and then
   useEffect(() => { if (!(d?.stateList?.reports?.waiting > 0) && !d?.stateList?.running) return undefined; const t = setTimeout(() => setTick((n) => n + 1), 30_000); return () => clearTimeout(t); }, [d]);
   const right = { textAlign: "right", fontFamily: "var(--font-num)", whiteSpace: "nowrap" }, t = d?.totals, sl = d?.stateList;
@@ -666,7 +713,7 @@ export function LateMoney({ onOpenLocal, onOpenEntity }) {
       <div className="tx-panel"><div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
         <div className="tx-seg" role="group" aria-label="Filed with">{[["", "County and state"], ["county", "County"], ["state", "State"]].map(([v, l]) => <button key={v} aria-pressed={f.scope === v} onClick={() => set("scope")(v)}>{l}</button>)}</div>
         {f.scope !== "state" && <select style={inputStyle} value={f.sub} onChange={(e) => set("sub")(e.target.value)} aria-label="County"><option value="">Every county ({fmtNum((d?.counties || []).reduce((a, c) => a + c.n, 0))} reports)</option>{(d?.counties || []).map((c) => <option key={c.sub} value={c.sub}>{c.county} ({c.n})</option>)}</select>}
-        <select style={inputStyle} value={f.year} onChange={(e) => set("year")(e.target.value)} aria-label="Year filed"><option value="">Every year</option>{(d?.years || []).map((y) => <option key={y} value={y}>{y}</option>)}</select>
+        <Period cycle={d?.period?.cycle ?? cycle} note="by the day the report was filed" />
         <div className="tx-seg" role="group" aria-label="Show">{[["gifts", "Gifts"], ["reports", "Reports"]].map(([v, l]) => <button key={v} aria-pressed={view === v} onClick={() => setView(v)}>{l}</button>)}</div>
         {view === "gifts" && <><input style={{ ...inputStyle, width: 180 }} value={f.q} onChange={(e) => set("q")(e.target.value)} placeholder="Donor name" aria-label="Donor name" />
           <select style={inputStyle} value={f.min} onChange={(e) => set("min")(e.target.value)} aria-label="Smallest gift"><option value="">Any amount</option><option value="1000">$1,000 and up</option><option value="2500">$2,500 and up</option><option value="5000">$5,000 and up</option></select>

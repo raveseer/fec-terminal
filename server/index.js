@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { AsyncLocalStorage } from "node:async_hooks";
 import compression from "compression";
 import { searchCandidatesPacs, listReports, fetchReportDetail, searchMoney, tnHealth, TN_YEARS, TN_OFFICES, REPORT_PARSER_V } from "./tn.js";
-import { registerTnExplorer } from "./tnx.js";
+import { registerTnExplorer, TN_COUNTIES } from "./tnx.js";
 import { registerCandidate } from "./candidate.js";
 import { registerStatehouse } from "./statehouse.js";
 import { registerLocal } from "./local.js";
@@ -20,11 +20,18 @@ import { registerPaid, isOrgName, sameOrg } from "./paid.js";
 import { registerBills } from "./bills.js";
 import { mailConfig, sendMail } from "./mail.js";
 import { newFilings } from "./filings.js";
-import { pacKinds, registerFlows } from "./flows.js";
+import { pacKinds, registerFlows, cycleOf } from "./flows.js";
 import { registerAddresses } from "./address.js";
+import { registerRollup, isCycle, periodOf } from "./rollup.js";
+import { registerProfile } from "./profile.js";
+import { registerInterests } from "./interests.js";
+import { registerPenalties } from "./penalties.js";
+import { registerCongress } from "./congress.js";
+import { registerRecords } from "./records.js";
+import { SITES as COUNTY_SITES } from "./countysites.js";
 import { registerUpkeep, jobDue, nextDue, hourAt, nightHour } from "./upkeep.js";
 import { cacheGet, cacheSet, cacheGetWithAge, cacheGetStale, cacheCount, cacheFlush, settingGet, settingSet, persistent,
-         dbStorageStats, dbCompact, tnEntityUpsertMany, tnEntityNewSince,
+         dbStorageStats, dbCompact, dbCheckpoint, tnEntityUpsertMany, tnEntityNewSince,
          tnReportListGet, tnReportListSave, tnReportDetailGet, tnReportDetailSave, tnReportCount,
          aiSummaryGet, aiSummarySave, aiSummaryCount, aiSummaryClear,
          tnSearchSave, tnSearchList,
@@ -805,17 +812,28 @@ function donorsNamed(q, limit) {
 // Aggregate a donor's stored ledger rows into the full history shape: identity, totals,
 // per-cycle rollup, per-recipient rollup, and every stored gift. Returns null when the
 // ledger has nothing for the key. Shared by the history route and the donor AI tools.
-function buildDonorHistory(key) {
-  const rows = contribDonorRows(key); // newest first, capped at 2000
-  if (!rows.length) return null;
+// the two-year cycle a stored gift belongs to, by the rule the stored totals use (server/rollup.js): a federal
+// row by the period the FEC filed it under, a state row by its date
+const giftCycle = (r) => (r.source === "fec" ? cycleOf("", r.cycle) || cycleOf(r.date || "") : cycleOf(r.date || "", r.cycle));
+// cycle: the app's period. The totals, recipients and gifts then cover that cycle only; "Giving by cycle" always shows every cycle.
+function buildDonorHistory(key, cycle = "") {
+  const all = contribDonorRows(key); // newest first, capped at 2000
+  if (!all.length) return null;
+  const rows = isCycle(cycle) ? all.filter((r) => giftCycle(r) === String(cycle)) : all;
 
   // Donor identity = the fullest non-null value of each field across stored rows.
-  const pick = (f) => rows.find((r) => r[f])?.[f] ?? null;
+  const pick = (f) => all.find((r) => r[f])?.[f] ?? null;
   const donor = { donorKey: key, name: pick("donorName"), employer: pick("employer"),
     occupation: pick("occupation"), city: pick("city"), state: pick("state") };
 
   let amount = 0, firstDate = null, lastDate = null;
   const byCycleM = new Map(), recipM = new Map();
+  for (const r of all) { // every cycle, whatever the period
+    if (r.memo) continue;
+    const cy = giftCycle(r), c = byCycleM.get(cy) || { cycle: cy, total: 0, count: 0 };
+    c.total += Number(r.amount) || 0; c.count++;
+    byCycleM.set(cy, c);
+  }
   for (const r of rows) {
     // FEC memo entries (earmark details, conduit batch totals) are informational — the dollars
     // are itemized under the real donors, so they must not count toward any total. They still
@@ -827,10 +845,6 @@ function buildDonorHistory(key) {
       if (!firstDate || r.date < firstDate) firstDate = r.date;
       if (!lastDate || r.date > lastDate) lastDate = r.date;
     }
-    const cy = r.cycle != null ? String(r.cycle) : "";
-    const c = byCycleM.get(cy) || { cycle: cy, total: 0, count: 0 };
-    c.total += amt; c.count++;
-    byCycleM.set(cy, c);
     const rk = `${r.recipientId || ""}|${r.source}`;
     const g = recipM.get(rk) || { recipientId: r.recipientId ?? null, recipientName: null, source: r.source, total: 0, count: 0, lastDate: null };
     g.total += amt; g.count++;
@@ -841,10 +855,11 @@ function buildDonorHistory(key) {
   return {
     donor,
     totals: { amount, count: rows.filter((r) => !r.memo).length, firstDate, lastDate },
+    period: periodOf(isCycle(cycle) ? cycle : ""), capped: all.length >= 2000, // capped: only the newest 2,000 stored gifts were read
     byCycle: [...byCycleM.values()].sort((a, b) => a.cycle.localeCompare(b.cycle)),
     recipients: [...recipM.values()].sort((a, b) => b.total - a.total),
     gifts: rows.map((r) => ({ date: r.date || "", amount: r.amount, recipientId: r.recipientId ?? null,
-      recipientName: r.recipientName ?? null, source: r.source, cycle: r.cycle != null ? String(r.cycle) : "",
+      recipientName: r.recipientName ?? null, source: r.source, cycle: giftCycle(r) || (r.cycle != null ? String(r.cycle) : ""),
       report: r.report ?? null, memo: Boolean(r.memo), employer: r.employer ?? null,
       city: r.city ?? null, state: r.state ?? null })),
   };
@@ -853,7 +868,7 @@ function buildDonorHistory(key) {
 app.get("/api/donors/history", (req, res) => {
   const key = qstr(req.query.key).trim();
   if (!key) return res.status(400).json({ error: { message: "Missing donor key." } });
-  const history = buildDonorHistory(key);
+  const history = buildDonorHistory(key, qstr(req.query.cycle).trim());
   if (!history) return res.status(404).json({ error: { message: "No stored contributions for that donor key." } });
   res.json({ ...history, watched: watchHas(key), local: merge?.localGiftsOf([key]) || null, stateMoney: stateMoneyOf(key, history), platforms: flows?.throughPlatforms(key) || null }); // local: county and city gifts someone confirmed as this donor's
 });
@@ -2402,7 +2417,8 @@ const byNewestFirst = (rows) => [...rows].sort((a, b) => submittedKey(b).localeC
 // summing both double-counts that period. Collapse to one row per (Election, Report Name) group:
 // prefer amended rows (cells[2] === "Y"), and among those (or among all, if none are amended) keep
 // the newest by submitted date. If TREF amends in place this is a harmless no-op. Also dedupes
-// repeated reportIds (first occurrence wins). Rows missing election/name pass through untouched.
+// repeated reportIds (first occurrence wins). Rows with no report name pass through untouched. The stored
+// rollup (server/rollup.js, latestVersions) applies the same rule.
 function latestFilingVersions(rows) {
   const seenIds = new Set();
   const deduped = [];
@@ -2419,7 +2435,7 @@ function latestFilingVersions(rows) {
   for (const r of deduped) {
     const election = String((r.cells && r.cells[0]) || "").trim();
     const reportName = String((r.cells && r.cells[1]) || "").trim();
-    if (!election || !reportName) { passthrough.push(r); continue; }
+    if (!reportName) { passthrough.push(r); continue; } // a PAC's reports have no election; their names carry the year
     const key = `${election}|${reportName}`;
     const cur = groups.get(key);
     if (!cur) { groups.set(key, r); continue; }
@@ -4736,8 +4752,10 @@ Write a 150-220 word analysis of where the money comes from and where it goes: n
 
 // ---- Tennessee explorer: directory, full C&E search, report search, federal dollars ----
 const tnx = registerTnExplorer(app, { fecFetch, moneySearchAll, wantsRefresh, TTL });
+// one stored figure per account and cycle, read by every page that shows a total (server/rollup.js)
+const rollup = persistent && names ? registerRollup(app, { names }) : null;
 const statehouse = registerStatehouse(app, { normalizeEmployerName });
-const local = registerLocal(app);
+const local = registerLocal(app, { rollup });
 // ---- the merge queue: local donors matched to state and federal ones after approval ----
 const merge = persistent ? registerMerge(app, { db: rawDb(), names }) : null;
 registerTnState(app, { normalizeEmployerName, lobbyIndex: statehouse.lobbyIndex, fecFetch, wantsRefresh });
@@ -4745,9 +4763,19 @@ registerTnState(app, { normalizeEmployerName, lobbyIndex: statehouse.lobbyIndex,
 const paid = persistent ? registerPaid(app, { db: rawDb(), names, lobbyIndex: statehouse.lobbyIndex }) : null;
 const bills = persistent ? registerBills(app, { db: rawDb(), names, paid, lobbyIndex: statehouse.lobbyIndex, settingGet, settingSet, dir: path.join(DATA_DIR, "legiscan"), background: process.env.RESTORE_TEST !== "1" }) : null;
 const flows = persistent && names ? registerFlows(app, { db: rawDb(), names, settingGet }) : null;
+// local officials' statements of interests, all 95 counties, asked for slowly and kept (server/interests.js)
+const interests = persistent ? registerInterests(app, { db: rawDb(), settingGet, settingSet, counties: TN_COUNTIES, background: !REHEARSAL }) : null;
+// penalties and late filers: the Registry's minutes and lists, the FEC's fines and cases, the filing calendar (server/penalties.js)
+const penalties = persistent ? registerPenalties(app, { db: rawDb(), settingGet, settingSet, fecFetch, background: !REHEARSAL }) : null;
+// Congress as it bears on Tennessee: votes, House disclosure reports, lobbyists' reported gifts (server/congress.js)
+const congress = persistent ? registerCongress(app, { db: rawDb(), settingGet, settingSet, background: !REHEARSAL }) : null;
+// records requests: one line per county, a letter to copy, and where each request stands. It sends nothing. (server/records.js)
+const records = persistent ? registerRecords(app, { db: rawDb(), settingGet, settingSet, counties: TN_COUNTIES, express, sites: COUNTY_SITES }) : null;
+// one search and one profile: everything on file under a name, a company or an address (server/profile.js)
+const profile = persistent && names ? registerProfile(app, { db: rawDb(), names, rollup, bills, cacheGet }) : null;
 if (persistent && names) registerAddresses(app, { names });
 registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh, TTL, normalizeDonorKey, normDate, ingestScheduleA,
-  tnLedgerData, parseTnContributor, normalizeEmployerName, lobbyIndex: statehouse.lobbyIndex, db: rawDb, merge, names, paid, bills });
+  tnLedgerData, parseTnContributor, normalizeEmployerName, lobbyIndex: statehouse.lobbyIndex, db: rawDb, merge, names, paid, bills, rollup });
 
 // ---- Tennessee filed-report backfill: put every account's itemized rows in the ledger ----
 // The ledger only ever held accounts someone had opened (three, in practice), so By place, the
@@ -5081,7 +5109,10 @@ for (const sig of ["SIGTERM", "SIGINT"]) {
     console.log(`${sig} received, shutting down`);
     try { upkeep.markCleanStop(); } catch { /* shutting down anyway */ }
     try { const job = tnBackfillJob(); if (job.wanted && job.at) settingSet("tnBackfillJob", JSON.stringify({ ...job, at: null, atName: null })); } catch { /* shutting down anyway */ }
-    server.close(() => process.exit(0));
-    setTimeout(() => process.exit(1), 8000).unref();
+    // fold the write-ahead log into the database file before leaving: nothing then depends on the log surviving
+    const fold = () => { try { dbCheckpoint(); } catch { /* shutting down anyway */ } };
+    fold();
+    server.close(() => { fold(); process.exit(0); });
+    setTimeout(() => { fold(); process.exit(1); }, 8000).unref();
   });
 }

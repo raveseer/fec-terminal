@@ -25,12 +25,20 @@ const unesc = (s) => s.replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&quo
 const colIndex = (letters) => { let n = 0; for (const ch of letters) n = n * 26 + (ch.charCodeAt(0) - 64); return n - 1; };
 
 // → array of rows; each row is a sparse array of strings indexed by column (A = 0)
-export function xlsxRows(buf, { maxRows = 500_000 } = {}) {
+// sheet: the name of a tab to read (as written on the tab); without it, the first tab
+export function xlsxRows(buf, { maxRows = 500_000, sheet = null } = {}) {
   const z = entries(buf);
   const shared = z.has("xl/sharedStrings.xml")
     ? [...read(buf, z.get("xl/sharedStrings.xml")).matchAll(/<si>([\s\S]*?)<\/si>/g)].map((m) => unesc([...m[1].matchAll(/<t[^>]*>([\s\S]*?)<\/t>/g)].map((t) => t[1]).join("")))
     : [];
-  const name = [...z.keys()].filter((k) => /^xl\/worksheets\/sheet\d+\.xml$/.test(k)).sort()[0];
+  let name = [...z.keys()].filter((k) => /^xl\/worksheets\/sheet\d+\.xml$/.test(k)).sort()[0];
+  if (sheet) { // the tab's name → its relationship id → its file
+    const book = z.has("xl/workbook.xml") ? read(buf, z.get("xl/workbook.xml")) : "", rels = z.has("xl/_rels/workbook.xml.rels") ? read(buf, z.get("xl/_rels/workbook.xml.rels")) : "";
+    const tab = [...book.matchAll(/<sheet\b[^>]*>/g)].map((m) => m[0]).find((t) => unesc((t.match(/name="([^"]*)"/) || [])[1] || "").trim().toLowerCase() === String(sheet).trim().toLowerCase());
+    const rid = tab && (tab.match(/r:id="([^"]*)"/) || [])[1], target = rid && (([...rels.matchAll(/<Relationship\b[^>]*>/g)].map((m) => m[0]).find((r) => new RegExp(`Id="${rid}"`).test(r)) || "").match(/Target="([^"]*)"/) || [])[1];
+    name = target ? `xl/${target.replace(/^\/?xl\//, "").replace(/^\.\//, "")}` : null;
+    if (!name || !z.has(name)) throw new Error(`The workbook has no tab named ${sheet}.`);
+  }
   if (!name) throw new Error("The workbook has no worksheet.");
   const xml = read(buf, z.get(name));
   const rows = [];

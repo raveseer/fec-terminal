@@ -2,7 +2,9 @@ import { useState, useEffect, useCallback, useMemo, useRef, Fragment } from "rea
 import { createPortal } from "react-dom";
 import { css } from "./styles.js";
 import TennesseeHub from "./Tennessee.jsx";
+import Profile from "./Profile.jsx";
 import { go, visit, readRoute, isShown } from "./route.js";
+import { CyclePicker, Period, StoredFigures, useCycle, setCycle as setAppCycle, getCycle } from "./period.jsx";
 
 // ---------- constants ----------
 const STATES = [
@@ -3915,6 +3917,7 @@ function foldSpellings(donors) {
   return out.flatMap(({ rest, ...d }) => [d, ...rest]);
 }
 function DonorsPanel({ onDrillTn, seed, onStateMoney }) {
+  const [appCycle] = useCycle(); // the app's period: an open donor's totals, recipients and gifts cover it
   // watchlist
   const [watch, setWatch] = useState({ loading: true, donors: [] });
   const [stats, setStats] = useState(null); // {rows, donors, recipients}
@@ -3957,6 +3960,13 @@ function DonorsPanel({ onDrillTn, seed, onStateMoney }) {
   };
   // history (one open donor at a time)
   const [hist, setHist] = useState(null); // null | {key, loading} | {key, data} | {key, notFound} | {key, error}
+  useEffect(() => { // the period changed: the open donor is read again for the new years
+    if (!hist?.key || !hist.data) return undefined;
+    let live = true;
+    fetch(`/api/donors/history?key=${encodeURIComponent(hist.key)}&cycle=${appCycle}`).then((r) => (r.ok ? r.json() : null))
+      .then((d) => { if (live && d?.donor) setHist((h) => (h && h.key === hist.key ? { ...h, data: d } : h)); }).catch(() => {});
+    return () => { live = false; };
+  }, [appCycle]); // eslint-disable-line react-hooks/exhaustive-deps
   const [giftPage, setGiftPage] = useState(0);
   const [donorAi, setDonorAi] = useState({ ask: false, research: false, flows: false, similar: false }); // per-donor panel toggles — reset per donor
   // History opens INLINE under the clicked row (hist.origin: "watch" | "search"), so the panel
@@ -4034,7 +4044,7 @@ function DonorsPanel({ onDrillTn, seed, onStateMoney }) {
     setGiftPage(0);
     setDonorAi({ ask: false, research: false, flows: false, similar: false }); // a different donor shouldn't inherit open panels
     try {
-      const res = await fetch(`/api/donors/history?key=${encodeURIComponent(donorKey)}`);
+      const res = await fetch(`/api/donors/history?key=${encodeURIComponent(donorKey)}&cycle=${getCycle()}`);
       if (res.status === 404) { setHist({ key: donorKey, origin, notFound: true }); return; }
       const data = await res.json().catch(() => null);
       if (!res.ok) throw new Error(data?.error?.message || `History failed (HTTP ${res.status})`);
@@ -4183,8 +4193,9 @@ function DonorsPanel({ onDrillTn, seed, onStateMoney }) {
             </div>
             <div className="fec-ledger-bar">
               <span className="fec-tag">
-                {usd(totals?.amount || 0)} across {(totals?.count || 0).toLocaleString()} gifts · {dshort(totals?.firstDate)} → {dshort(totals?.lastDate)}
+                {usd(totals?.amount || 0)} across {(totals?.count || 0).toLocaleString()} gifts{totals?.count ? <> · {dshort(totals?.firstDate)} → {dshort(totals?.lastDate)}</> : null}
               </span>
+              <Period cycle={hist.data.period?.cycle ?? ""} note={hist.data.capped ? "only this donor’s newest 2,000 stored gifts are read" : "totals, recipients and gifts below"} />
             </div>
 
             {donorAi.research && (
@@ -4415,7 +4426,7 @@ function DonorsPanel({ onDrillTn, seed, onStateMoney }) {
           <>
             <div className="fec-status">
               <span>
-                {donors.length} donor{donors.length === 1 ? "" : "s"} matched
+                {donors.length} donor{donors.length === 1 ? "" : "s"} matched · totals here cover all years on file
                 <FecChecked r={searchRes} onCheck={() => runSearch(true)} />
               </span>
             </div>
@@ -5393,6 +5404,7 @@ function TnPanel({ seed }) {
 
     return (
       <>
+        {row.tnId && <StoredFigures accounts={[`tn:${row.tnId}`]} compact />}
         {/* Activity scanner: which years actually have records */}
         <div style={{ marginBottom: 10 }}>
           <button className="fec-btn ghost sm" onClick={() => scanActivity(row, i, Boolean(act?.data || act?.error))} disabled={act?.loading}
@@ -6704,9 +6716,10 @@ function FecChecked({ r, onCheck }) {
 }
 
 // One box for every name the app has. A row opens its main page; ↑ ↓ and Enter work too.
-function QuickFind({ onRace, onDonorsTab, onState, onLocal, onLocalDonor }) {
+function QuickFind({ onRace, onDonorsTab, onState, onLocal, onLocalDonor, onEverything }) {
   const [q, setQ] = useState("");
   const [res, setRes] = useState(null);
+  const [more, setMore] = useState(null); // companies, payees, lobbyists, legislators, names on the ballot and addresses (server/profile.js)
   const [open, setOpen] = useState(false);
   const [at, setAt] = useState(-1);
   const [flow, setFlow] = useState(null); // {committeeId, name} → inline FlowGraph
@@ -6715,13 +6728,17 @@ function QuickFind({ onRace, onDonorsTab, onState, onLocal, onLocalDonor }) {
   const onInput = (v) => {
     setQ(v); setAt(-1);
     clearTimeout(timer.current);
-    if (v.trim().length < 2) { setOpen(false); setRes(null); return; }
+    if (v.trim().length < 2) { setOpen(false); setRes(null); setMore(null); return; }
     const s = ++seq.current;
     timer.current = setTimeout(async () => {
       try {
         const d = await fetch(`/api/find?q=${encodeURIComponent(v.trim())}`).then((r) => r.json());
         if (s === seq.current) { setRes(d); setOpen(true); }
       } catch { /* best-effort */ }
+      try {
+        const d = await fetch(`/api/search?q=${encodeURIComponent(v.trim())}&limit=4`).then((r) => (r.ok ? r.json() : null));
+        if (s === seq.current) setMore(d?.groups || null);
+      } catch { /* the first list still shows */ }
     }, 120);
   };
   const money = (t) => (t > 0 ? fmtUSDshort(t) : "");
@@ -6731,7 +6748,9 @@ function QuickFind({ onRace, onDonorsTab, onState, onLocal, onLocalDonor }) {
     more: c.state === "TN" && c.office !== "P" ? ["See the race", () => onRace?.(c)] : null,
   });
   const people = res?.candidates || [];
+  const typed = q.trim();
   const groups = [
+    ["One list", typed.length > 1 && onEverything ? [{ key: "everything", name: `Everything on file under “${typed}”`, what: ["gifts, payments, filings, elections, contracts, votes and lobbying"], open: () => onEverything(typed) }] : []],
     ["Candidates in Tennessee", [...people.filter((c) => c.state === "TN").map(candidate),
       ...(res?.state || []).filter((e) => e.kind !== "pac").map((e) => ({ key: `s${e.tnId}`, name: e.name, what: [/^(Senate|House)/.test(e.office || "") ? `State ${e.office}` : e.office, e.district && `district ${Number(e.district) || e.district}`, e.party, e.year], total: e.total, open: () => onState?.(e.name, e.kind) })),
       ...(res?.local || []).map((f) => ({ key: `l${f.filerId}`, name: f.name, what: [f.office, `${f.county} County`], total: f.total, open: () => onLocal?.(f.filerId) }))]],
@@ -6740,12 +6759,14 @@ function QuickFind({ onRace, onDonorsTab, onState, onLocal, onLocalDonor }) {
     ["Committees and PACs", [...(res?.state || []).filter((e) => e.kind === "pac").map((e) => ({ key: `s${e.tnId}`, name: e.name, what: ["state PAC", e.year], total: e.total, open: () => onState?.(e.name, e.kind) })),
       ...(res?.committees || []).map((c) => ({ key: c.cmteId, name: c.name, what: [c.type, partyName(c.party), c.state], total: c.total, open: () => setFlow({ committeeId: c.cmteId, name: c.name }) }))]],
     ["Federal candidates elsewhere", people.filter((c) => c.state !== "TN").map(candidate)],
+    ...(more || []).filter((g) => ["addr", "company", "payee", "lobbyist", "legislator", "result"].includes(g.kind)).map((g) => [{ addr: "Addresses", company: "Companies and organizations", payee: "Paid by campaigns", lobbyist: "Lobbyists", legislator: "Legislators", result: "On the ballot" }[g.kind],
+      g.items.map((it) => ({ key: it.id, name: it.name, what: [it.sub], total: g.kind === "result" ? 0 : it.total, open: () => onEverything?.(typed, it.id) }))]),
   ].filter(([, l]) => l.length);
   const flat = groups.flatMap(([, l]) => l);
   const pick = (fn) => { setOpen(false); setAt(-1); fn(); };
   const onKey = (e) => {
     if (e.key === "Escape") setOpen(false);
-    else if (e.key === "Enter") { if (open && flat.length) pick(flat[Math.max(0, at)].open); else if (q.trim().length > 1) pick(() => onDonorsTab?.(q.trim())); }
+    else if (e.key === "Enter") { if (open && flat.length) pick(flat[Math.max(0, at)].open); else if (q.trim().length > 1) pick(() => (onEverything ? onEverything(q.trim()) : onDonorsTab?.(q.trim()))); }
     else if ((e.key === "ArrowDown" || e.key === "ArrowUp") && flat.length) {
       e.preventDefault(); setOpen(true);
       const n = e.key === "ArrowDown" ? Math.min(flat.length - 1, at + 1) : Math.max(0, at - 1);
@@ -6757,8 +6778,8 @@ function QuickFind({ onRace, onDonorsTab, onState, onLocal, onLocalDonor }) {
       <div style={{ position: "relative", maxWidth: 720 }}>
         <input value={q} onChange={(e) => onInput(e.target.value)} onKeyDown={onKey} className="qf-in" type="search"
           onBlur={() => setTimeout(() => setOpen(false), 200)} onFocus={() => res && setOpen(true)}
-          placeholder="Find a candidate, committee or donor" role="combobox" aria-expanded={open} aria-controls="qf-list" autoComplete="off"
-          aria-label="Find any federal, state or local candidate, committee or donor" />
+          placeholder="Search a name, a company or an address" role="combobox" aria-expanded={open} aria-controls="qf-list" autoComplete="off"
+          aria-label="Search any name, company or street address on file" />
         {open && (
           <div className="qf-list" id="qf-list" role="listbox" ref={list}>
             {!flat.length && <div className="sub" style={{ padding: "10px 12px" }}>Nothing in the app matches. <button className="tx-linkbtn" onMouseDown={() => pick(() => onDonorsTab?.(q.trim()))}>Look for this donor at the FEC ▸</button></div>}
@@ -6769,7 +6790,7 @@ function QuickFind({ onRace, onDonorsTab, onState, onLocal, onLocalDonor }) {
                   <div key={it.key} role="option" aria-selected={i === at} className="qf-row" onMouseEnter={() => setAt(i)} onMouseDown={(e) => { if (e.button === 0) pick(it.open); }}>
                     <span className="qf-name"><b>{it.name}</b><small>{it.what.filter(Boolean).join(" · ")}</small></span>
                     {it.more && <button className="fec-btn ghost sm" onMouseDown={(e) => { e.stopPropagation(); pick(it.more[1]); }}>{it.more[0]}</button>}
-                    <span className="qf-amt" title="Itemized gifts on file">{money(it.total)}</span>
+                    <span className="qf-amt" title="Gifts listed by name, over all years on file">{money(it.total)}</span>
                   </div>); })}
               </Fragment>
             ))}
@@ -7845,20 +7866,26 @@ function DossierButton({ endpoint, payload, sm }) {
 // ---------- main app ----------
 export default function App() {
   const [first] = useState(() => readRoute()); // the address the app was opened with
-  const [cycle, setCycle] = useState(Number(first.cycle) || 2026);
   const [office, setOffice] = useState(["H", "S", "P"].includes(first.office) ? first.office : "H");
   const [state, setState] = useState(/^[A-Z]{2}$/.test(first.state || "") ? first.state : "TN");
+  // The app's one period (src/period.jsx). Federal pages show one cycle at a time, and only cycles in which
+  // the office is on the ballot (President every four years, a state's Senate seats two years in six): they
+  // show the app's period when it is such a cycle, otherwise the nearest earlier one, and say which.
+  const [appCycle] = useCycle();
+  const wantCycle = Number(appCycle) || CYCLES[0];
+  const cycle = (() => { const ok = cyclesForOffice(office, state); return !ok.length || ok.includes(wantCycle) ? wantCycle : ok.find((y) => y <= wantCycle) ?? ok[0]; })();
+  const setCycle = (y) => setAppCycle(String(y));
   const [district, setDistrict] = useState(first.district === "all" ? "" : /^\d{2}$/.test(first.district || "") ? first.district : "01");
   const [party, setParty] = useState(first.party || "");
   const [hidePaper, setHidePaper] = useState(true);
-  const viewOf = (r) => ({ races: "money", candidates: "field", donors: "donors", tennessee: "tn" }[r.view] || "money");
+  const viewOf = (r) => ({ races: "money", candidates: "field", donors: "donors", tennessee: "tn", search: "search" }[r.view] || "money");
   const [view, setViewRaw] = useState(viewOf(first));
   // Donors and Tennessee stay mounted once opened, so switching tabs no longer throws away a
   // search in progress (and no longer re-fetches everything when you come back).
   const [visited, setVisited] = useState({});
   const show = (v) => { setViewRaw(v); setVisited((p) => (p[v] ? p : { ...p, [v]: true })); };
   // opening a page by its tab. The federal pages write their own address, with the race in it (below).
-  const setView = (v) => { show(v); if (v === "donors" || v === "tn") visit(v === "tn" ? "tennessee" : v); };
+  const setView = (v) => { show(v); if (v === "donors" || v === "tn" || v === "search") visit(v === "tn" ? "tennessee" : v); };
   const [theme, setTheme] = useState(() => { try { return localStorage.getItem("fec-theme") || ""; } catch { return ""; } });
   useEffect(() => {
     if (theme) document.documentElement.dataset.theme = theme; else delete document.documentElement.dataset.theme;
@@ -7867,6 +7894,8 @@ export default function App() {
   const isLight = theme ? theme === "light" : (typeof matchMedia !== "undefined" && matchMedia("(prefers-color-scheme: light)").matches);
   const [tnSeed, setTnSeed] = useState(null); // Donors-tab drill-through: {name, t} → TN entity search
   const [donorSeed, setDonorSeed] = useState(null); // ledger drill-through: {name, t} → Donors-tab search
+  const [searchSeed, setSearchSeed] = useState(null); // the one search: {q, only, t} → everything on file under a name, company or address
+  const openSearch = (q, only = "") => { setSearchSeed({ q, only, t: Date.now() }); show("search"); go({ view: "search", q }); window.scrollTo({ top: 0 }); };
   const jumpToDonor = (nm) => { setDonorSeed({ name: nm, t: Date.now() }); show("donors"); window.scrollTo({ top: 0 }); };
   const openTn = (seed) => { setTnSeed({ ...seed, t: Date.now() }); show("tn"); };
   // the address changed under the page: Back, Forward, a bookmark, or the first load
@@ -7877,8 +7906,9 @@ export default function App() {
       show(v);
       if (v === "tn") setTnSeed({ route: r, shown, name: r.sub === "registry" && !shown ? r.name : undefined, t: Date.now() });
       else if (v === "donors") { if (!shown) setDonorSeed({ name: r.name || "", by: r.by, t: Date.now() }); }
+      else if (v === "search") { if (!shown) setSearchSeed({ q: r.q || "", only: "", t: Date.now() }); }
       else if (r.view) {
-        if (r.cycle) setCycle(Number(r.cycle)); if (r.office) setOffice(r.office); if (r.state) setState(r.state); setParty(r.party || "");
+        if (r.cycle) setAppCycle(String(r.cycle)); if (r.office) setOffice(r.office); if (r.state) setState(r.state); setParty(r.party || "");
         if (r.district) setDistrict(r.district === "all" ? "" : r.district);
       }
     };
@@ -7997,15 +8027,6 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state, cycle]);
 
-  // keep the cycle valid for the chosen office (and state, for Senate) — e.g. President only
-  // elects every 4 years, and a given state only elects a senator in its two class-years; snap
-  // to the most recent valid "last known" cycle when the current one doesn't apply.
-  useEffect(() => {
-    const valid = cyclesForOffice(office, state);
-    if (!valid.length || valid.includes(cycle)) return;
-    setCycle(valid.find((y) => y <= cycle) ?? valid[0]);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [office, state]);
 
   const asked = useRef(0); // only the latest request may fill the page
   const searchField = useCallback(async (pageNum = 1) => {
@@ -8246,8 +8267,10 @@ export default function App() {
             <button role="tab" aria-selected={view === "field"} onClick={() => setView("field")}><span className="wide">Federal </span><span>candidates</span></button>
             <button role="tab" aria-selected={view === "donors"} onClick={() => setView("donors")}>Donors</button>
             <button role="tab" aria-selected={view === "tn"} onClick={() => setView("tn")}>Tennessee</button>
+            <button role="tab" aria-selected={view === "search"} onClick={() => setView("search")}>Search</button>
           </nav>
           <div className="app-tools">
+            <CyclePicker />
             <span className="status-pill" title={health?.status === "ok"
               ? `FEC proxy online · ${health.keyConfigured ? "custom key" : "DEMO_KEY — set FEC_API_KEY"} — details in Admin`
               : "FEC proxy unreachable — details in Admin"}>
@@ -8282,14 +8305,13 @@ export default function App() {
           onState={(name, kind) => openTn(kind === "pac" ? { name } : { candidate: name })}
           onLocal={(filerId) => openTn({ filerId })}
           onLocalDonor={(name) => openTn({ localDonor: name })}
+          onEverything={openSearch}
         />
 
-        <section className="fec-controls" aria-label="Search filters" style={{ display: view === "tn" || view === "donors" ? "none" : undefined }}>
+        <section className="fec-controls" aria-label="Search filters" style={{ display: view === "tn" || view === "donors" || view === "search" ? "none" : undefined }}>
           <div className="fec-field">
-            <label htmlFor="f-cycle">Cycle</label>
-            <select id="f-cycle" value={cycle} onChange={(e) => setCycle(Number(e.target.value))}>
-              {cyclesForOffice(office, state).map((y) => <option key={y} value={y}>{y}</option>)}
-            </select>
+            <label>Period</label>
+            <span style={{ padding: "7px 0", display: "inline-block" }}><Period cycle={String(cycle)} note={!appCycle ? "federal races are shown one cycle at a time" : cycle !== wantCycle ? `${office === "P" ? "President" : "this Senate seat"} is not on the ballot in ${wantCycle}` : ""} /></span>
           </div>
           <div className="fec-field">
             <label htmlFor="f-office">Office</label>
@@ -8331,7 +8353,7 @@ export default function App() {
           </div>
         </section>
 
-        {view !== "tn" && view !== "donors" && office === "H" && (
+        {view !== "tn" && view !== "donors" && view !== "search" && office === "H" && (
           <DistrictMap
             state={state} district={district} cycle={cycle} office={office}
             onSelect={(cd) => setDistrict(cd.padStart(2, "0"))}
@@ -8356,13 +8378,18 @@ export default function App() {
           </div>
         )}
 
+        {visited.search && (
+          <div style={{ display: view === "search" ? undefined : "none" }}>
+            <Profile seed={searchSeed} onOpenDonor={jumpToDonor} />
+          </div>
+        )}
         {visited.donors && (
           <div style={{ display: view === "donors" ? undefined : "none" }}>
             <DonorsPanel seed={donorSeed} onDrillTn={(name) => openTn({ name })} onStateMoney={(to) => openTn({ stateMoney: to })} />
           </div>
         )}
 
-        {view !== "tn" && view !== "donors" && error && <div className="fec-error" role="alert">{error} <button className="fec-btn ghost sm" onClick={() => (view === "money" ? searchMoney() : searchField(1))} disabled={loading}>Try again</button></div>}
+        {view !== "tn" && view !== "donors" && view !== "search" && error && <div className="fec-error" role="alert">{error} <button className="fec-btn ghost sm" onClick={() => (view === "money" ? searchMoney() : searchField(1))} disabled={loading}>Try again</button></div>}
 
 
         {/* ---------- MONEY RACE ---------- */}

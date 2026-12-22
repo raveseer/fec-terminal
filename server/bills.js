@@ -332,5 +332,19 @@ export function registerBills(app, { db, names, paid, lobbyIndex = async () => (
     const okey = orgName ? orgKey(orgName) : "", m = members(), l = ix.prepare("SELECT rid, amount, okey FROM gift WHERE dk = ?").all(dk).filter((g) => m.owner.has(g.rid));
     return l.length ? { gifts: l.length, total: round(l.reduce((a, g) => a + g.amount, 0)), members: new Set(l.map((g) => m.owner.get(g.rid))).size, ...(orgName ? { org: l.find((g) => g.okey)?.okey || okey } : { dk }) } : null;
   }
-  return { sync, store, status, members, sweep, giftsToMembers, memberOf: (rid) => (db.prepare("SELECT 1 FROM ls_person LIMIT 1").get() ? members().owner.get(String(rid)) || null : null) };
+  // one member's votes on the deciding floor vote of each bill, newest first: { n, rows } (for the profile page)
+  const VOTE = { 1: "yes", 2: "no", 3: "present, not voting", 4: "absent" };
+  function votesOf(person, { limit = 300, cycle = "" } = {}) {
+    if (!db.prepare("SELECT 1 FROM ls_roll LIMIT 1").get()) return null;
+    const d = deciding(), bill = db.prepare("SELECT number, title FROM ls_bill WHERE bill_id = ?"), rows = [];
+    let n = 0;
+    for (let i = d.list.length - 1; i >= 0; i--) {
+      const r = d.list[i], v = voteOf(r.votes, person), y = Number(String(r.date).slice(0, 4));
+      if (!v || (cycle && String(y + (y % 2)) !== String(cycle))) continue;
+      n++;
+      if (rows.length < limit) { const b = bill.get(r.bill) || {}; rows.push({ date: r.date, bill: r.bill, roll: r.id, number: b.number || "", title: b.title || "", chamber: r.chamber, vote: VOTE[v] || "not recorded", passed: !!r.passed, yeas: r.yea, nays: r.nay }); }
+    }
+    return { n, rows };
+  }
+  return { sync, store, status, members, sweep, giftsToMembers, votesOf, memberOf: (rid) => (db.prepare("SELECT 1 FROM ls_person LIMIT 1").get() ? members().owner.get(String(rid)) || null : null) };
 }

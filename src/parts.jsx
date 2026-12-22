@@ -29,8 +29,8 @@ export function Follow({ accounts }) { // [{ tnId | candId, name, ... }]
   const flip = async () => { setBusy(true); try { for (const a of accounts) { const url = a.tnId ? "/api/tn/watch" : "/api/candidates/watch"; if (on) await fetch(`${url}?id=${encodeURIComponent(a.tnId || a.candId)}`, { method: "DELETE" }); else await post(url, a); } setOn(!on); } finally { setBusy(false); } };
   return <button className="fec-btn ghost sm" disabled={busy} aria-pressed={on} onClick={flip} title={on ? "Stop hearing about new filings" : "Hear about each new filing under the bell"}>{on ? "★ Following" : "☆ Follow"}</button>;
 }
-export const years = (c) => `${Number(c) - 1}–${c}`;
-export const Cycle = ({ value, onChange, list, all = "Every year on file" }) => <select style={inputStyle} value={value} onChange={(e) => onChange(e.target.value)} aria-label="Election cycle">{all && <option value="">{all}</option>}{(list || []).map((c) => <option key={c} value={c}>{years(c)}</option>)}</select>;
+// the app's one period (src/period.jsx): pages show which years their figures cover, and the top bar changes it
+export { years, Cycle, Period, useCycle } from "./period.jsx";
 export const Panel = ({ title, sub, onClose, children, refTo }) => (
   <div className="tx-panel" style={{ borderTop: "3px solid var(--brass)", scrollMarginTop: 80 }} ref={refTo}>
     <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "baseline", flexWrap: "wrap" }}><h3 style={{ margin: 0 }}>{title} {sub && <span className="sub" style={{ fontFamily: "var(--font-ui)", fontWeight: 400 }}>· {sub}</span>}</h3><button className="fec-btn ghost sm" onClick={onClose}>Close</button></div>

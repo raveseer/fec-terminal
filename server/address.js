@@ -23,6 +23,15 @@ export function streetKey(street, zip) {
   if (!/^\d+[A-Z]? \S/.test(s)) return null; // no house number: too vague to group on
   return { key: `${s}|${z}`, unit, line: s };
 }
+// A typed address in the words the index files addresses under, without the suite: "500 Church Street, Suite 200,
+// Nashville" → "500 CHURCH ST NASHVILLE". Used to search addresses (server/profile.js).
+export function streetQuery(text) {
+  const s = String(text || "").toUpperCase().replace(/[.,']/g, " ").replace(/#/g, " # ").replace(/\b(STE|SUITE|APT|UNIT)(\d)/g, "$1 $2").replace(/\s+/g, " ").trim();
+  const box = s.match(/\b(?:P ?O ?|POST OFFICE )BOX ?([A-Z0-9-]+)(.*)$/);
+  if (box) return `PO BOX ${box[1]}${box[2]}`.replace(/\s+/g, " ").trim();
+  return s.split(" ").map((w) => ABBR[w] || w).join(" ").replace(UNIT, " ").replace(/\s+/g, " ").trim();
+}
+export const looksLikeAddress = (text) => /^\s*(\d+[A-Za-z]?\s+[A-Za-z0-9]|P\.?\s?O\.?\s?BOX\s*\w)/i.test(String(text || ""));
 // a line of a state report: "NAME | 500 Church St | Suite 200 | NASHVILLE, TN 37219 | job | employer"
 export function addressOf(contributor) {
   const segs = String(contributor || "").split("|").map((x) => x.trim()), li = segs.findIndex((x) => /,\s*[A-Z]{2}\s+\d{5}/.test(x));
