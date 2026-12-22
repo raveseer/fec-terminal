@@ -6,9 +6,17 @@
 // automated tools to stay off it (robots.txt), so it is not read in bulk. A full load is one request per
 // session, and each week's check is one, plus one for each session whose file changed.
 //
+// The tracker (further down) follows single bills: sponsors, committee, each step and each vote, with who
+// funds the sponsors and which of those funders employ lobbyists. While a session sits the list of bills is
+// looked at once a day, so a bill filed on Tuesday is here on Wednesday, and a followed bill's new steps
+// are noted as moves (under the bell, and in the weekly brief).
+//
 // Gifts are those to the members' own state accounts, from the name index. What is shown is who gave,
 // when, and how the member voted. With every bill included most gifts are near some vote, so nearness
 // alone means little; the pages say so and nothing is scored.
+import fs from "node:fs";
+import path from "node:path";
+import crypto from "node:crypto";
 import { entries, read } from "./xlsx.js";
 import { parseDonorName } from "./identity.js";
 import { orgKey, tidy } from "./paid.js";
@@ -17,7 +25,16 @@ import { createLegiScan, LIMIT } from "./legiscan.js";
 const DAY = 86_400_000;
 const dayOf = (iso) => Math.floor(Date.parse(iso) / DAY), isoOf = (d) => new Date(d * DAY).toISOString().slice(0, 10);
 const YEA = 1, NAY = 2;
-const LOADER = "2"; // raise it when store() changes, and the files on disk are read again
+const LOADER = "3"; // raise it when store() changes, and the files on disk are read again
+const HOUR = 3_600_000;
+// LegiScan's status numbers, in plain words
+export const STATUS = { 1: "Introduced", 2: "Passed its first chamber", 3: "Passed both chambers", 4: "Became law", 5: "Vetoed", 6: "Failed" };
+const house = (c) => (c === "S" ? "Senate" : c === "H" ? "House" : "");
+// where a bill sits: the committee it is in now, else the last one it was sent to
+export const committeeOf = (b) => { const c = b.committee && !Array.isArray(b.committee) ? b.committee : null, r = (b.referrals || [])[(b.referrals || []).length - 1]; return c?.name ? `${house(c.chamber)} ${c.name}`.trim() : r?.name ? `${house(r.chamber)} ${r.name}`.trim() : ""; };
+// a bill's steps and referrals, kept small: { h: [[date, chamber, action, major]], r: [[date, chamber, committee]] }
+export const stepsOf = (b) => ({ h: (b.history || []).filter((x) => x.action).map((x) => [x.date || "", x.chamber || "", String(x.action), Number(x.importance) ? 1 : 0]), r: (b.referrals || []).map((x) => [x.date || "", x.chamber || "", x.name || ""]) });
+const billNo = (s) => String(s || "").toUpperCase().replace(/[^A-Z0-9]/g, "").replace(/^([A-Z]+)0*(\d+)$/, "$1$2");
 
 // votes of one roll call as sorted numbers, member id × 8 + vote (1 yea, 2 nay, 3 not voting, 4 absent)
 export const packVotes = (votes) => { const a = Int32Array.from((votes || []).map((v) => Number(v.people_id) * 8 + (Number(v.vote_id) || 3))).sort(); return new Uint8Array(a.buffer); };
@@ -60,7 +77,7 @@ export function matchMembers(people, accounts) {
   return out;
 }
 
-export function registerBills(app, { db, names, paid, lobbyIndex = async () => ({ employers: new Map() }), settingGet, settingSet, dir, fetcher, now = Date.now, gap, key = () => (process.env.LEGISCAN_API_KEY || "").trim(), background = true }) {
+export function registerBills(app, { db, names, paid, lobbyIndex = async () => ({ employers: new Map() }), settingGet, settingSet, dir, fetcher, now = Date.now, gap, key = () => (process.env.LEGISCAN_API_KEY || "").trim(), background = true, alertAdd = null }) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS ls_session (session_id INTEGER PRIMARY KEY, name TEXT, year_start INTEGER, year_end INTEGER, special INTEGER, hash TEXT, dataset_date TEXT, loaded_at INTEGER, bills INTEGER, rolls INTEGER);
     CREATE TABLE IF NOT EXISTS ls_person (people_id INTEGER PRIMARY KEY, name TEXT, first TEXT, middle TEXT, last TEXT, nickname TEXT, party TEXT, role TEXT, district TEXT);
@@ -70,6 +87,13 @@ export function registerBills(app, { db, names, paid, lobbyIndex = async () => (
     CREATE INDEX IF NOT EXISTS idx_ls_roll_bill ON ls_roll(bill_id);
     CREATE INDEX IF NOT EXISTS idx_ls_roll_floor ON ls_roll(session_id, floor);`);
   try { db.exec("ALTER TABLE ls_person ADD COLUMN year INTEGER"); } catch { /* already there */ }
+  for (const c of ["committee TEXT", "last_action TEXT", "last_action_date TEXT", "hash TEXT", "history TEXT"]) try { db.exec(`ALTER TABLE ls_bill ADD COLUMN ${c}`); } catch { /* already there */ }
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS ls_sponsor (bill_id INTEGER NOT NULL, people_id INTEGER NOT NULL, kind INTEGER, ord INTEGER, PRIMARY KEY (bill_id, people_id));
+    CREATE INDEX IF NOT EXISTS idx_ls_sponsor_person ON ls_sponsor(people_id);
+    CREATE TABLE IF NOT EXISTS ls_follow (bill_id INTEGER PRIMARY KEY, added_at INTEGER NOT NULL, seen_at INTEGER);
+    CREATE TABLE IF NOT EXISTS ls_move (id INTEGER PRIMARY KEY, bill_id INTEGER NOT NULL, date TEXT, chamber TEXT, action TEXT NOT NULL, found_at INTEGER NOT NULL, fresh INTEGER NOT NULL DEFAULT 1, UNIQUE (bill_id, date, action));
+    CREATE INDEX IF NOT EXISTS idx_ls_move_found ON ls_move(found_at);`);
   if (settingGet("lsLoader") !== LOADER) { db.exec("UPDATE ls_session SET hash = ''"); settingSet("lsLoader", LOADER); }
   const fail = (res, code, message) => res.status(code).json({ error: { message } });
   const qstr = (v) => (typeof v === "string" ? v : "");
@@ -83,8 +107,29 @@ export function registerBills(app, { db, names, paid, lobbyIndex = async () => (
   // ---- loading ----
   const insert = {};
   const put = (name, sql) => (insert[name] ||= db.prepare(sql));
+  // one bill as LegiScan gives it (in a weekly file, or from getBill), with its sponsors; steps are kept for the
+  // two newest sessions and for any followed bill, and read from the kept file for the rest
+  function putBill(b, sessionId, keepSteps) {
+    const steps = stepsOf(b), last = steps.h[steps.h.length - 1];
+    put("bill", "INSERT OR REPLACE INTO ls_bill (bill_id, session_id, number, title, descr, status, status_date, url, state_link, subjects, same_as, committee, last_action, last_action_date, hash, history) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .run(b.bill_id, sessionId, b.bill_number, b.title || "", b.description || "", Number(b.status) || 0, b.status_date || "", b.url || "", b.state_link || "",
+        JSON.stringify((b.subjects || []).map((s) => s.subject_name)), JSON.stringify((b.sasts || []).filter((s) => [1, 5].includes(Number(s.type_id))).map((s) => s.sast_bill_number)),
+        committeeOf(b), last?.[2] || "", last?.[0] || "", b.change_hash || "", keepSteps ? JSON.stringify(steps) : null);
+    put("unsponsor", "DELETE FROM ls_sponsor WHERE bill_id = ?").run(b.bill_id);
+    (b.sponsors || []).forEach((s, i) => { if (s.people_id) put("sponsor", "INSERT OR REPLACE INTO ls_sponsor VALUES (?, ?, ?, ?)").run(b.bill_id, s.people_id, Number(s.sponsor_type_id) || 0, Number(s.sponsor_order) || i + 1); });
+    return steps;
+  }
+  // a followed bill's steps not seen before are its moves; the ones there when it was first followed are not news
+  function noteMoves(id, number, steps, baseline = false) {
+    const ins = put("move", "INSERT OR IGNORE INTO ls_move (bill_id, date, chamber, action, found_at, fresh) VALUES (?, ?, ?, ?, ?, ?)"), news = [];
+    for (const [date, chamber, action] of steps?.h || []) if (Number(ins.run(id, date, chamber, action, now(), baseline ? 0 : 1).changes) && !baseline) news.push({ date, chamber, action });
+    if (news.length && alertAdd) alertAdd(news.slice(-6).map((m) => ({ kind: "bill", subject: number, detail: `${m.action}${m.date ? ` (${m.date})` : ""}`, ref: `bill:${id}:${m.date}:${crypto.createHash("sha1").update(m.action).digest("hex").slice(0, 10)}` })));
+    return news;
+  }
+  const followedIds = () => new Set(db.prepare("SELECT bill_id id FROM ls_follow").all().map((r) => r.id));
+  const recent = (session) => Number(session.year_end) >= new Date(now()).getFullYear() - 1;
   async function store(session, zip) {
-    const files = [...entries(zip)].filter(([n]) => /\.json$/i.test(n)), seen = new Set(), voted = new Set();
+    const files = [...entries(zip)].filter(([n]) => /\.json$/i.test(n)), seen = new Set(), voted = new Set(), followed = followedIds(), keep = recent(session);
     let bills = 0, rolls = 0;
     load.total = files.length; load.done = 0;
     for (let i = 0; i < files.length; i += 250) {
@@ -92,9 +137,8 @@ export function registerBills(app, { db, names, paid, lobbyIndex = async () => (
         for (const [, e] of files.slice(i, i + 250)) {
           const d = JSON.parse(read(zip, e));
           if (d.bill) {
-            const b = d.bill;
-            put("bill", "INSERT OR REPLACE INTO ls_bill VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(b.bill_id, session.session_id, b.bill_number, b.title || "", b.description || "", Number(b.status) || 0, b.status_date || "", b.url || "", b.state_link || "",
-              JSON.stringify((b.subjects || []).map((s) => s.subject_name)), JSON.stringify((b.sasts || []).filter((s) => [1, 5].includes(Number(s.type_id))).map((s) => s.sast_bill_number)));
+            const b = d.bill, mine = followed.has(Number(b.bill_id)), steps = putBill(b, session.session_id, keep || mine);
+            if (mine) noteMoves(b.bill_id, b.bill_number, steps);
             seen.add(Number(b.bill_id)); bills++;
           } else if (d.roll_call) {
             const r = d.roll_call, year = Number(String(r.date || "").slice(0, 4));
@@ -115,7 +159,8 @@ export function registerBills(app, { db, names, paid, lobbyIndex = async () => (
     if (!bills) throw new Error(`the ${session.session_name} file held no bills`);
     tx(() => { // bills and votes no longer in the session's file
       for (const r of db.prepare("SELECT roll_id id FROM ls_roll WHERE session_id = ?").all(session.session_id)) if (!voted.has(r.id)) db.prepare("DELETE FROM ls_roll WHERE roll_id = ?").run(r.id);
-      for (const r of db.prepare("SELECT bill_id id FROM ls_bill WHERE session_id = ?").all(session.session_id)) if (!seen.has(r.id)) { db.prepare("DELETE FROM ls_roll WHERE bill_id = ?").run(r.id); db.prepare("DELETE FROM ls_bill WHERE bill_id = ?").run(r.id); }
+      // a bill the daily list brought that no weekly file has held yet (hash 'list') is newer than this file: it stays
+      for (const r of db.prepare("SELECT bill_id id FROM ls_bill WHERE session_id = ? AND COALESCE(hash, '') != 'list'").all(session.session_id)) if (!seen.has(r.id)) { db.prepare("DELETE FROM ls_roll WHERE bill_id = ?").run(r.id); db.prepare("DELETE FROM ls_sponsor WHERE bill_id = ?").run(r.id); db.prepare("DELETE FROM ls_bill WHERE bill_id = ?").run(r.id); }
       db.prepare("INSERT OR REPLACE INTO ls_session VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(session.session_id, session.session_name || "", session.year_start, session.year_end, Number(session.special) || 0, session.dataset_hash, session.dataset_date || "", now(), bills, rolls);
     });
     version++;
@@ -346,5 +391,183 @@ export function registerBills(app, { db, names, paid, lobbyIndex = async () => (
     }
     return { n, rows };
   }
-  return { sync, store, status, members, sweep, giftsToMembers, votesOf, memberOf: (rid) => (db.prepare("SELECT 1 FROM ls_person LIMIT 1").get() ? members().owner.get(String(rid)) || null : null) };
+  // =====================================================================================
+  //  The tracker: single bills, followed
+  // =====================================================================================
+  const stepsStored = (b) => { try { return b.history ? JSON.parse(b.history) : null; } catch { return null; } };
+  // a bill of an older session: its steps are read from the session's kept file, which asks LegiScan nothing
+  async function fromFile(b) {
+    const n = (await fs.promises.readdir(dir).catch(() => [])).find((x) => x.startsWith(`${b.session_id}-`) && x.endsWith(".zip"));
+    if (!n) return null;
+    const zip = await fs.promises.readFile(path.join(dir, n)), want = `/bill/${b.number}.json`;
+    for (const [name, e] of entries(zip)) if (name.endsWith(want)) { try { return JSON.parse(read(zip, e)).bill || null; } catch { return null; } }
+    return null;
+  }
+  const stepsFor = async (b) => stepsStored(b) || (await fromFile(b).then((full) => (full ? stepsOf(full) : null)).catch(() => null)) || { h: [], r: [] };
+  const live = () => { const y = new Date(now()).getFullYear(); return db.prepare("SELECT session_id id, name, year_start, year_end FROM ls_session WHERE year_start <= ? AND year_end >= ? ORDER BY special, year_start DESC, session_id DESC").all(y + 1, y)[0] || null; };
+
+  // Once a day while a session sits: the list of its bills (one request), which brings bills filed since the
+  // weekly file and each bill's latest step; then, only for followed bills that changed, the bill itself and
+  // any new vote on it. { added, moved, asked } or null when it is not time.
+  const daily = { running: false, at: Number(settingGet("billDailyAt")) || null, added: 0, moved: 0, error: null };
+  async function check({ force = false } = {}) {
+    const s = live();
+    if (!key() || !s || load.running || daily.running || settingGet("billDaily") === "off") return null;
+    if (!force && now() - (Number(settingGet("billDailyAt")) || 0) < 20 * HOUR) return null;
+    if (now() < (scan.fault()?.until || 0)) return null;
+    daily.running = true; daily.error = null;
+    try {
+      const list = await scan.masterList(s.id);
+      if (!list) return null;
+      const have = new Map(db.prepare("SELECT bill_id id, hash, last_action a, last_action_date d, status FROM ls_bill WHERE session_id = ?").all(s.id).map((r) => [r.id, r])), followed = followedIds(), changed = [];
+      let added = 0;
+      tx(() => {
+        for (const b of list) {
+          const id = Number(b.bill_id), was = have.get(id);
+          if (!was) { put("fresh", "INSERT OR IGNORE INTO ls_bill (bill_id, session_id, number, title, descr, status, status_date, url, state_link, subjects, same_as, committee, last_action, last_action_date, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '[]', '[]', '', ?, ?, 'list')").run(id, s.id, b.number, b.title || "", b.description || "", Number(b.status) || 0, b.status_date || "", b.url || "", b.last_action || "", b.last_action_date || ""); added++; }
+          else if ((b.last_action || "") !== (was.a || "") || (b.last_action_date || "") !== (was.d || "") || (Number(b.status) || 0) !== was.status) put("step", "UPDATE ls_bill SET status = ?, status_date = ?, last_action = ?, last_action_date = ? WHERE bill_id = ?").run(Number(b.status) || 0, b.status_date || "", b.last_action || "", b.last_action_date || "", id);
+          if (followed.has(id) && String(b.change_hash || "") !== String(was?.hash || "")) changed.push(id);
+        }
+      });
+      let moved = 0, asked = 0;
+      for (const id of changed.slice(0, 12)) {
+        const full = await scan.bill(id);
+        if (!full) continue;
+        asked++;
+        const news = tx(() => noteMoves(id, full.bill_number, putBill(full, s.id, true)));
+        moved += news.length;
+        for (const v of (full.votes || []).slice(-6)) { // a vote taken since the weekly file
+          if (db.prepare("SELECT 1 FROM ls_roll WHERE roll_id = ?").get(Number(v.roll_call_id))) continue;
+          const r = await scan.rollCall(v.roll_call_id);
+          if (r) { asked++; put("roll", "INSERT OR REPLACE INTO ls_roll VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").run(r.roll_call_id, r.bill_id, s.id, r.date || "", r.chamber || "", r.desc || "", Number(r.yea) || 0, Number(r.nay) || 0, Number(r.nv) || 0, Number(r.absent) || 0, Number(r.passed) || 0, isFloor(r) ? 1 : 0, packVotes(r.votes)); }
+        }
+      }
+      if (added || moved) version++;
+      settingSet("billDailyAt", String(now()));
+      Object.assign(daily, { at: now(), added, moved });
+      if (added || moved || asked) console.log(`[bills] daily list for ${s.name}: ${added} new bill${added === 1 ? "" : "s"}, ${moved} move${moved === 1 ? "" : "s"} on followed bills, ${asked + 1} LegiScan request${asked ? "s" : ""}`);
+      return { added, moved, asked };
+    } catch (e) { daily.error = e.message; if (!e.stop) console.warn("[bills] daily list:", e.message); return null; }
+    finally { daily.running = false; }
+  }
+  if (background) { setTimeout(() => check().catch(() => {}), 150_000).unref(); setInterval(() => check().catch(() => {}), HOUR).unref(); }
+
+  const sponsorsOf = (ids) => {
+    const out = new Map();
+    if (!ids.length) return out;
+    for (const r of db.prepare(`SELECT s.bill_id b, s.people_id id, s.kind, s.ord, p.name, p.party, p.district, p.role FROM ls_sponsor s LEFT JOIN ls_person p ON p.people_id = s.people_id WHERE s.bill_id IN (${ids.map(() => "?").join(",")}) ORDER BY s.kind, s.ord`).all(...ids))
+      (out.get(r.b) || out.set(r.b, []).get(r.b)).push({ id: r.id, name: r.name || `Member ${r.id}`, party: r.party || "", district: r.district || "", role: r.role || "", kind: r.kind === 1 ? "primary" : "co" });
+    return out;
+  };
+  const sessionsList = () => db.prepare("SELECT session_id id, name, year_start, year_end, special, dataset_date date, bills FROM ls_session ORDER BY year_start DESC, special, session_id DESC").all();
+  const rowOf = (b, sp) => ({ id: b.id, number: b.number, title: b.descr || b.title, status: b.status, statusText: STATUS[b.status] || "", statusDate: b.status_date || "", committee: b.committee || "", lastAction: b.last_action || "", lastActionDate: b.last_action_date || "", followed: !!b.followed, votes: b.rolls || 0,
+    sponsors: (sp || []).filter((x) => x.kind === "primary").map((x) => ({ id: x.id, name: x.name, party: x.party })), cosponsors: (sp || []).filter((x) => x.kind !== "primary").length, listed: b.hash === "list" });
+  const BILLS = `SELECT b.bill_id id, b.session_id, b.number, b.title, b.descr, b.status, b.status_date, b.committee, b.last_action, b.last_action_date, b.hash, (SELECT COUNT(*) FROM ls_roll r WHERE r.bill_id = b.bill_id) rolls, f.bill_id IS NOT NULL followed
+    FROM ls_bill b LEFT JOIN ls_follow f ON f.bill_id = b.bill_id`;
+
+  function trackerStatus() {
+    const s = live();
+    return { key: !!key(), live: s ? { id: s.id, name: s.name } : null, daily: { on: settingGet("billDaily") !== "off", at: Number(settingGet("billDailyAt")) || null, running: daily.running, added: daily.added, moved: daily.moved, error: daily.error || scan.fault()?.why || null },
+      weekly: { checkedAt: scan.listed()?.at || null, next: scan.next(), loading: load.running ? load.session : null }, used: scan.used(), cap: scan.cap, following: db.prepare("SELECT COUNT(*) n FROM ls_follow").get().n };
+  }
+  // the session's bills, newest step first: found by number, words, sponsor or committee
+  app.get("/api/tn/bills", (req, res) => {
+    const sessions = sessionsList();
+    if (!sessions.length) return res.json({ sessions, rows: [], total: 0, status: trackerStatus() });
+    const session = sessions.find((x) => x.id === Number(req.query.session))?.id || (live() || sessions[0]).id;
+    const words = qstr(req.query.q).toUpperCase().split(/\s+/).filter(Boolean), sponsor = Number(req.query.sponsor) || 0, committee = qstr(req.query.committee), only = req.query.followed === "1";
+    const where = ["b.session_id = ?"], args = [session];
+    if (sponsor) { where.push("EXISTS (SELECT 1 FROM ls_sponsor s WHERE s.bill_id = b.bill_id AND s.people_id = ?)"); args.push(sponsor); }
+    if (committee) { where.push("b.committee = ?"); args.push(committee); }
+    if (only) where.push("f.bill_id IS NOT NULL");
+    let rows = db.prepare(`${BILLS} WHERE ${where.join(" AND ")}`).all(...args);
+    const asNumber = /^[A-Za-z]{2,4}\s*0*\d+$/.test(qstr(req.query.q).trim()) ? billNo(req.query.q) : ""; // "hb 114" is one bill, not every bill with 114 in it
+    if (asNumber) rows = rows.filter((r) => billNo(r.number) === asNumber);
+    else if (words.length) rows = rows.filter((r) => words.every((w) => billNo(r.number) === billNo(w) || `${r.number} ${r.title} ${r.descr} ${r.committee || ""}`.toUpperCase().includes(w)));
+    const by = req.query.sort === "number" ? (a, b) => a.number.localeCompare(b.number, "en", { numeric: true }) : (a, b) => (b.last_action_date || b.status_date || "").localeCompare(a.last_action_date || a.status_date || "") || a.number.localeCompare(b.number, "en", { numeric: true });
+    rows.sort(by);
+    const off = Math.max(0, Number(req.query.offset) || 0), page = rows.slice(off, off + 50), sp = sponsorsOf(page.map((r) => r.id));
+    const committees = db.prepare("SELECT committee name, COUNT(*) n FROM ls_bill WHERE session_id = ? AND COALESCE(committee, '') != '' GROUP BY committee ORDER BY committee").all(session);
+    return res.json({ sessions, session, total: rows.length, offset: off, rows: page.map((r) => rowOf(r, sp.get(r.id))), committees, sponsor: sponsor ? { id: sponsor, name: db.prepare("SELECT name FROM ls_person WHERE people_id = ?").get(sponsor)?.name || "" } : null, status: trackerStatus() });
+  });
+  // the bills the reader follows, with the steps found since each was last looked at
+  function following() {
+    const rows = db.prepare(`${BILLS} JOIN ls_session s ON s.session_id = b.session_id WHERE f.bill_id IS NOT NULL ORDER BY COALESCE(b.last_action_date, b.status_date) DESC`).all(), sp = sponsorsOf(rows.map((r) => r.id));
+    const marks = new Map(db.prepare("SELECT bill_id id, added_at, seen_at FROM ls_follow").all().map((r) => [r.id, r]));
+    const moves = db.prepare("SELECT date, chamber, action, found_at foundAt FROM ls_move WHERE bill_id = ? AND fresh = 1 AND found_at > ? ORDER BY date DESC, id DESC LIMIT 12");
+    const session = db.prepare("SELECT name FROM ls_session WHERE session_id = ?");
+    return rows.map((r) => ({ ...rowOf(r, sp.get(r.id)), session: session.get(r.session_id)?.name || "", addedAt: marks.get(r.id)?.added_at || null, moves: moves.all(r.id, marks.get(r.id)?.seen_at || 0) }));
+  }
+  app.get("/api/tn/bills/following", (_req, res) => res.json({ rows: following(), status: trackerStatus() }));
+  app.post("/api/tn/bills/seen", (_req, res) => { db.prepare("UPDATE ls_follow SET seen_at = ?").run(now()); res.json({ ok: true }); });
+  app.post("/api/tn/bills/follow", async (req, res) => {
+    const b = db.prepare("SELECT * FROM ls_bill WHERE bill_id = ?").get(Number(req.body?.id) || 0), on = req.body?.on !== false;
+    if (!b) return fail(res, 404, "That bill is not on file.");
+    if (!on) { tx(() => { db.prepare("DELETE FROM ls_follow WHERE bill_id = ?").run(b.bill_id); db.prepare("DELETE FROM ls_move WHERE bill_id = ?").run(b.bill_id); }); return res.json({ following: false }); }
+    const steps = await stepsFor(b);
+    tx(() => {
+      db.prepare("INSERT OR IGNORE INTO ls_follow (bill_id, added_at, seen_at) VALUES (?, ?, ?)").run(b.bill_id, now(), now());
+      if (!b.history) db.prepare("UPDATE ls_bill SET history = ? WHERE bill_id = ?").run(JSON.stringify(steps), b.bill_id);
+      noteMoves(b.bill_id, b.number, steps, true); // what it has done so far is where it stands, not news
+    });
+    return res.json({ following: true });
+  });
+  app.post("/api/tn/bills/check", async (_req, res) => {
+    if (!key()) return fail(res, 409, "Put a LegiScan key in .env as LEGISCAN_API_KEY, then restart the app.");
+    const r = await check({ force: true });
+    return res.json({ ...(r || { added: 0, moved: 0, asked: 0, waited: true }), status: trackerStatus() });
+  });
+  app.post("/api/tn/bills/daily", (req, res) => { settingSet("billDaily", req.body?.on === false ? "off" : ""); res.json(trackerStatus()); });
+
+  // who funds a set of members: the gifts to their own state accounts since `from`, by donor
+  async function fundersOf(people, from) {
+    const ix = names.handle(), m = members();
+    if (!ix) return null;
+    const lob = await lobbyIndex().catch(() => ({ employers: new Map(), people: new Map() })), employers = new Map([...(lob.employers?.values() || [])].map((e) => [orgKey(e.name), e]));
+    const q = ix.prepare("SELECT date, amount, dk, name, okey, self, employer FROM gift WHERE rid = ? AND date >= ?"), donors = new Map(), per = new Map();
+    for (const id of people) {
+      const mine = { raised: 0, gifts: 0, top: new Map() };
+      for (const rid of m.accounts.get(id) || []) for (const g of q.all(rid, from)) {
+        const k = g.self ? `O|${g.okey || g.name}` : g.dk;
+        const d = donors.get(k) || donors.set(k, { name: tidy(g.name), dk: g.dk, self: Boolean(g.self), employer: g.employer || "", okey: g.okey || "", total: 0, gifts: 0, to: new Set(), last: "" }).get(k);
+        d.total += g.amount; d.gifts++; d.to.add(id); if (g.date > d.last) d.last = g.date;
+        mine.raised += g.amount; mine.gifts++; mine.top.set(k, (mine.top.get(k) || 0) + g.amount);
+      }
+      per.set(id, mine);
+    }
+    const list = [...donors.entries()].map(([k, { to, ...d }]) => {
+      const e = d.okey ? employers.get(d.okey) : null, pay = d.okey ? paid.payeeOf(d.okey) : null, person = d.self ? null : parseDonorName(d.name);
+      // a donor with a registered lobbyist's first and last name: the name alone, so only "possible"
+      const same = person?.person ? (lob.people?.get(`${plain(person.last)}|${plain(person.given).split(" ")[0]}`) || []) : [];
+      return { k, ...d, total: round(d.total), to: to.size, lobbies: e ? { id: e.id, name: e.name } : null, lobbyist: same.length === 1 ? { id: same[0].id, name: same[0].name, possible: true } : null, paid: pay && !pay.public ? { key: pay.key, name: pay.name } : null };
+    }).sort((a, b) => b.total - a.total);
+    return { list, per, year: lob.year || "" };
+  }
+  app.get("/api/tn/bills/bill", async (req, res) => {
+    const b = db.prepare("SELECT b.*, s.name session_name, s.year_start FROM ls_bill b JOIN ls_session s ON s.session_id = b.session_id WHERE bill_id = ?").get(Number(req.query.id) || 0);
+    if (!b) return fail(res, 404, "That bill is not on file.");
+    const steps = await stepsFor(b), sp = sponsorsOf([b.bill_id]).get(b.bill_id) || [], m = members(), who = req.query.who === "all" ? sp : sp.filter((x) => x.kind === "primary");
+    const from = `${Number(b.year_start) - 2}-01-01`; // the two years before the session opened, and the session itself
+    const f = names.handle() ? await fundersOf(who.map((x) => x.id), from) : null;
+    const entity = db.prepare("SELECT name FROM tn_entity WHERE tn_id = ? ORDER BY year DESC LIMIT 1");
+    const sameAs = JSON.parse(b.same_as || "[]").map((n) => ({ number: n, id: db.prepare("SELECT bill_id id FROM ls_bill WHERE session_id = ? AND number = ?").get(b.session_id, n)?.id || null }));
+    const mark = db.prepare("SELECT added_at, seen_at FROM ls_follow WHERE bill_id = ?").get(b.bill_id);
+    return res.json({ id: b.bill_id, number: b.number, title: b.title, descr: b.descr, status: b.status, statusText: STATUS[b.status] || "", statusDate: b.status_date, committee: b.committee || "", lastAction: b.last_action || "", lastActionDate: b.last_action_date || "",
+      url: b.url, stateLink: b.state_link, session: b.session_name, subjects: JSON.parse(b.subjects || "[]"), same: sameAs, followed: !!mark, listed: b.hash === "list",
+      sponsors: sp.map((x) => { const rids = m.accounts.get(x.id) || [], mine = f?.per.get(x.id); return { ...x, accounts: rids, candidate: rids.length ? entity.get(rids[0])?.name || "" : "", raised: mine ? round(mine.raised) : null, gifts: mine?.gifts ?? null, top: mine ? [...mine.top].sort((a, c) => c[1] - a[1]).slice(0, 3).map(([k, v]) => ({ name: f.list.find((d) => d.k === k)?.name || "", total: round(v) })) : [] }; }),
+      funders: f ? f.list.slice(0, 60).map(({ k, ...d }) => d) : null, funderCount: f?.list.length || 0, fundersFrom: from, fundersOf: who.length, lobbyYear: f?.year || "", indexReady: !!names.handle(),
+      history: steps.h.map(([date, chamber, action, major]) => ({ date, chamber, action, major: !!major })), referrals: steps.r.map(([date, chamber, name]) => ({ date, chamber, name })),
+      rolls: db.prepare("SELECT roll_id id, date, chamber, descr, yea, nay, passed FROM ls_roll WHERE bill_id = ? ORDER BY date, roll_id").all(b.bill_id),
+      moves: mark ? db.prepare("SELECT date, chamber, action, found_at foundAt FROM ls_move WHERE bill_id = ? AND fresh = 1 ORDER BY date DESC, id DESC LIMIT 30").all(b.bill_id) : [] });
+  });
+  // for the weekly brief and for questions: followed bills' moves since a time, and a bill by its number
+  const movesSince = (t) => db.prepare("SELECT m.bill_id id, b.number, COALESCE(NULLIF(b.descr, ''), b.title) title, m.date, m.chamber, m.action FROM ls_move m JOIN ls_bill b ON b.bill_id = m.bill_id WHERE m.fresh = 1 AND m.found_at > ? ORDER BY b.number, m.date, m.id").all(Number(t) || 0);
+  const newBillsSince = (t) => { const s = live(); return s ? db.prepare("SELECT COUNT(*) n FROM ls_bill WHERE session_id = ? AND status_date >= ?").get(s.id, new Date(Number(t) || 0).toISOString().slice(0, 10)).n : 0; };
+  function billByNumber(number, session = 0) {
+    const want = billNo(number), sid = Number(session) || (live() || sessionsList()[0] || {}).id;
+    for (const id of [sid, ...sessionsList().map((x) => x.id)]) { const b = db.prepare(`${BILLS} WHERE b.session_id = ?`).all(id).find((r) => billNo(r.number) === want); if (b) return { ...rowOf(b, sponsorsOf([b.id]).get(b.id)), session: sessionsList().find((x) => x.id === id)?.name || "" }; }
+    return null;
+  }
+
+  return { check, following, movesSince, newBillsSince, billByNumber, trackerStatus, sync, store, status, members, sweep, giftsToMembers, votesOf, memberOf: (rid) => (db.prepare("SELECT 1 FROM ls_person LIMIT 1").get() ? members().owner.get(String(rid)) || null : null) };
 }

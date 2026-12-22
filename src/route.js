@@ -8,7 +8,8 @@
 // the sections under Tennessee, in the order and groups the page shows them
 export const GROUPS = [
   ["Candidates", [["candidate", "Candidate page"], ["leg", "Legislators"], ["races", "U.S. House and Senate"], ["congress", "Congress"], ["results", "Election results"]]],
-  ["Local", [["local", "Counties and cities"], ["late", "Late money"], ["interests", "Officials’ interests"], ["records", "Records requests"], ["merge", "Merge queue"]]],
+  ["Following", [["brief", "Weekly brief"], ["bills", "Bill tracker"]]],
+  ["Local", [["local", "Counties and cities"], ["late", "Late money"], ["review", "Review held entries"], ["interests", "Officials’ interests"], ["watchdog", "Audits and investigations"], ["records", "Records requests"], ["merge", "Merge queue"]]],
   ["Search money", [["money", "Gifts and spending"], ["place", "By place"]]],
   ["Follow the money", [["industries", "Industries"], ["pacs", "PAC and caucus money"], ["through", "Donor to PAC to candidate"], ["addresses", "Shared addresses"], ["spent", "What campaigns bought"], ["outside", "Outside spending"], ["platforms", "ActBlue and WinRed"]]],
   ["Public money", [["paid", "Donors and state money"], ["state", "State grants and contracts"], ["dollars", "Federal money"], ["lobby", "Lobbyists"]]],

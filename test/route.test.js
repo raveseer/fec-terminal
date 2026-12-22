@@ -25,5 +25,5 @@ test("Back to the empty page is not taken for the one still on screen", () => {
   assert.equal(readRoute("#/tennessee").sub, "candidate");
   assert.equal(isShown(readRoute("#/tennessee")), false);
   assert.equal(readRoute("").view, "");
-  assert.equal(sections.size, 27);
+  assert.equal(sections.size, 31);
 });

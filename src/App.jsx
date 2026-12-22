@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { css } from "./styles.js";
 import TennesseeHub from "./Tennessee.jsx";
 import Profile from "./Profile.jsx";
+import Question from "./Question.jsx";
 import { go, visit, readRoute, isShown } from "./route.js";
 import { CyclePicker, Period, StoredFigures, useCycle, setCycle as setAppCycle, getCycle } from "./period.jsx";
 
@@ -6617,7 +6618,7 @@ Matches any part of the name. For a <b>candidate</b>, use the <b>last name</b> (
 
 // ---------- admin panel ----------
 // ---- alerts panel (filings · attack ads · PAC spreading · standing searches) ----
-const ALERT_ICON = { filing: "📄", ie: "📣", pac: "🕸", search: "⌕", tn: "🏛", local: "🏘" };
+const ALERT_ICON = { filing: "📄", ie: "📣", pac: "🕸", search: "⌕", tn: "🏛", local: "🏘", bill: "📜" };
 function AlertsPanel({ onClose, onCount }) {
   const [st, setSt] = useState(null);
   const [scanning, setScanning] = useState(false);
@@ -6668,7 +6669,7 @@ function AlertsPanel({ onClose, onCount }) {
           const dayOf = (x) => new Date(x.at).toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" });
           const head = i === 0 || dayOf(all[i - 1]) !== dayOf(a);
           const same = head ? all.filter((x) => dayOf(x) === dayOf(a)) : [];
-          const kinds = head ? Object.entries(same.reduce((m, x) => ({ ...m, [x.kind]: (m[x.kind] || 0) + 1 }), {})).map(([k, n]) => `${n} ${({ filing: "filing", ie: "outside spending", pac: "PAC", search: "saved search", tn: "Tennessee", local: "local" })[k] || k}`).join(" · ") : "";
+          const kinds = head ? Object.entries(same.reduce((m, x) => ({ ...m, [x.kind]: (m[x.kind] || 0) + 1 }), {})).map(([k, n]) => `${n} ${({ filing: "filing", ie: "outside spending", pac: "PAC", search: "saved search", tn: "Tennessee", local: "local", bill: "bill step" })[k] || k}`).join(" · ") : "";
           return [head && (
             <div key={`day-${a.id || a.ref}`} style={{ display: "flex", gap: 10, alignItems: "baseline", padding: "10px 0 2px" }}>
               <b style={{ fontSize: 13 }}>{dayOf(a)}</b><span className="sub">{kinds}</span>
@@ -8380,6 +8381,7 @@ export default function App() {
 
         {visited.search && (
           <div style={{ display: view === "search" ? undefined : "none" }}>
+            <Question />
             <Profile seed={searchSeed} onOpenDonor={jumpToDonor} />
           </div>
         )}

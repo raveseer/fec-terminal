@@ -98,13 +98,13 @@ const FLAG_TEXT = {
   document_total_mismatch: "report's itemized total does not match", entered_by_hand: "entered by hand",
   counted_in_state_reports: "a state late report: this gift is counted in the candidate’s full state reports, not here", date_not_in_text: "the date given was not found in what was typed, so it was left out",
 };
-const flagText = (f) => (f.startsWith("readers_disagree_on_name:") ? `second reading has the name as “${f.split(":").slice(1).join(":")}”`
+export const flagText = (f) => (f.startsWith("readers_disagree_on_name:") ? `second reading has the name as “${f.split(":").slice(1).join(":")}”`
   : f.startsWith("readers_disagree_on_date:") ? `second reading has the date as ${f.split(":")[1]}` : FLAG_TEXT[f] || f.replace(/_/g, " "));
 const SRC = { portal: ["filed online", "var(--olive)"], "pdf-text": ["from PDF text", "var(--muted)"], typed: ["typed by the filer", "var(--muted)"], ocr: ["OCR", "var(--warn)"], manual: ["entered by hand", "var(--brass)"] };
 // a report's place: a county, or the state Registry for a state late report
-const placeOf = (county) => (!county || county === "State" ? "filed with the state Registry" : `${county} County`);
+export const placeOf = (county) => (!county || county === "State" ? "filed with the state Registry" : `${county} County`);
 // what the filer typed into an online state late report, box by box
-const Typed = ({ t }) => (
+export const Typed = ({ t }) => (
   <div>
     <div className="sub" style={{ marginBottom: 6 }}>What the filer typed into the Registry’s form. The reader works from this text.</div>
     {[["contributions", "Direct contributions"], ["inkind", "In-kind contributions"], ["loans", "Loans"], ["expenditures", "Expenditures (not read)"], ["obligations", "Obligations (not read)"]].map(([k, label]) => (

@@ -354,6 +354,8 @@ export const css = `
     .app-nav { order:3; flex-basis:100%; height:40px; margin:0 -6px; }
   }
   @media (max-width: 860px) {
+    .rv-grid { grid-template-columns: minmax(0, 1fr) !important; }
+    .rv-grid > div { position: static !important; }
     .app-bar-in { flex-wrap:wrap; gap:0 12px; padding:8px 14px 0; }
     .app-brand small { display:none; }
     .app-tools { margin-left:auto; }

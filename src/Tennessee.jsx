@@ -17,6 +17,10 @@ import LocalInterests from "./Interests.jsx";
 import Penalties from "./Penalties.jsx";
 import Congress, { LobbyGiving } from "./Congress.jsx";
 import Records from "./Records.jsx";
+import Review from "./Review.jsx";
+import BillTracker from "./Bills.jsx";
+import Watchdog from "./Watchdog.jsx";
+import Brief from "./Brief.jsx";
 import { Industries, PacMoney, Spending, FederalOutside, Platforms, LobbyGifts, CampaignFlow, Through, Addresses } from "./Flows.jsx";
 import { StateDollars, Results, BillVotes, NonprofitLookup, Interests } from "./State.jsx";
 
@@ -1812,6 +1816,8 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
   const [interestSeed, setInterestSeed] = useState(null); // { fid, t }: a statement of interests to open
   const [penaltySeed, setPenaltySeed] = useState(null); // { tab, q, t }: the penalties page, on a tab or a name
   const [congressSeed, setCongressSeed] = useState(null); // { tab, t }
+  const [billSeed, setBillSeed] = useState(null); // { bill, q, t }: the bill tracker, on a bill or a search
+  const [watchSeed, setWatchSeed] = useState(null); // { county, t }: the Comptroller's reports for a county
   const [visited, setVisited] = useState({ registry: true, candidate: true });
   const meta = useMeta();
   const show = (s) => { setSection(s); setLastIn((l) => ({ ...l, [groupOf(s)[0]]: s })); setVisited((v) => (v[s] ? v : { ...v, [s]: true })); };
@@ -1830,6 +1836,8 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
       else if (s === "interests") setInterestSeed({ fid: r.fid || "", t });
       else if (s === "penalties") setPenaltySeed({ tab: r.tab || "state", q: r.q || "", t });
       else if (s === "congress") setCongressSeed({ tab: r.tab || "votes", t });
+      else if (s === "bills") setBillSeed({ bill: Number(r.bill) || null, t });
+      else if (s === "watchdog") setWatchSeed({ county: r.county || "", t });
       else if (s === "paid") setMoneySeed({ tab: r.tab, company: r.company, bill: Number(r.bill) || null, votes: r.dk || r.org ? { dk: r.dk, org: r.org, rid: r.rid, name: r.name } : null, t });
     } else if (seed.stateMoney) openMoney(seed.stateMoney);
     else if (seed.candidate) openCandidate(seed.candidate);
@@ -1866,6 +1874,10 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
       {visited.filings && <div style={on("filings")}><Filings meta={meta} onOpenEntity={open} /></div>}
       {visited.local && <div style={on("local")}><Local seed={localSeed} /></div>}
       {visited.merge && <div style={on("merge")}><MergeQueue onOpenDonor={onOpenDonor} /></div>}
+      {visited.review && <div style={on("review")}><Review onOpenLocal={openLocal} /></div>}
+      {visited.brief && <div style={on("brief")}><Brief onBills={() => tab("bills")} /></div>}
+      {visited.watchdog && <div style={on("watchdog")}><Watchdog seed={watchSeed} onOpenLocal={openLocal} onInterests={() => tab("interests")} /></div>}
+      {visited.bills && <div style={on("bills")}><BillTracker seed={billSeed} onCandidate={openCandidate} onOpenDonor={onOpenDonor} onVotes={(id) => openMoney({ bill: id })} /></div>}
       {visited.state && <div style={on("state")}><StateDollars onOpenLocal={openLocal} /></div>}
       {visited.paid && <div style={on("paid")}><StateMoney seed={moneySeed} onOpenDonor={onOpenDonor} /></div>}
       {visited.results && <div style={on("results")}><Results onCandidate={openCandidate} /></div>}

@@ -110,6 +110,13 @@ export function registerStatehouse(app, { normalizeEmployerName }) {
     return { employers, people, year: settingGet("lobbySyncYear") || "" };
   }
 
+  // A dashboard page is refused (HTTP 400) without the session the search page hands out, so the search page is
+  // asked first and its cookie kept for a quarter of an hour.
+  let lobbySession = { cookie: "", at: 0 };
+  async function lobbyPage(url) {
+    if (!lobbySession.cookie || Date.now() - lobbySession.at > 15 * 60_000) { lobbySession = { cookie: (await get(`${LOBBY}/search.htm`)).cookie, at: Date.now() }; await sleep(400); }
+    return get(url, { headers: { ...(lobbySession.cookie ? { cookie: lobbySession.cookie } : {}), referer: `${LOBBY}/search.htm` } });
+  }
   // Dashboard pages list registrations per year as: a year label, then a table of counterparties.
   function parseDashboard(html, linkRe) {
     const contact = strip((html.match(/Contact Information([\s\S]*?)Registrations/i) || [])[1] || "");
@@ -143,7 +150,7 @@ export function registerStatehouse(app, { normalizeEmployerName }) {
     if (!/^\d{1,9}$/.test(req.params.id)) return fail(res, 400, "Invalid employer id.");
     try {
       const out = await cached(`lobby:emp:v1:${req.params.id}`, 7 * DAY, async () => {
-        const p = await get(`${LOBBY}/viewEmployerDashboard.htm?employerId=${req.params.id}`);
+        const p = await lobbyPage(`${LOBBY}/viewEmployerDashboard.htm?employerId=${req.params.id}`);
         return { id: req.params.id, ...parseDashboard(p.text, /viewLobbyistDashboard\.htm\?lobbyistId=(\d+)/), url: `${LOBBY}/viewEmployerDashboard.htm?employerId=${req.params.id}` };
       }, { force: req.query._refresh === "1" });
       res.json(out);
@@ -153,7 +160,7 @@ export function registerStatehouse(app, { normalizeEmployerName }) {
     if (!/^\d{1,9}$/.test(req.params.id)) return fail(res, 400, "Invalid lobbyist id.");
     try {
       const out = await cached(`lobby:lob:v1:${req.params.id}`, 7 * DAY, async () => {
-        const p = await get(`${LOBBY}/viewLobbyistDashboard.htm?lobbyistId=${req.params.id}`);
+        const p = await lobbyPage(`${LOBBY}/viewLobbyistDashboard.htm?lobbyistId=${req.params.id}`);
         return { id: req.params.id, ...parseDashboard(p.text, /viewEmployerDashboard\.htm\?employerId=(\d+)/), url: `${LOBBY}/viewLobbyistDashboard.htm?lobbyistId=${req.params.id}` };
       }, { force: req.query._refresh === "1" });
       res.json(out);

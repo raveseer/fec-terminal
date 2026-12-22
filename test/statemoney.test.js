@@ -277,3 +277,83 @@ test("one donor's gifts and the bills their recipients decided", async () => {
   assert.deepEqual(bills.giftsToMembers(jane), { gifts: 2, total: 250, members: 2, dk: jane });
   assert.equal(bills.memberOf("10"), 1);
 });
+
+// ---- the bill tracker: follow a bill, its sponsors' money, its moves, and the daily list ----
+const tracked = { asked: [], alerts: [], routes: {} };
+const app2 = { get: (p, f) => { tracked.routes[`get ${p}`] = f; }, post: (p, f) => { tracked.routes[`post ${p}`] = f; } };
+const call2 = async (r, { query = {}, body = {} } = {}) => { let code = 200, out; const res = { status: (c) => { code = c; return res; }, json: (x) => { out = x; return res; } }; await tracked.routes[r]({ query, body }, res); return { code, ...out }; };
+const step = (date, action, importance = 0, chamber = "H") => ({ date, action, chamber, importance });
+const tracker115 = { session_id: 30, session_name: "115th", year_start: 2027, year_end: 2028, dataset_hash: "t1" };
+const hb5 = (history, extra = {}) => [`TN/y/bill/HB0005.json`, { bill: { bill_id: 300, bill_number: "HB0005", change_hash: "c1", title: "AN ACT about bridges", description: "Requires a yearly count of bridges.", status: 1, status_date: "2027-01-14", url: "u", state_link: "s", subjects: [], sasts: [{ type_id: 1, sast_bill_number: "SB0007" }],
+  committee: { committee_id: 5, chamber: "H", name: "Transportation" }, referrals: [{ date: "2027-01-20", chamber: "H", name: "Transportation" }], history,
+  sponsors: [{ people_id: 1, sponsor_type_id: 1, sponsor_order: 1 }, { people_id: 2, sponsor_type_id: 2, sponsor_order: 2 }], votes: [], ...extra } }];
+let trackerReply = async () => { throw new Error("nothing should be asked"); };
+const tracker = registerBills(app2, { db, names, paid, settingGet, settingSet, dir: zips, now: () => time, gap: 0, key: () => "TRACKERKEY", background: false, alertAdd: (a) => tracked.alerts.push(...a),
+  fetcher: async (url) => { const q = new URL(url).searchParams; tracked.asked.push(q.get("op")); return { ok: true, json: async () => trackerReply(q) }; },
+  lobbyIndex: async () => ({ employers: new Map([["x", { id: "77", name: "ACME ROAD BUILDERS LLC" }]]), people: new Map([["SMITH|SAM", [{ id: "9", name: "Sam Smith" }]]]), year: "2027" }) });
+
+test("the tracker: a bill's sponsors, committee and steps, and who funds its sponsors", async () => {
+  time = Date.parse("2027-01-25T15:00:00Z");
+  await tracker.store(tracker115, zipOf([person(1, "Alice", "Voter", "R", "HD-007"), person(2, "Bob", "Nay", "D", "HD-008"), hb5([step("2027-01-14", "Filed for introduction", 1), step("2027-01-20", "Assigned to s/c Transportation Subcommittee")])]));
+  const list = await call2("get /api/tn/bills", { query: {} });
+  assert.deepEqual([list.session, list.total, list.status.live.name], [30, 1, "115th"], "the sitting session is the one shown");
+  const r = list.rows[0];
+  assert.deepEqual([r.number, r.statusText, r.committee, r.lastAction, r.lastActionDate, r.sponsors.map((s) => s.name), r.cosponsors, r.followed], ["HB0005", "Introduced", "House Transportation", "Assigned to s/c Transportation Subcommittee", "2027-01-20", ["Alice Voter"], 1, false]);
+  assert.deepEqual((await call2("get /api/tn/bills", { query: { q: "hb 5" } })).total, 1);
+  assert.deepEqual((await call2("get /api/tn/bills", { query: { q: "bridges yearly" } })).total, 1);
+  assert.deepEqual((await call2("get /api/tn/bills", { query: { sponsor: "2" } })).rows.map((x) => x.number), ["HB0005"]);
+  assert.deepEqual((await call2("get /api/tn/bills", { query: { committee: "Senate Finance" } })).total, 0);
+
+  const b = await call2("get /api/tn/bills/bill", { query: { id: "300" } });
+  assert.deepEqual([b.number, b.committee, b.fundersFrom, b.fundersOf, b.history.length, b.history[0].major, b.referrals[0].name, b.same[0].number], ["HB0005", "House Transportation", "2025-01-01", 1, 2, true, "Transportation", "SB0007"]);
+  const [alice, bob] = b.sponsors;
+  assert.deepEqual([alice.kind, alice.accounts, alice.candidate, alice.raised, alice.top[0].total], ["primary", ["10"], "VOTER, ALICE M.", 1925, 1000]);
+  assert.deepEqual([bob.kind, bob.raised], ["co", null], "a co-sponsor's money is added only when everyone who signed on is asked for");
+  assert.equal(b.funders[0].total, 1000);
+  assert.deepEqual(b.funders.find((x) => /SMITH/.test(x.name)).lobbyist, { id: "9", name: "Sam Smith", possible: true }, "a name that matches a registered lobbyist is only possible");
+  const all = await call2("get /api/tn/bills/bill", { query: { id: "300", who: "all" } });
+  assert.deepEqual([all.fundersOf, all.sponsors[1].raised], [2, 1750]);
+  assert.equal((await call2("get /api/tn/bills/bill", { query: { id: "1" } })).code, 404);
+  assert.deepEqual([tracker.billByNumber("hb5").number, tracker.billByNumber("HB 0999")], ["HB0005", null]);
+});
+
+test("following a bill: what it has done so far is not news, each later step is a move", async () => {
+  assert.equal((await call2("post /api/tn/bills/follow", { body: { id: 300 } })).following, true);
+  let mine = (await call2("get /api/tn/bills/following")).rows;
+  assert.deepEqual([mine.length, mine[0].number, mine[0].moves, tracked.alerts.length], [1, "HB0005", [], 0]);
+  time += 7 * DAY;
+  await tracker.store({ ...tracker115, dataset_hash: "t2" }, zipOf([hb5([step("2027-01-14", "Filed for introduction", 1), step("2027-01-20", "Assigned to s/c Transportation Subcommittee"), step("2027-01-28", "Rec. for pass by s/c ref. to Transportation Committee", 1)], { change_hash: "c2" })]));
+  mine = (await call2("get /api/tn/bills/following")).rows;
+  assert.deepEqual(mine[0].moves.map((m) => [m.date, m.action]), [["2027-01-28", "Rec. for pass by s/c ref. to Transportation Committee"]]);
+  assert.deepEqual(tracked.alerts.map((a) => [a.kind, a.subject, a.detail]), [["bill", "HB0005", "Rec. for pass by s/c ref. to Transportation Committee (2027-01-28)"]]);
+  assert.deepEqual(tracker.movesSince(time - HOUR).map((m) => m.number), ["HB0005"]);
+  await call2("post /api/tn/bills/seen");
+  assert.deepEqual((await call2("get /api/tn/bills/following")).rows[0].moves, [], "seen steps are not shown as new again");
+  assert.equal((await call2("get /api/tn/bills/bill", { query: { id: "300" } })).moves.length, 1, "the bill's own page keeps them");
+});
+
+test("the daily list brings new bills, and asks about a followed bill only when it changed", async () => {
+  const master = (hash) => ({ status: "OK", masterlist: { session: { session_id: 30 }, 0: { bill_id: 300, number: "HB0005", change_hash: hash, status: 1, status_date: "2027-01-14", last_action: "Placed on cal. Transportation Committee", last_action_date: "2027-02-02", title: "AN ACT about bridges", description: "Requires a yearly count of bridges." },
+    1: { bill_id: 301, number: "HB0006", change_hash: "n1", status: 1, status_date: "2027-02-01", last_action: "Filed for introduction", last_action_date: "2027-02-01", title: "AN ACT about ferries", description: "Counts ferries." } } });
+  const full = hb5([step("2027-01-14", "Filed for introduction", 1), step("2027-01-20", "Assigned to s/c Transportation Subcommittee"), step("2027-01-28", "Rec. for pass by s/c ref. to Transportation Committee", 1), step("2027-02-02", "Placed on cal. Transportation Committee")], { change_hash: "c3", votes: [{ roll_call_id: 3001 }] })[1].bill;
+  trackerReply = async (q) => (q.get("op") === "getMasterList" ? master("c3") : q.get("op") === "getBill" ? { status: "OK", bill: full } : { status: "OK", roll_call: { roll_call_id: 3001, bill_id: 300, date: "2027-01-28", desc: "House Transportation Subcommittee: recommended for passage", chamber: "H", yea: 5, nay: 2, nv: 0, absent: 0, passed: 1, votes: [{ people_id: 1, vote_id: 1 }, { people_id: 2, vote_id: 2 }] } });
+  time += 2 * DAY; tracked.asked.length = 0; tracked.alerts.length = 0;
+  assert.deepEqual(await tracker.check(), { added: 1, moved: 1, asked: 2 });
+  assert.deepEqual(tracked.asked, ["getMasterList", "getBill", "getRollCall"]);
+  assert.deepEqual(tracked.alerts.map((a) => a.detail), ["Placed on cal. Transportation Committee (2027-02-02)"]);
+  const list = (await call2("get /api/tn/bills", { query: {} })).rows;
+  assert.deepEqual(list.map((r) => [r.number, r.listed, r.sponsors.length, r.votes]), [["HB0005", false, 1, 1], ["HB0006", true, 0, 0]]);
+  assert.equal(await tracker.check(), null, "once a day");
+  time += 21 * HOUR; trackerReply = async (q) => (q.get("op") === "getMasterList" ? master("c3") : (() => { throw new Error("an unchanged bill is not asked for"); })());
+  assert.deepEqual(await tracker.check(), { added: 0, moved: 0, asked: 0 });
+  assert.deepEqual(tracked.asked, ["getMasterList", "getBill", "getRollCall", "getMasterList"]);
+  // the next weekly file was made before HB0006 was filed: the bill stays
+  await tracker.store({ ...tracker115, dataset_hash: "t3" }, zipOf([hb5(full.history, { change_hash: "c3" })]));
+  assert.equal(db.prepare("SELECT COUNT(*) n FROM ls_bill WHERE bill_id = 301").get().n, 1);
+  await call2("post /api/tn/bills/daily", { body: { on: false } });
+  time += 2 * DAY;
+  assert.equal(await tracker.check(), null, "switched off");
+  await call2("post /api/tn/bills/daily", { body: { on: true } });
+  assert.equal((await call2("post /api/tn/bills/follow", { body: { id: 300, on: false } })).following, false);
+  assert.deepEqual([(await call2("get /api/tn/bills/following")).rows.length, db.prepare("SELECT COUNT(*) n FROM ls_move").get().n], [0, 0]);
+});

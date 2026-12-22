@@ -28,6 +28,9 @@ import { registerInterests } from "./interests.js";
 import { registerPenalties } from "./penalties.js";
 import { registerCongress } from "./congress.js";
 import { registerRecords } from "./records.js";
+import { registerWatchdog } from "./watchdog.js";
+import { registerQuestions, createLookups, readOnlyDb } from "./question.js";
+import { registerBrief } from "./brief.js";
 import { SITES as COUNTY_SITES } from "./countysites.js";
 import { registerUpkeep, jobDue, nextDue, hourAt, nightHour } from "./upkeep.js";
 import { cacheGet, cacheSet, cacheGetWithAge, cacheGetStale, cacheCount, cacheFlush, settingGet, settingSet, persistent,
@@ -4053,6 +4056,7 @@ async function executeAskTool(name, args, ctx) {
 
 function summarizeToolResult(name, r) {
   if (!r || r.error) return `error: ${r?.error || "failed"}`;
+  if (typeof r.summary === "string") return r.summary; // a look-up that says what it found (server/question.js)
   if (r.note && Object.keys(r).length <= 2) return r.note;
   switch (name) {
     case "fec_finances": return r.receipts_this_cycle != null ? `raised $${r.receipts_this_cycle.toLocaleString()}, spent $${(r.disbursements_this_cycle || 0).toLocaleString()}, cash $${(r.cash_on_hand || 0).toLocaleString()}` : "no totals";
@@ -4166,7 +4170,7 @@ function normalizeName(raw) {
 // Does NOT cache or emit answer/error events — the caller decides what to do with the result.
 // tools/execTool/systemPrompt/nudgeText are overridable so non-candidate entities (donors)
 // reuse the loop; the defaults keep every existing caller's behavior unchanged.
-async function runAskAgent({ ctx, question, send = () => {}, isAborted = () => false, tools = ASK_TOOLS, execTool = executeAskTool, systemPrompt = null, nudgeText = null }) {
+async function runAskAgent({ ctx, question, send = () => {}, isAborted = () => false, tools = ASK_TOOLS, execTool = executeAskTool, systemPrompt = null, nudgeText = null, limits = {} }) {
   const model = getAgentModel();
   const displayName = ctx.name;
   const officeWord = ctx.office === "S" ? "U.S. Senate" : ctx.office === "H" ? "U.S. House" : ctx.office === "P" ? "President" : ctx.office;
@@ -4183,7 +4187,7 @@ Rules:
 
   const messages = [{ role: "system", content: sys }, { role: "user", content: question }];
   const trace = [];
-  const MAX_ITERS = 8, MAX_TOOLCALLS = 10, MAX_NUDGES = 3;
+  const MAX_ITERS = limits.iters || 8, MAX_TOOLCALLS = limits.calls || 10, MAX_NUDGES = limits.nudges ?? 3;
   let toolCalls = 0, toolsRun = 0, nudges = 0, answer = "";
   const clean = cleanAnswer; // strips <think> + a leading deferral/preamble, keeping real content
   const abortResult = () => ({ aborted: true, answer: "", citations: [], sources: [], trace, toolsRun, isRealAnswer: false, model });
@@ -4761,7 +4765,7 @@ const merge = persistent ? registerMerge(app, { db: rawDb(), names }) : null;
 registerTnState(app, { normalizeEmployerName, lobbyIndex: statehouse.lobbyIndex, fecFetch, wantsRefresh });
 // ---- donors and state money: companies the state pays, and gifts around bill votes ----
 const paid = persistent ? registerPaid(app, { db: rawDb(), names, lobbyIndex: statehouse.lobbyIndex }) : null;
-const bills = persistent ? registerBills(app, { db: rawDb(), names, paid, lobbyIndex: statehouse.lobbyIndex, settingGet, settingSet, dir: path.join(DATA_DIR, "legiscan"), background: process.env.RESTORE_TEST !== "1" }) : null;
+const bills = persistent ? registerBills(app, { db: rawDb(), names, paid, lobbyIndex: statehouse.lobbyIndex, settingGet, settingSet, dir: path.join(DATA_DIR, "legiscan"), background: process.env.RESTORE_TEST !== "1", alertAdd }) : null;
 const flows = persistent && names ? registerFlows(app, { db: rawDb(), names, settingGet }) : null;
 // local officials' statements of interests, all 95 counties, asked for slowly and kept (server/interests.js)
 const interests = persistent ? registerInterests(app, { db: rawDb(), settingGet, settingSet, counties: TN_COUNTIES, background: !REHEARSAL }) : null;
@@ -4774,6 +4778,21 @@ const records = persistent ? registerRecords(app, { db: rawDb(), settingGet, set
 // one search and one profile: everything on file under a name, a company or an address (server/profile.js)
 const profile = persistent && names ? registerProfile(app, { db: rawDb(), names, rollup, bills, cacheGet }) : null;
 if (persistent && names) registerAddresses(app, { names });
+// local watchdog: the Comptroller's audits and investigations beside each county's officials and donors (server/watchdog.js)
+const watchdog = persistent ? registerWatchdog(app, { db: rawDb(), settingGet, settingSet, counties: TN_COUNTIES, background: !REHEARSAL }) : null;
+// the weekly brief: one email a week about what the reader follows, through the existing mail settings, with a preview and an off switch (server/brief.js)
+const briefFollowing = () => {
+  const d = rawDb(), has = (t) => !!d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(t);
+  const home = (() => { try { const v = JSON.parse(settingGet("localHome") || "null"); if (Array.isArray(v)) return v; } catch { /* the usual one */ } return ["washingtoncountytn"]; })();
+  const county = has("local_source") ? new Map(d.prepare("SELECT sub, county FROM local_source").all().map((r) => [r.sub, r.county])) : new Map();
+  const follows = has("local_follow") ? d.prepare("SELECT w.kind, w.sub, w.filer_id filerId, w.office, f.display name, f.county FROM local_follow w LEFT JOIN local_filer f ON f.filer_id = w.filer_id").all() : [];
+  return { federal: candWatchRows().map((w) => ({ candId: w.candId, name: w.name })), state: tnWatchList().map((w) => ({ tnId: w.tnId, name: w.name })), donors: watchList().map((w) => ({ name: w.displayName })),
+    localFilers: follows.filter((f) => f.kind === "filer").map((f) => ({ filerId: f.filerId, name: f.name, county: f.county || county.get(f.sub) })), localRaces: follows.filter((f) => f.kind === "race").map((f) => ({ sub: f.sub, office: f.office, county: county.get(f.sub) })),
+    homeSubs: home, homeCounties: home.map((s) => county.get(s)).filter(Boolean), bills: bills?.following() || [] };
+};
+if (persistent) registerBrief(app, { db: rawDb(), settingGet, settingSet, following: briefFollowing, bills, mailConfig, sendMail, alertAdd, background: !REHEARSAL });
+// a question in plain English, answered from the app's own records by the local model; its look-ups only read (server/question.js)
+if (persistent) registerQuestions(app, { lookups: createLookups({ db: await readOnlyDb(DATA_DIR), counties: Object.values(TN_COUNTIES), profile, bills, watchdog }), runAgent: runAskAgent, model: getAgentModel, limiter: analyzeLimiter });
 registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh, TTL, normalizeDonorKey, normDate, ingestScheduleA,
   tnLedgerData, parseTnContributor, normalizeEmployerName, lobbyIndex: statehouse.lobbyIndex, db: rawDb, merge, names, paid, bills, rollup });
 

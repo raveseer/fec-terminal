@@ -6,10 +6,13 @@
 //  - Never the same file twice (session_id + dataset_hash; a key can be suspended for it): each ZIP is
 //    kept in data/legiscan before it is read, so a failed load starts again from the copy on disk.
 //  - The status of every answer is checked. A refusal rests the key for a day, no answer for an hour.
-// Only getDatasetList and getDataset are used: one request brings every bill, roll call and member of a
-// session, so there are no getBill or getRollCall requests for a change_hash to save. Anything added here
-// must keep LegiScan's own interval for it (getMasterListRaw 1 hour, getBill 3 hours, getPerson a week;
-// getRollCall and texts never change). The website itself must not be read by programs.
+// The weekly files carry everything: getDatasetList and getDataset bring every bill, roll call and member
+// of a session in one request. Between Sundays, while a session sits, three more are used, each no more
+// often than LegiScan's own interval for it: getMasterList (1 hour; the app asks once a day) for the bills
+// filed and moved since the file, getBill (3 hours) only for a bill the reader follows whose change_hash
+// moved, and getRollCall (never changes: asked once) for a new vote on such a bill. Anything else added
+// here must keep LegiScan's interval too (getPerson a week; texts never change). The website itself must
+// not be read by programs.
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -30,7 +33,8 @@ const readable = (zip) => { try { return [...entries(zip).keys()].some((n) => /\
 export function createLegiScan({ db, dir, key, settingGet, settingSet, fetcher = fetch, now = Date.now, gap = 1000, cap = CAP }) {
   db.exec(`
     CREATE TABLE IF NOT EXISTS ls_ask (month TEXT NOT NULL, op TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (month, op));
-    CREATE TABLE IF NOT EXISTS ls_file (session_id INTEGER NOT NULL, hash TEXT NOT NULL, got INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (session_id, hash));`);
+    CREATE TABLE IF NOT EXISTS ls_file (session_id INTEGER NOT NULL, hash TEXT NOT NULL, got INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (session_id, hash));
+    CREATE TABLE IF NOT EXISTS ls_asked (op TEXT NOT NULL, id INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (op, id));`);
   const saved = (name) => { try { return JSON.parse(settingGet(name) || "null"); } catch { return null; } };
   const used = () => db.prepare("SELECT COALESCE(SUM(n), 0) n FROM ls_ask WHERE month = ?").get(monthOf(now())).n;
   // a fault belongs to the key it happened with, so a corrected key is tried at once
@@ -89,5 +93,26 @@ export function createLegiScan({ db, dir, key, settingGet, settingSet, fetcher =
   async function dropOlder(s) {
     for (const n of await fs.promises.readdir(dir).catch(() => [])) if (n.startsWith(`${s.session_id}-`) && n !== fileOf(s)) await fs.promises.rm(path.join(dir, n), { force: true });
   }
-  return { sessions, dataset, dropOlder, listed, current, fault, setFault, clearFault, used, cap, next: () => filesSince(filesSince(now()) + 7.5 * DAY) };
+  // between the weekly files: each of these keeps LegiScan's interval for it, and returns null when it is too soon
+  const due = (op, id, every) => now() - (db.prepare("SELECT at FROM ls_asked WHERE op = ? AND id = ?").get(op, Number(id))?.at || 0) >= every;
+  const note = (op, id) => db.prepare("INSERT OR REPLACE INTO ls_asked VALUES (?, ?, ?)").run(op, Number(id), now());
+  async function masterList(sessionId) {
+    if (!due("getMasterList", sessionId, HOUR)) return null;
+    const d = await request("getMasterList", { id: sessionId });
+    note("getMasterList", sessionId);
+    return Object.values(d.masterlist || {}).filter((b) => b && b.bill_id);
+  }
+  async function bill(id) {
+    if (!due("getBill", id, 3 * HOUR)) return null;
+    const d = await request("getBill", { id });
+    note("getBill", id);
+    return d.bill || null;
+  }
+  async function rollCall(id) {
+    if (!due("getRollCall", id, 365 * DAY)) return null;
+    const d = await request("getRollCall", { id });
+    note("getRollCall", id);
+    return d.roll_call || null;
+  }
+  return { sessions, dataset, dropOlder, listed, current, fault, setFault, clearFault, used, cap, masterList, bill, rollCall, next: () => filesSince(filesSince(now()) + 7.5 * DAY) };
 }

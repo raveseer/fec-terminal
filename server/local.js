@@ -24,6 +24,7 @@ import { shared } from "./sharedmodel.js";
 import { createAsked } from "./asked.js";
 import { isCycle, periodOf, localCycleSql } from "./rollup.js";
 import { createCountySites, SITES, siteOf } from "./countysites.js";
+import { createReview } from "./review.js";
 import { STATE_LATE, LATE_URL, COUNTED_BY_STATE, lateDocId, lateIdOf, parseLateList, lateEmpty, typedBlank } from "./statelate.js";
 
 const API = "https://ecf-api.easyvoteapp.com";
@@ -1168,6 +1169,12 @@ export function registerLocal(app, { askFn = null, rollup = null, siteFetch = nu
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, 1, '["entered_by_hand"]', ?, ?)`).run(d.doc_id, d.sub, d.filer_id, kind, name, normName(name), filer?.display || (d.sub === STATE_LATE ? d.name : null), filer?.office || null, f.date || null, amount, Number(f.page) || null, d.sub === STATE_LATE ? "repeat" : "edited", Date.now());
     res.json({ ok: true, id: Number(r.lastInsertRowid) });
   });
+
+  // ---- the review workbench: held rows beside their page, decided in batches, with an undo (server/review.js) ----
+  const review = createReview({ db, normName, stateLate: STATE_LATE });
+  app.get("/api/tn/local/held", (req, res) => res.json({ ...review.held({ county: qstr(req.query.county), reason: qstr(req.query.reason), doc: up(qstr(req.query.doc)), q: qstr(req.query.q), min: Number(req.query.min) || 0, sort: qstr(req.query.sort), offset: Number(req.query.offset) || 0, limit: Number(req.query.limit) || 25 }), undo: review.recent(5) }));
+  app.post("/api/tn/local/held/decide", (req, res) => { try { res.json({ ...review.decide(req.body?.items), undo: review.recent(5) }); } catch (e) { fail(res, 400, e.message); } });
+  app.post("/api/tn/local/held/undo", (req, res) => { try { res.json({ ...review.undo(qstr(req.body?.batch)), undo: review.recent(5) }); } catch (e) { fail(res, 409, e.message); } });
 
   // ---- a report from a county that is not online: upload the PDF, read it like any other ----
   app.post("/api/tn/local/upload", express.raw({ type: ["application/pdf", "application/octet-stream"], limit: "40mb" }), (req, res) => {
