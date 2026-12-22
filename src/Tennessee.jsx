@@ -1862,7 +1862,7 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
       {visited.pacs && <div style={on("pacs")}><PacMoney seed={flowSeed.pacs} onCandidate={openCandidate} onOpenDonor={onOpenDonor} onOpenEntity={open} /></div>}
       {visited.through && <div style={on("through")}><Through seed={flowSeed.through} onCandidate={openCandidate} onOpenDonor={onOpenDonor} onPac={(id) => openFlow("pacs", { pac: id })} /></div>}
       {visited.addresses && <div style={on("addresses")}><Addresses seed={flowSeed.addresses} onCandidate={openCandidate} onOpenDonor={onOpenDonor} onOpenLocal={openLocal} /></div>}
-      {visited.late && <div style={on("late")}><LateMoney onOpenLocal={openLocal} /></div>}
+      {visited.late && <div style={on("late")}><LateMoney onOpenLocal={openLocal} onOpenEntity={open} /></div>}
       {visited.spent && <div style={on("spent")}><Spending seed={flowSeed.spent} onCandidate={openCandidate} /></div>}
       {visited.platforms && <div style={on("platforms")}><Platforms seed={flowSeed.platforms} /></div>}
       {visited.place && <div style={on("place")}><ByPlace meta={meta} onOpenDonor={onOpenDonor} onOpenLocal={openLocal} /></div>}

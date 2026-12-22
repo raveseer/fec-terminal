@@ -95,10 +95,22 @@ const FLAG_TEXT = {
   same_amount_loan_on_earlier_report: "a loan of the same amount is already counted from an earlier report — probably the same loan listed again",
   more_than_report_total: "with these rows the report would come to more than the total it states",
   document_total_mismatch: "report's itemized total does not match", entered_by_hand: "entered by hand",
+  counted_in_state_reports: "a state late report: this gift is counted in the candidate’s full state reports, not here", date_not_in_text: "the date given was not found in what was typed, so it was left out",
 };
 const flagText = (f) => (f.startsWith("readers_disagree_on_name:") ? `second reading has the name as “${f.split(":").slice(1).join(":")}”`
   : f.startsWith("readers_disagree_on_date:") ? `second reading has the date as ${f.split(":")[1]}` : FLAG_TEXT[f] || f.replace(/_/g, " "));
-const SRC = { portal: ["filed online", "var(--olive)"], "pdf-text": ["from PDF text", "var(--muted)"], ocr: ["OCR", "var(--warn)"], manual: ["entered by hand", "var(--brass)"] };
+const SRC = { portal: ["filed online", "var(--olive)"], "pdf-text": ["from PDF text", "var(--muted)"], typed: ["typed by the filer", "var(--muted)"], ocr: ["OCR", "var(--warn)"], manual: ["entered by hand", "var(--brass)"] };
+// a report's place: a county, or the state Registry for a state late report
+const placeOf = (county) => (!county || county === "State" ? "filed with the state Registry" : `${county} County`);
+// what the filer typed into an online state late report, box by box
+const Typed = ({ t }) => (
+  <div>
+    <div className="sub" style={{ marginBottom: 6 }}>What the filer typed into the Registry’s form. The reader works from this text.</div>
+    {[["contributions", "Direct contributions"], ["inkind", "In-kind contributions"], ["loans", "Loans"], ["expenditures", "Expenditures (not read)"], ["obligations", "Obligations (not read)"]].map(([k, label]) => (
+      <div key={k} style={{ marginBottom: 10 }}><div style={{ fontSize: 12, fontWeight: 600 }}>{label}</div>
+        <pre style={{ whiteSpace: "pre-wrap", wordBreak: "break-word", margin: "4px 0 0", padding: 10, background: "var(--ink)", border: "1px solid var(--line)", borderRadius: "var(--radius-sm)", fontSize: 12.5, fontFamily: "var(--font-ui)", maxHeight: 260, overflowY: "auto" }}>{t[k] || "(left empty)"}</pre></div>))}
+  </div>
+);
 // counted on two matching readings although the page prints no total to check against
 const NoTotalPill = ({ n }) => <span className="tx-pill" style={{ borderColor: "var(--warn)", color: "var(--warn)" }} title="Two readings agree on the name and the amount, but the page has no printed total to check them against.">{n > 1 ? `${n} without a page total` : "no page total"}</span>;
 const fmtDay = (t) => new Date(t).toLocaleDateString([], { month: "short", day: "numeric" });
@@ -160,7 +172,7 @@ function DocReview({ docId, onClose, onChanged }) {
   return (
     <div className="tx-panel" style={{ borderTop: "3px solid var(--brass)" }}>
       <div style={{ display: "flex", justifyContent: "space-between", gap: 10, alignItems: "baseline", flexWrap: "wrap" }}>
-        <h3 style={{ margin: 0 }}>{doc.filer || "Unlisted filer"} <span className="sub" style={{ fontFamily: "var(--font-ui)", fontWeight: 400 }}>· {doc.name || doc.type} · filed {doc.submitted || "—"} · {doc.county} County</span></h3>
+        <h3 style={{ margin: 0 }}>{doc.filer || "Unlisted filer"} <span className="sub" style={{ fontFamily: "var(--font-ui)", fontWeight: 400 }}>· {doc.state ? doc.type : doc.name || doc.type} · filed {doc.submitted || "—"} · {placeOf(doc.county)}</span></h3>
         <span style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
           <a className="fec-extlink" href={`/api/tn/local/doc/${doc.id}/pdf`} target="_blank" rel="noopener noreferrer">Open the PDF ↗</a>
           {doc.status !== "reading" && <button className="fec-btn ghost sm" disabled={busy} onClick={() => act(() => post(`/api/tn/local/doc/${doc.id}/read`))}>{doc.status === "done" ? "Read again" : "Read this report"}</button>}
@@ -170,9 +182,10 @@ function DocReview({ docId, onClose, onChanged }) {
       {err && <div className="fec-error" role="alert">{err}</div>}
       <div className="sub" style={{ marginTop: 6 }}>
         {doc.status === "reading" ? <span className="fec-spin">The reader is working on this report</span>
-          : doc.status === "done" ? <>Read {timeAgo(doc.extractedAt)} from {doc.method === "text" ? "the PDF’s text" : doc.method === "ocr" ? "a scan (OCR)" : "text and scanned pages"} · {pages} page{pages === 1 ? "" : "s"}{doc.periodStart ? ` · covers ${doc.periodStart} to ${doc.periodEnd}` : ""}</>
+          : doc.status === "done" ? <>Read {timeAgo(doc.extractedAt)} from {doc.method === "typed" ? "what the filer typed" : doc.method === "text" ? "the PDF’s text" : doc.method === "ocr" ? "a scan (OCR)" : "text and scanned pages"}{doc.method === "typed" ? "" : ` · ${pages} page${pages === 1 ? "" : "s"}`}{doc.periodStart ? ` · covers ${doc.periodStart} to ${doc.periodEnd}` : ""}</>
           : doc.status === "failed" ? <span style={{ color: "var(--warn)" }}>Reading failed: {doc.error}</span>
           : doc.efiled ? "Filed online — the rows below come from the county’s own data. Reading the PDF adds addresses, employers and totals."
+          : doc.state ? "Not read yet. The reader works from what the filer typed."
           : "Not read yet. This report exists only as a PDF."}
       </div>
       {t && (
@@ -270,6 +283,7 @@ function DocReview({ docId, onClose, onChanged }) {
           </div>
         </div>
         <div style={{ minWidth: 0, position: "sticky", top: 70 }}>
+          {d.typed ? <Typed t={d.typed} /> : <>
           <div style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 6 }}>
             <button className="fec-btn ghost sm" disabled={page <= 1} onClick={() => setPage(page - 1)} aria-label="Previous page">‹</button>
             <span className="sub">Page {page} of {pages}</span>
@@ -278,7 +292,7 @@ function DocReview({ docId, onClose, onChanged }) {
           </div>
           <a href={`/api/tn/local/doc/${doc.id}/pdf#page=${page}`} target="_blank" rel="noopener noreferrer">
             <img key={page} src={`/api/tn/local/doc/${doc.id}/page/${page}`} alt={`Page ${page} of the filed report`} style={{ width: "100%", border: "1px solid var(--line)", background: "#fff", display: "block" }} />
-          </a>
+          </a></>}
         </div>
       </div>
     </div>
@@ -542,8 +556,8 @@ export default function Local({ seed }) {
                 {queue?.docs.map((x) => (
                   <tr key={x.id}>
                     <td><button className="tx-linkbtn" style={{ fontWeight: 500 }} onClick={() => openDoc(x.id)}>{x.name || "Report"}</button><div className="sub">filed {x.submitted || "—"}{x.flags.length ? ` · ${x.flags.length} document-level warning${x.flags.length === 1 ? "" : "s"}` : ""}</div></td>
-                    <td>{x.filer}<div className="sub">{x.office} · {x.county} County</div></td>
-                    <td><SrcPill s={x.method === "text" ? "pdf-text" : "ocr"} /></td>
+                    <td>{x.filer}<div className="sub">{x.office} · {placeOf(x.county)}</div></td>
+                    <td><SrcPill s={x.method === "typed" ? "typed" : x.method === "text" ? "pdf-text" : "ocr"} /></td>
                     <td style={{ textAlign: "right" }}>{x.pending || ""}{x.figures === "check" && <div className="sub">report figures</div>}{!x.pending && x.figures !== "check" && x.flags.length > 0 && <div className="sub">warnings</div>}</td>
                     <td style={{ textAlign: "right", fontFamily: "var(--font-num)" }}>{x.amount ? fmtUSD(x.amount) : ""}</td>
                   </tr>
@@ -627,34 +641,50 @@ export default function Local({ seed }) {
 // =============================================================================================
 //  Late money: gifts reported in the last days before an election
 // =============================================================================================
-const BECAME = { counted: ["counted", "var(--olive)", "Counted in the totals from this report"], repeat: ["in the next report", "var(--muted)", "The same gift is in a later full report and is counted there, once"], held: ["waiting for review", "var(--warn)", "Read from a scanned page and not yet confirmed, so it is in no total"] };
-export function LateMoney({ onOpenLocal }) {
-  const [f, setF] = useState({ sub: "", year: "", q: "", min: "", sort: "" }), [view, setView] = useState("gifts"), [docId, setDocId] = useState(null), [tick, setTick] = useState(0);
-  const set = (k) => (v) => setF((x) => ({ ...x, [k]: v }));
+const BECAME = {
+  counted: ["counted", "var(--olive)", "Counted in the totals from this report"],
+  repeat: ["in the next report", "var(--muted)", "The same gift is in a later full report and is counted there, once"],
+  state: ["in state reports", "var(--muted)", "A state late report: the same gift is in the candidate’s full state reports and is counted there, once"],
+  held: ["waiting for review", "var(--warn)", "The reader was not sure of this row, so a person has to confirm it"],
+};
+export function LateMoney({ onOpenLocal, onOpenEntity }) {
+  const [f, setF] = useState({ scope: "", sub: "", year: "", q: "", min: "", sort: "" }), [view, setView] = useState("gifts"), [docId, setDocId] = useState(null), [tick, setTick] = useState(0), [asking, setAsking] = useState(false), [said, setSaid] = useState(null);
+  const set = (k) => (v) => setF((x) => ({ ...x, [k]: v, ...(k === "scope" && v === "state" ? { sub: "" } : {}) }));
   const { d, err } = useGet(`/api/tn/local/late?${qs({ ...f, q: f.q.trim().length > 1 ? f.q.trim() : "", t: tick || "" })}`);
-  const right = { textAlign: "right", fontFamily: "var(--font-num)", whiteSpace: "nowrap" }, t = d?.totals;
-  const csv = () => downloadCSV("tn-local-late-gifts.csv", ["report_filed", "gift_date", "donor", "amount", "kind", "city", "state", "employer", "occupation", "given_to", "office", "county", "status"], (d?.gifts || []).map((g) => [g.filed, g.date, g.name, g.amount, g.kind, g.city, g.state, g.employer, g.occupation, g.filer, g.office, g.county, BECAME[g.became][0]]));
+  // while state reports wait for the reader, look again now and then
+  useEffect(() => { if (!(d?.stateList?.reports?.waiting > 0) && !d?.stateList?.running) return undefined; const t = setTimeout(() => setTick((n) => n + 1), 30_000); return () => clearTimeout(t); }, [d]);
+  const right = { textAlign: "right", fontFamily: "var(--font-num)", whiteSpace: "nowrap" }, t = d?.totals, sl = d?.stateList;
+  const where = (g) => (g.stateReport || g.state === true ? "State candidate or PAC · filed with the Registry" : [g.office, g.county && `${g.county} County`].filter(Boolean).join(" · "));
+  const who = (g, isState) => (g.filerId ? <button className="tx-linkbtn" style={{ color: "var(--bone)" }} onClick={() => onOpenLocal?.(g.filerId)}>{g.filer}</button> : isState && onOpenEntity ? <button className="tx-linkbtn" style={{ color: "var(--bone)" }} onClick={() => onOpenEntity(g.filer)} title="Look this name up in the state’s records">{g.filer}</button> : g.filer);
+  const csv = () => downloadCSV("tn-late-gifts.csv", ["report_filed", "gift_date", "donor", "amount", "kind", "city", "state", "employer", "occupation", "given_to", "office", "filed_with", "status"], (d?.gifts || []).map((g) => [g.filed, g.date, g.name, g.amount, g.kind, g.city, g.state, g.employer, g.occupation, g.filer, g.office, g.stateReport ? "state Registry" : `${g.county} County`, BECAME[g.became][0]]));
   const openDoc = (id) => { setDocId(id); window.scrollTo({ top: 0, behavior: "smooth" }); };
+  const askNow = async () => { setAsking(true); setSaid(null); try { const r = await post("/api/tn/local/late/sync"); setSaid(r.error ? `The Registry could not be reached: ${r.error}` : r.added || r.changed ? `${plural(r.added, "new state late report")}${r.changed ? `, ${fmtNum(r.changed)} changed` : ""}. The reader takes them next.` : "Nothing new on the Registry’s list."); setTick((n) => n + 1); } catch (e) { setSaid(e.message); } finally { setAsking(false); } };
   return (
     <>
-      <p className="tx-lede">Large gifts that arrive in the <b>last ten days before an election</b> are reported at once on a short interim report, days before the next full report. These are the ones the county election commissions have posted.</p>
+      <p className="tx-lede">Large gifts that arrive in the <b>last ten days before an election</b> are reported at once on a short interim report, days before the next full report. County candidates file theirs with the county election commission; state candidates and PACs file with the Registry of Election Finance.</p>
       {docId && <DocReview docId={docId} onClose={() => setDocId(null)} onChanged={() => setTick((n) => n + 1)} />}
       <div className="tx-panel"><div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-        <select style={inputStyle} value={f.sub} onChange={(e) => set("sub")(e.target.value)} aria-label="County"><option value="">Every county ({fmtNum((d?.counties || []).reduce((a, c) => a + c.n, 0))} reports)</option>{(d?.counties || []).map((c) => <option key={c.sub} value={c.sub}>{c.county} ({c.n})</option>)}</select>
+        <div className="tx-seg" role="group" aria-label="Filed with">{[["", "County and state"], ["county", "County"], ["state", "State"]].map(([v, l]) => <button key={v} aria-pressed={f.scope === v} onClick={() => set("scope")(v)}>{l}</button>)}</div>
+        {f.scope !== "state" && <select style={inputStyle} value={f.sub} onChange={(e) => set("sub")(e.target.value)} aria-label="County"><option value="">Every county ({fmtNum((d?.counties || []).reduce((a, c) => a + c.n, 0))} reports)</option>{(d?.counties || []).map((c) => <option key={c.sub} value={c.sub}>{c.county} ({c.n})</option>)}</select>}
         <select style={inputStyle} value={f.year} onChange={(e) => set("year")(e.target.value)} aria-label="Year filed"><option value="">Every year</option>{(d?.years || []).map((y) => <option key={y} value={y}>{y}</option>)}</select>
         <div className="tx-seg" role="group" aria-label="Show">{[["gifts", "Gifts"], ["reports", "Reports"]].map(([v, l]) => <button key={v} aria-pressed={view === v} onClick={() => setView(v)}>{l}</button>)}</div>
         {view === "gifts" && <><input style={{ ...inputStyle, width: 180 }} value={f.q} onChange={(e) => set("q")(e.target.value)} placeholder="Donor name" aria-label="Donor name" />
           <select style={inputStyle} value={f.min} onChange={(e) => set("min")(e.target.value)} aria-label="Smallest gift"><option value="">Any amount</option><option value="1000">$1,000 and up</option><option value="2500">$2,500 and up</option><option value="5000">$5,000 and up</option></select>
           <select style={inputStyle} value={f.sort} onChange={(e) => set("sort")(e.target.value)} aria-label="Order"><option value="">Newest report first</option><option value="amount">Largest first</option></select></>}
-      </div></div>
+      </div>
+      {sl && <div className="sub" style={{ marginTop: 10, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+        <span>State late reports: {fmtNum(sl.reports?.n || 0)} on file{sl.reports?.waiting ? `, ${fmtNum(sl.reports.waiting)} waiting for the reader` : ""}{sl.reports?.failed ? `, ${fmtNum(sl.reports.failed)} could not be read` : ""}. The Registry’s list is checked every six hours{sl.at ? `; last checked ${timeAgo(sl.at)}` : "; not checked yet"}.</span>
+        <button className="tx-linkbtn" disabled={asking || sl.running} onClick={askNow}>{asking || sl.running ? "Checking…" : "Check now"}</button>
+        {sl.error && <span style={{ color: "var(--warn)" }}>Last check failed: {sl.error}</span>}{said && <span role="status">{said}</span>}
+      </div>}</div>
       {err && <div className="fec-error" role="alert">{err}</div>}
       {!d && !err && <div className="fec-empty"><span className="fec-spin">Reading the late reports</span></div>}
       {d && <>
         <div className="tx-kpis">
-          <div className="tx-kpi"><span>Late reports</span><b>{fmtNum(t.reports)}</b><small>{fmtNum(t.read)} read{t.unread ? `, ${fmtNum(t.unread)} waiting for the reader` : ""}{t.failed ? `, ${fmtNum(t.failed)} could not be read` : ""}</small></div>
+          <div className="tx-kpi"><span>Late reports</span><b>{fmtNum(t.reports)}</b><small>{f.scope ? "" : `${fmtNum(t.stateReports)} state, ${fmtNum(t.reports - t.stateReports)} county · `}{fmtNum(t.read)} read{t.unread ? `, ${fmtNum(t.unread)} waiting for the reader` : ""}{t.failed ? `, ${fmtNum(t.failed)} could not be read` : ""}</small></div>
           <div className="tx-kpi"><span>Late gifts and loans</span><b>{fmtUSD(t.amount)}</b><small>{plural(t.gifts, "gift")}{f.q.trim().length > 1 || f.min ? " matching" : ""}</small></div>
-          <div className="tx-kpi"><span>Waiting for review</span><b>{fmtUSD(t.heldAmount)}</b><small>{plural(t.held, "gift")} read from scanned pages</small></div>
-          <div className="tx-kpi"><span>Also in a later report</span><b>{fmtNum(t.repeat)}</b><small>counted there, not twice</small></div>
+          <div className="tx-kpi"><span>Waiting for review</span><b>{fmtUSD(t.heldAmount)}</b><small>{plural(t.held, "gift")} the reader was not sure of</small></div>
+          <div className="tx-kpi"><span>Counted elsewhere</span><b>{fmtNum(t.repeat + t.state)}</b><small>{fmtNum(t.state)} in state reports, {fmtNum(t.repeat)} in a later county report; never twice</small></div>
         </div>
         {view === "gifts" && (!d.gifts.length ? <div className="fec-empty">No late gift matches.</div> :
           <div className="tx-panel" style={{ padding: 0, overflow: "hidden" }}><div className="fec-table-wrap"><table className="fec-table">
@@ -663,18 +693,18 @@ export function LateMoney({ onOpenLocal }) {
               <td style={{ whiteSpace: "nowrap" }}><button className="tx-linkbtn" onClick={() => openDoc(g.docId)} title="Open the report">{g.filed || "undated"}</button>{g.date && g.date !== g.filed && <div className="sub">gift dated {g.date}</div>}</td>
               <td>{g.name}<div className="sub">{[g.kind === "loan" ? "loan" : g.kind === "inkind" ? "in kind" : "", [g.city, g.state].filter(Boolean).join(", "), [g.occupation, g.employer].filter(Boolean).join(", ")].filter(Boolean).join(" · ")}</div></td>
               <td style={right}>{fmtUSD(g.amount)}</td>
-              <td>{g.filerId ? <button className="tx-linkbtn" style={{ color: "var(--bone)" }} onClick={() => onOpenLocal?.(g.filerId)}>{g.filer}</button> : g.filer}<div className="sub">{[g.office, g.county && `${g.county} County`].filter(Boolean).join(" · ")}</div></td>
+              <td>{who(g, g.stateReport)}<div className="sub">{where(g)}</div></td>
               <td><span className="tx-pill" style={{ borderColor: BECAME[g.became][1], color: BECAME[g.became][1] }} title={BECAME[g.became][2]}>{BECAME[g.became][0]}</span></td></tr>)}</tbody></table></div></div>)}
         {view === "gifts" && t.gifts > d.gifts.length && <div className="tx-note">The first {fmtNum(d.gifts.length)} of {fmtNum(t.gifts)} gifts are listed; the totals above count all of them.</div>}
         {view === "reports" && (!d.reports.length ? <div className="fec-empty">No late report matches.</div> :
-          <div className="tx-panel" style={{ padding: 0, overflow: "hidden" }}><div className="fec-table-wrap"><table className="fec-table">
+          <div className="tx-panel" style={{ padding: 0, overflow: "hidden" }}><div className="fec-table-wrap" style={{ maxHeight: 900, overflowY: "auto" }}><table className="fec-table">
             <thead><tr><th>Filed</th><th>Candidate or committee</th><th style={{ textAlign: "right" }}>Gifts listed</th><th style={{ textAlign: "right" }}>Total</th><th style={{ textAlign: "right" }}>Largest</th><th>Reading</th></tr></thead>
             <tbody>{d.reports.map((r) => <tr key={r.id}>
               <td style={{ whiteSpace: "nowrap" }}><button className="tx-linkbtn" onClick={() => openDoc(r.id)}>{r.filed || "undated"}</button></td>
-              <td>{r.filerId ? <button className="tx-linkbtn" style={{ color: "var(--bone)" }} onClick={() => onOpenLocal?.(r.filerId)}>{r.filer}</button> : r.filer}<div className="sub">{[r.office, r.county && `${r.county} County`].filter(Boolean).join(" · ")}</div></td>
+              <td>{who(r, r.state)}<div className="sub">{where(r)}</div></td>
               <td style={right}>{r.gifts || "—"}</td><td style={right}>{r.gifts ? fmtUSD(r.total) : "—"}</td><td style={right}>{r.gifts ? fmtUSD(r.biggest) : "—"}</td>
               <td className="sub">{r.efiled ? "filed online" : r.status === "done" ? (r.held ? `read, ${plural(r.held, "row")} waiting for review` : r.gifts ? "read" : "read, no gifts listed") : r.status === "failed" ? "could not be read" : r.status === "reading" ? "being read" : "waiting for the reader"}</td></tr>)}</tbody></table></div></div>)}
-        <div className="tx-note">County and city reports only, from the counties whose election commission posts them online. A late gift is usually listed again in the candidate’s next full report; it is counted once, there, and marked here as “in the next report”. Gifts read from scanned pages wait for review before they count. State candidates’ late reports are kept by the Registry of Election Finance and are not in this list. <button className="tx-linkbtn" onClick={csv}>CSV</button></div>
+        <div className="tx-note">County reports come from the counties whose election commission posts them online. State reports are the ones filed online with the Registry of Election Finance since 2022; the reader works from what each filer typed, and reads the gifts, in-kind gifts and loans (not the spending). A late gift is listed again in the next full report: a county one is counted once, there; a state one is counted in the candidate’s own state reports and never here. Rows the reader was not sure of wait for review. State late reports filed on paper are not in this list. <button className="tx-linkbtn" onClick={csv}>CSV</button></div>
       </>}
     </>
   );

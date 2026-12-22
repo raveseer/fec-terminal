@@ -19,9 +19,10 @@ import express from "express";
 import path from "node:path";
 import { rawDb, settingGet, settingSet, alertAdd } from "./db.js";
 import { TN_COUNTIES } from "./tnx.js";
-import { readDocument, renderPage, toolsAvailable, ollamaUp, inReadingHours, modelLoads, installedModels, holdOverReport, NO_TOTAL } from "./localread.js";
+import { readDocument, readTyped, renderPage, toolsAvailable, ollamaUp, inReadingHours, modelLoads, installedModels, holdOverReport, NO_TOTAL } from "./localread.js";
 import { shared } from "./sharedmodel.js";
 import { createAsked } from "./asked.js";
+import { STATE_LATE, LATE_URL, COUNTED_BY_STATE, lateDocId, lateIdOf, parseLateList, lateEmpty, typedBlank } from "./statelate.js";
 
 const API = "https://ecf-api.easyvoteapp.com";
 const UA = "fec-terminal/4.2 (personal campaign-finance research)";
@@ -99,7 +100,8 @@ export function dueForSync(list, now = Date.now(), tried = new Map(), { every = 
   return list.filter((s) => s.customer_id && now - (s.synced_at || 0) > every && now - (tried.get(s.sub) || 0) > retry).map((s) => s.sub);
 }
 
-export function registerLocal(app) {
+// `askFn` stands in for the reading model in a test
+export function registerLocal(app, { askFn = null } = {}) {
   const fail = (res, code, message) => res.status(code).json({ error: { message } });
   const db = rawDb();
   if (!db) { app.all("/api/tn/local*", (_q, res) => fail(res, 503, "Local filings need the SQLite store.")); return { sync: async () => ({}), state: {} }; }
@@ -136,6 +138,9 @@ export function registerLocal(app) {
   const seed = db.prepare("INSERT OR IGNORE INTO local_source (sub, customer_id, county) VALUES (?, ?, ?)");
   for (const [sub, cid, county] of KNOWN_SOURCES) seed.run(sub, cid, county);
   seed.run(UPLOADS, "", "Uploaded");
+  // state late reports (statelate.js): a stand-in source with no portal, and the text each filer typed
+  seed.run(STATE_LATE, "", "State");
+  db.exec("CREATE TABLE IF NOT EXISTS tn_late_report (id TEXT PRIMARY KEY, name TEXT, entered TEXT, submitted TEXT, body TEXT NOT NULL, first_seen INTEGER NOT NULL, fetched_at INTEGER NOT NULL)");
   try { db.exec("ALTER TABLE local_doc ADD COLUMN needs_review INTEGER DEFAULT 0"); } catch { /* already there */ }
   // a crash mid-read leaves rows marked as in progress
   db.exec("UPDATE local_doc SET extract_status = 'none' WHERE extract_status IN ('queued','reading')");
@@ -395,6 +400,54 @@ export function registerLocal(app) {
   // =====================================================================================
   //  PDF cache
   // =====================================================================================
+  // =====================================================================================
+  //  State late reports: the Registry's list, checked on a schedule (statelate.js)
+  // =====================================================================================
+  const lateState = { running: false, error: null, added: 0, changed: 0 };
+  function lateBody(docId) { try { return JSON.parse(db.prepare("SELECT body FROM tn_late_report WHERE id = ?").get(lateIdOf(docId))?.body || "null"); } catch { return null; } }
+  // One request brings the whole list. A report not seen before becomes a document for the reader; one
+  // whose text has changed is read again; one that lists no money in is stored as read, with nothing in it.
+  // `json` is the Registry's answer, for a test or a trial; without it the Registry is asked.
+  async function syncStateLate({ json = null } = {}) {
+    if (lateState.running) return { error: "Already running." };
+    Object.assign(lateState, { running: true, error: null });
+    try {
+      const list = parseLateList(json || await lateGet("/becf/search.json", { body: { candidate_or_committee_name: "" } }));
+      if (!list.length) throw new Error("The Registry’s list of late reports came back empty.");
+      const now = Date.now();
+      let added = 0, changed = 0;
+      tx(() => {
+        const old = db.prepare("SELECT body FROM tn_late_report WHERE id = ?");
+        const put = db.prepare("INSERT INTO tn_late_report (id, name, entered, submitted, body, first_seen, fetched_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, entered = excluded.entered, submitted = excluded.submitted, body = excluded.body, fetched_at = excluded.fetched_at");
+        const doc = db.prepare("INSERT INTO local_doc (doc_id, filer_id, sub, name, doc_type, kind, submitted, efiled, extract_status, extract_method, pages, flags, first_seen, extracted_at) VALUES (?, NULL, ?, ?, 'Interim report filed online', 'interim', ?, 0, ?, ?, ?, ?, ?, ?) ON CONFLICT(doc_id) DO NOTHING");
+        const again = db.prepare("UPDATE local_doc SET extract_status = 'none', name = ?, submitted = ? WHERE doc_id = ? AND extract_status IN ('done','failed')");
+        for (const x of list) {
+          const body = JSON.stringify(x.body), was = old.get(x.id), empty = lateEmpty(x.body);
+          put.run(x.id, x.name, x.entered, x.submitted, body, now, now);
+          if (!was) { doc.run(lateDocId(x.id), STATE_LATE, x.name, x.submitted, empty ? "done" : "none", empty ? "typed" : null, empty ? 1 : null, empty ? "[]" : null, now, empty ? now : null); added++; }
+          else if (was.body !== body) { again.run(x.name, x.submitted, lateDocId(x.id)); changed++; }
+        }
+        db.prepare("UPDATE local_source SET docs = (SELECT COUNT(*) FROM local_doc WHERE sub = ?), synced_at = ?, error = NULL WHERE sub = ?").run(STATE_LATE, now, STATE_LATE);
+      });
+      settingSet("stateLateAt", String(now));
+      Object.assign(lateState, { added, changed });
+      if (added || changed) console.log(`[state late] ${added} new late report${added === 1 ? "" : "s"}${changed ? `, ${changed} changed` : ""} of ${list.length} on the Registry’s list`);
+      return { ok: true, listed: list.length, added, changed };
+    } catch (e) {
+      lateState.error = e.message;
+      try { db.prepare("UPDATE local_source SET error = ? WHERE sub = ?").run(String(e.message).slice(0, 300), STATE_LATE); } catch { /* closing */ }
+      console.warn("[state late]", e.message);
+      return { error: e.message };
+    } finally { lateState.running = false; }
+  }
+  const lateStatus = () => ({ at: Number(settingGet("stateLateAt") || 0) || null, running: lateState.running, error: lateState.error, added: lateState.added, source: `${LATE_URL}/public/searchbecf`,
+    reports: db.prepare("SELECT COUNT(*) n, SUM(extract_status = 'done') read, SUM(extract_status = 'none') waiting, SUM(extract_status = 'failed') failed FROM local_doc WHERE sub = ?").get(STATE_LATE) });
+
+  async function lateGet(pathname, { binary = false, body = null } = {}) {
+    const r = await fetch(`${LATE_URL}${pathname}`, { method: body ? "POST" : "GET", headers: { "user-agent": UA, accept: binary ? "application/pdf" : "application/json", ...(body ? { "content-type": "application/json;charset=UTF-8" } : {}) }, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(120_000) });
+    if (!r.ok) throw new Error(`${new URL(LATE_URL).hostname} → HTTP ${r.status}`);
+    return binary ? Buffer.from(await r.arrayBuffer()) : r.json();
+  }
   async function pdfPath(doc) {
     if (doc.sub === UPLOADS) {
       const up0 = path.join(UPLOAD_DIR, `${doc.doc_id}.pdf`);
@@ -404,8 +457,8 @@ export function registerLocal(app) {
     fs.mkdirSync(PDF_DIR, { recursive: true });
     const file = path.join(PDF_DIR, `${doc.doc_id}.pdf`);
     if (fs.existsSync(file) && fs.statSync(file).size > 500) { const t = new Date(); try { fs.utimesSync(file, t, t); } catch { /* read-only */ } return file; }
-    const buf = await ev(doc.sub, `/documents/${doc.doc_id}/viewfinalredactedpdf`, { binary: true });
-    if (buf.subarray(0, 4).toString("latin1") !== "%PDF") throw new Error("The portal did not return a PDF for this document.");
+    const buf = doc.sub === STATE_LATE ? await lateGet(`/becf/pdfview/${encodeURIComponent(lateIdOf(doc.doc_id))}`, { binary: true }) : await ev(doc.sub, `/documents/${doc.doc_id}/viewfinalredactedpdf`, { binary: true });
+    if (buf.subarray(0, 4).toString("latin1") !== "%PDF") throw new Error(doc.sub === STATE_LATE ? "The Registry did not return a PDF for this report." : "The portal did not return a PDF for this document.");
     fs.writeFileSync(file, buf);
     prunePdfs();
     return file;
@@ -454,7 +507,8 @@ export function registerLocal(app) {
 
   function storeReading(doc, out) {
     tx(() => {
-      db.prepare("DELETE FROM local_item WHERE doc_id = ? AND source != 'portal' AND review NOT IN ('approved','edited','rejected')").run(doc.doc_id);
+      // (a state late row a person has ruled on is kept as well: it stands as 'repeat' with the time of the ruling)
+      db.prepare("DELETE FROM local_item WHERE doc_id = ? AND source != 'portal' AND review NOT IN ('approved','edited','rejected') AND NOT (review = 'repeat' AND reviewed_at IS NOT NULL)").run(doc.doc_id);
       const reviewed = new Set(db.prepare("SELECT kind, norm, amount, date FROM local_item WHERE doc_id = ? AND source != 'portal'").all(doc.doc_id).map((r) => `${r.kind}|${r.norm}|${r.amount}|${r.date}`));
       const portal = db.prepare("SELECT id, kind, norm, amount, date FROM local_item WHERE doc_id = ? AND source = 'portal'").all(doc.doc_id);
       const used = new Set();
@@ -483,7 +537,7 @@ export function registerLocal(app) {
           r.flags = [...r.flags, "not_in_portal_data"]; r.review = "pending";
         }
         if (reviewed.has(`${r.kind}|${norm}|${r.amount}|${r.date}`)) continue; // a person already ruled on this row
-        ins.run(doc.doc_id, doc.sub, doc.filer_id, r.kind, r.name, norm, filer?.display || null, filer?.office || null, r.date, r.amount, r.source || (out.method === "text" ? "pdf-text" : "ocr"),
+        ins.run(doc.doc_id, doc.sub, doc.filer_id, r.kind, r.name, norm, filer?.display || (doc.sub === STATE_LATE ? doc.name : null), filer?.office || null, r.date, r.amount, r.source || (out.method === "text" ? "pdf-text" : "ocr"),
           r.address, r.city, r.state, r.zip, r.occupation, r.employer, r.purpose, r.page, r.confidence, JSON.stringify(r.flags), r.review);
       }
       if (unmatched) docFlags.push(`${unmatched} row${unmatched === 1 ? "" : "s"} read from the PDF are not in the portal's data`);
@@ -498,11 +552,16 @@ export function registerLocal(app) {
   async function readOne(doc) {
     db.prepare("UPDATE local_doc SET extract_status = 'reading' WHERE doc_id = ?").run(doc.doc_id);
     try {
-      const file = await pdfPath(doc);
+      // a state late report is read from what the filer typed; everything else from its PDF
+      const typed = doc.sub === STATE_LATE ? lateBody(doc.doc_id) : null;
+      if (doc.sub === STATE_LATE && !typed) throw new Error("The text of this late report is no longer on file.");
+      const file = typed ? null : await pdfPath(doc);
       await shared.model(); // a switch made in the other program is followed from the next report on
       const m = models();
-      const out = await readDocument(file, { models: m, isStopped: () => reader.stop, askOpts: await askOptsFor(m) });
+      const out = typed ? await readTyped(typed, { models: m, isStopped: () => reader.stop, askOpts: await askOptsFor(m), blank: typedBlank, ...(askFn ? { askFn } : {}) }) : await readDocument(file, { models: m, isStopped: () => reader.stop, askOpts: await askOptsFor(m) });
       if (out.stopped) { db.prepare("UPDATE local_doc SET extract_status = 'none' WHERE doc_id = ?").run(doc.doc_id); return null; }
+      // never counted here: the same gift is in the candidate's full state report
+      if (typed) for (const r of out.rows) if (r.review === "ok") { r.review = "repeat"; r.flags = [...r.flags, COUNTED_BY_STATE]; }
       storeReading(doc, out);
       if (doc.filer_id) { try { markRepeats({ filerId: doc.filer_id }); } catch (e) { console.warn("[local repeats]", e.message); } }
       return out;
@@ -587,15 +646,15 @@ export function registerLocal(app) {
     if (!includeEfiled) where.push("efiled = 0");
     if (/^\d{4}-\d{2}-\d{2}$/.test(since)) { limits.push("submitted >= ?"); limitArgs.push(since); }
     if (limits.length) { // the background reader reads a followed account in full, whatever its date or county
-      where.push(auto ? `((${limits.join(" AND ")}) OR filer_id IN (SELECT value FROM json_each(?)))` : limits.join(" AND "));
-      args.push(...limitArgs, ...(auto ? [followJson()] : []));
+      where.push(auto ? `((${limits.join(" AND ")}) OR filer_id IN (SELECT value FROM json_each(?)) OR sub = ?)` : limits.join(" AND "));
+      args.push(...limitArgs, ...(auto ? [followJson(), STATE_LATE] : []));
     }
     return { where: where.join(" AND "), args };
   }
   // followed accounts, then the user's own counties, then the rest; newest first within each
   const queueOrder = () => {
     const home = homeSubs();
-    return { order: `CASE WHEN filer_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END, efiled ASC, ${home.length ? `CASE WHEN sub IN (${home.map(() => "?").join(",")}) THEN 0 ELSE 1 END` : "0"}, submitted DESC, doc_id`, args: [followJson(), ...home] };
+    return { order: `CASE WHEN filer_id IN (SELECT value FROM json_each(?)) THEN 0 ELSE 1 END, CASE WHEN kind = 'interim' THEN 0 ELSE 1 END, efiled ASC, ${home.length ? `CASE WHEN sub IN (${home.map(() => "?").join(",")}) THEN 0 ELSE 1 END` : "0"}, submitted DESC, doc_id`, args: [followJson(), ...home] };
   };
   function pickDocs(o) {
     if (o.docIds?.length) return db.prepare(`SELECT * FROM local_doc WHERE doc_id IN (${o.docIds.map(() => "?").join(",")})`).all(...o.docIds);
@@ -745,7 +804,7 @@ export function registerLocal(app) {
     const pending = reviewCounts(), pendingDocs = reviewDocs();
     const read = Object.fromEntries(db.prepare("SELECT sub, SUM(extract_status = 'done') done, SUM(kind IN ('cfd','interim')) reports, SUM(kind IN ('cfd','interim') AND efiled = 0) paper, SUM(extract_status = 'failed') failed FROM local_doc GROUP BY sub").all().map((r) => [r.sub, r]));
     res.json({
-      sources: sources().map((s) => ({ sub: s.sub, county: s.county, syncedAt: s.synced_at, error: s.error, filers: s.filers, docs: s.docs, contribs: s.contribs, dists: s.dists,
+      sources: sources().filter((s) => s.sub !== STATE_LATE).map((s) => ({ sub: s.sub, county: s.county, syncedAt: s.synced_at, error: s.error, filers: s.filers, docs: s.docs, contribs: s.contribs, dists: s.dists,
         reports: read[s.sub]?.reports || 0, paper: read[s.sub]?.paper || 0, read: read[s.sub]?.done || 0, failed: read[s.sub]?.failed || 0, pending: pending[s.sub] || 0, reviewDocs: pendingDocs[s.sub] || 0,
         url: s.customer_id ? `https://${s.sub}.easyvotecampaignfinance.com/home/publicfilings` : null, uploads: !s.customer_id })),
       sync: { running: state.running, done: state.done, total: state.total, current: state.current, errors: state.errors.slice(0, 5), at: Number(settingGet("localSyncAt") || 0) || null },
@@ -859,31 +918,38 @@ export function registerLocal(app) {
   });
 
   // ---- late money: the short reports filed in the last days before an election ----
-  // A gift listed there is usually repeated in the next full report, where it is counted; here every late
-  // gift is shown once with what became of it: counted, counted in the later report, or waiting for review.
+  // County reports come from the portals, state ones from the Registry's list. A late gift is usually
+  // repeated in the next full report, where it is counted; here every late gift is shown once with what
+  // became of it: counted, counted elsewhere (a later county report, or the state's own reports), or
+  // waiting for review.
   app.get("/api/tn/local/late", (req, res) => {
-    const sub = qstr(req.query.sub), year = /^\d{4}$/.test(qstr(req.query.year)) ? qstr(req.query.year) : "", words = normName(qstr(req.query.q)).split(" ").filter(Boolean).slice(0, 4), min = Math.max(0, Number(req.query.min) || 0);
+    const sub = qstr(req.query.sub), scope = ["state", "county"].includes(req.query.scope) ? req.query.scope : "", year = /^\d{4}$/.test(qstr(req.query.year)) ? qstr(req.query.year) : "", words = normName(qstr(req.query.q)).split(" ").filter(Boolean).slice(0, 4), min = Math.max(0, Number(req.query.min) || 0);
     const where = ["d.kind = 'interim'"], args = [];
-    if (sub) { where.push("d.sub = ?"); args.push(sub); }
+    if (scope === "state") { where.push("d.sub = ?"); args.push(STATE_LATE); }
+    else if (sub) { where.push("d.sub = ?"); args.push(sub); }
+    else if (scope === "county") { where.push("d.sub != ?"); args.push(STATE_LATE); }
     if (year) { where.push("substr(d.submitted, 1, 4) = ?"); args.push(year); }
     const w = where.join(" AND "), round = (v) => Math.round(v * 100) / 100;
     const docs = db.prepare(`SELECT d.doc_id id, d.sub, d.filer_id filerId, d.name, d.submitted filed, d.efiled, d.extract_status status, COALESCE(f.display, d.name) filer, f.office, COALESCE(f.county, s.county) county
-      FROM local_doc d JOIN local_source s ON s.sub = d.sub LEFT JOIN local_filer f ON f.filer_id = d.filer_id WHERE ${w} ORDER BY d.submitted DESC, d.doc_id`).all(...args).map((d) => ({ ...d, efiled: !!d.efiled, gifts: 0, total: 0, biggest: 0, held: 0 }));
-    const byDoc = new Map(docs.map((d) => [d.id, d])), gifts = [], t = { gifts: 0, amount: 0, counted: 0, repeat: 0, held: 0, heldAmount: 0 };
+      FROM local_doc d JOIN local_source s ON s.sub = d.sub LEFT JOIN local_filer f ON f.filer_id = d.filer_id WHERE ${w} ORDER BY d.submitted DESC, d.doc_id`).all(...args).map((d) => ({ ...d, state: d.sub === STATE_LATE, county: d.sub === STATE_LATE ? null : d.county, efiled: !!d.efiled, gifts: 0, total: 0, biggest: 0, held: 0 }));
+    const byDoc = new Map(docs.map((d) => [d.id, d])), gifts = [], t = { gifts: 0, amount: 0, counted: 0, repeat: 0, state: 0, held: 0, heldAmount: 0 };
     for (const i of db.prepare(`SELECT i.id, i.doc_id docId, i.kind, i.name, i.norm, i.date, i.amount, i.city, i.state, i.employer, i.occupation, i.review FROM local_item i JOIN local_doc d ON d.doc_id = i.doc_id
       WHERE ${w} AND i.kind IN ('contribution','inkind','loan') AND i.review != 'rejected'`).iterate(...args)) {
-      const d = byDoc.get(i.docId), state = i.review === "repeat" ? "repeat" : i.review === "pending" ? "held" : "counted";
+      const d = byDoc.get(i.docId);
       if (!d) continue;
-      d.gifts++; d.total += i.amount; if (i.amount > d.biggest) d.biggest = i.amount; if (state === "held") d.held++;
+      const became = i.review === "pending" ? "held" : d.state ? "state" : i.review === "repeat" ? "repeat" : "counted";
+      d.gifts++; d.total += i.amount; if (i.amount > d.biggest) d.biggest = i.amount; if (became === "held") d.held++;
       if (i.amount < min || !words.every((x) => (i.norm || "").includes(x))) continue;
-      t.gifts++; t.amount += i.amount; t[state]++; if (state === "held") t.heldAmount += i.amount;
-      gifts.push({ id: i.id, docId: i.docId, kind: i.kind, name: i.name, date: i.date, amount: i.amount, city: i.city, state: i.state, employer: i.employer, occupation: i.occupation, became: state, filer: d.filer, filerId: d.filerId, office: d.office, county: d.county, filed: d.filed });
+      t.gifts++; t.amount += i.amount; t[became]++; if (became === "held") t.heldAmount += i.amount;
+      gifts.push({ id: i.id, docId: i.docId, kind: i.kind, name: i.name, date: i.date, amount: i.amount, city: i.city, state: i.state, employer: i.employer, occupation: i.occupation, became, filer: d.filer, filerId: d.filerId, office: d.office, county: d.county, stateReport: d.state, filed: d.filed });
     }
     gifts.sort(qstr(req.query.sort) === "amount" ? (a, b) => b.amount - a.amount : (a, b) => String(b.filed || "").localeCompare(String(a.filed || "")) || b.amount - a.amount);
-    res.json({ reports: docs.map((d) => ({ ...d, total: round(d.total) })), gifts: gifts.slice(0, 500), totals: { ...t, amount: round(t.amount), heldAmount: round(t.heldAmount), reports: docs.length, read: docs.filter((d) => d.status === "done" || d.efiled).length, unread: docs.filter((d) => d.status === "none" && !d.efiled).length, failed: docs.filter((d) => d.status === "failed").length },
-      counties: db.prepare("SELECT d.sub, s.county, COUNT(*) n FROM local_doc d JOIN local_source s ON s.sub = d.sub WHERE d.kind = 'interim' GROUP BY d.sub ORDER BY n DESC").all(),
-      years: db.prepare("SELECT DISTINCT substr(submitted, 1, 4) y FROM local_doc WHERE kind = 'interim' AND submitted IS NOT NULL ORDER BY y DESC").all().map((r) => r.y).filter((y) => /^\d{4}$/.test(y)) });
+    res.json({ reports: docs.map((d) => ({ ...d, total: round(d.total) })), gifts: gifts.slice(0, 500), totals: { ...t, amount: round(t.amount), heldAmount: round(t.heldAmount), reports: docs.length, stateReports: docs.filter((d) => d.state).length, read: docs.filter((d) => d.status === "done" || d.efiled).length, unread: docs.filter((d) => (d.status === "none" || d.status === "reading") && !d.efiled).length, failed: docs.filter((d) => d.status === "failed").length },
+      counties: db.prepare("SELECT d.sub, s.county, COUNT(*) n FROM local_doc d JOIN local_source s ON s.sub = d.sub WHERE d.kind = 'interim' AND d.sub != ? GROUP BY d.sub ORDER BY n DESC").all(STATE_LATE),
+      years: db.prepare("SELECT DISTINCT substr(submitted, 1, 4) y FROM local_doc WHERE kind = 'interim' AND submitted IS NOT NULL ORDER BY y DESC").all().map((r) => r.y).filter((y) => /^\d{4}$/.test(y)), stateList: lateStatus() });
   });
+  // ask the Registry for its list now, instead of waiting for the next scheduled look
+  app.post("/api/tn/local/late/sync", async (_req, res) => { const r = await syncStateLate(); if (r.ok && (r.added || r.changed)) { try { readAsked(); } catch (e) { console.warn("[local read]", e.message); } } res.json({ ...r, stateList: lateStatus() }); });
 
   // ---- one document: its rows, flags and page images ----
   const docOut = (id) => {
@@ -891,7 +957,8 @@ export function registerLocal(app) {
     if (!d) return null;
     const items = db.prepare("SELECT * FROM local_item WHERE doc_id = ? ORDER BY CASE kind WHEN 'expenditure' THEN 2 WHEN 'loan' THEN 1 ELSE 0 END, page, id").all(id)
       .map((i) => ({ ...i, flags: i.flags ? JSON.parse(i.flags) : [], original: i.original ? JSON.parse(i.original) : null }));
-    return { doc: { id: d.doc_id, filerId: d.filer_id, filer: d.filer, office: d.office, county: d.county, sub: d.sub, name: d.name, type: d.doc_type, kind: d.kind, submitted: d.submitted, efiled: !!d.efiled,
+    const late = d.sub === STATE_LATE;
+    return { typed: late ? lateBody(d.doc_id) : null, doc: { id: d.doc_id, filerId: d.filer_id, filer: d.filer || (late ? d.name : null), office: d.office || (late ? "State candidate or PAC" : null), county: d.county, state: late, sub: d.sub, name: d.name, type: d.doc_type, kind: d.kind, submitted: d.submitted, efiled: !!d.efiled,
       status: d.extract_status, method: d.extract_method, pages: d.pages, totals: d.totals ? JSON.parse(d.totals) : null, periodStart: d.period_start, periodEnd: d.period_end,
       flags: d.flags ? JSON.parse(d.flags) : [], error: d.error, extractedAt: d.extracted_at }, items };
   };
@@ -981,7 +1048,7 @@ export function registerLocal(app) {
   app.get("/api/tn/local/review", (req, res) => {
     const sub = qstr(req.query.sub);
     const args = sub ? [sub] : [];
-    const docs = db.prepare(`SELECT d.doc_id id, d.name, d.submitted, d.extract_method method, d.flags, d.totals, d.pages, f.display filer, f.office, COALESCE(f.county, s.county) county, d.filer_id filerId,
+    const docs = db.prepare(`SELECT d.doc_id id, d.name, d.submitted, d.extract_method method, d.flags, d.totals, d.pages, COALESCE(f.display, CASE WHEN d.sub = '${STATE_LATE}' THEN d.name END) filer, COALESCE(f.office, CASE WHEN d.sub = '${STATE_LATE}' THEN 'State late report' END) office, COALESCE(f.county, s.county) county, d.filer_id filerId,
         (SELECT COUNT(*) FROM local_item i WHERE i.doc_id = d.doc_id AND i.review = 'pending') pending,
         (SELECT COALESCE(SUM(amount), 0) FROM local_item i WHERE i.doc_id = d.doc_id AND i.review = 'pending') amount
       FROM local_doc d LEFT JOIN local_filer f ON f.filer_id = d.filer_id JOIN local_source s ON s.sub = d.sub
@@ -1017,7 +1084,8 @@ export function registerLocal(app) {
     if (!it) return fail(res, 404, "No such row.");
     if (it.source === "portal") return fail(res, 400, "This row came from the county's own structured data and is not editable here.");
     const now = Date.now();
-    if (action === "approve") db.prepare("UPDATE local_item SET review = 'approved', reviewed_at = ? WHERE id = ?").run(now, id);
+    const late = it.sub === STATE_LATE; // right as read, and still counted only in the state's own reports
+    if (action === "approve") db.prepare(late ? "UPDATE local_item SET review = 'repeat', reviewed_at = ? WHERE id = ?" : "UPDATE local_item SET review = 'approved', reviewed_at = ? WHERE id = ?").run(now, id);
     else if (action === "reject") db.prepare("UPDATE local_item SET review = 'rejected', reviewed_at = ? WHERE id = ?").run(now, id);
     else if (action === "reopen") db.prepare("UPDATE local_item SET review = 'pending', reviewed_at = NULL WHERE id = ?").run(id);
     else if (action === "edit") {
@@ -1030,15 +1098,15 @@ export function registerLocal(app) {
       if (!Object.keys(next).length) return fail(res, 400, "Nothing to change.");
       const original = it.original || JSON.stringify(Object.fromEntries(EDITABLE.map((k) => [k, it[k]]))); // what the machine read, kept for audit
       const merged = { ...it, ...next };
-      db.prepare(`UPDATE local_item SET ${Object.keys(next).map((k) => `${k} = ?`).join(", ")}, norm = ?, original = ?, review = 'edited', reviewed_at = ? WHERE id = ?`)
-        .run(...Object.values(next), normName(merged.name), original, now, id);
+      db.prepare(`UPDATE local_item SET ${Object.keys(next).map((k) => `${k} = ?`).join(", ")}, norm = ?, original = ?, review = ?, reviewed_at = ? WHERE id = ?`)
+        .run(...Object.values(next), normName(merged.name), original, late ? "repeat" : "edited", now, id);
     } else return fail(res, 400, "action must be approve, reject, edit or reopen.");
     res.json({ ok: true, item: db.prepare("SELECT * FROM local_item WHERE id = ?").get(id) });
   });
   app.post("/api/tn/local/doc/:id/review", (req, res) => {
     const id = up(req.params.id), action = qstr(req.body?.action);
     if (!["approve", "reject"].includes(action)) return fail(res, 400, "action must be approve or reject.");
-    const r = db.prepare("UPDATE local_item SET review = ?, reviewed_at = ? WHERE doc_id = ? AND review = 'pending'").run(action === "approve" ? "approved" : "rejected", Date.now(), id);
+    const r = db.prepare("UPDATE local_item SET review = CASE WHEN ? = 'rejected' THEN 'rejected' WHEN sub = ? THEN 'repeat' ELSE 'approved' END, reviewed_at = ? WHERE doc_id = ? AND review = 'pending'").run(action === "approve" ? "approved" : "rejected", STATE_LATE, Date.now(), id);
     res.json({ ok: true, changed: Number(r.changes) });
   });
   app.post("/api/tn/local/doc/:id/add", (req, res) => { // a row the reader missed entirely
@@ -1050,7 +1118,7 @@ export function registerLocal(app) {
     if (f.date && !/^\d{4}-\d{2}-\d{2}$/.test(f.date)) return fail(res, 400, "Date must be YYYY-MM-DD.");
     const filer = d.filer_id ? db.prepare("SELECT display, office FROM local_filer WHERE filer_id = ?").get(d.filer_id) : null;
     const r = db.prepare(`INSERT INTO local_item (doc_id, sub, filer_id, kind, name, norm, recipient, office, date, amount, source, page, confidence, flags, review, reviewed_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, 1, '["entered_by_hand"]', 'edited', ?)`).run(d.doc_id, d.sub, d.filer_id, kind, name, normName(name), filer?.display || null, filer?.office || null, f.date || null, amount, Number(f.page) || null, Date.now());
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, 1, '["entered_by_hand"]', ?, ?)`).run(d.doc_id, d.sub, d.filer_id, kind, name, normName(name), filer?.display || (d.sub === STATE_LATE ? d.name : null), filer?.office || null, f.date || null, amount, Number(f.page) || null, d.sub === STATE_LATE ? "repeat" : "edited", Date.now());
     res.json({ ok: true, id: Number(r.lastInsertRowid) });
   });
 
@@ -1115,6 +1183,11 @@ export function registerLocal(app) {
       sync({ subs }).catch((e) => console.warn("[local sync]", e.message));
     } catch (e) { console.warn("[local sync]", e.message); }
   };
+  // The Registry's list of state late reports is one small request, so it is asked for every six hours
+  // (a late report matters for days, not weeks) and a few minutes after every start.
+  const lateDue = () => { if (Date.now() - Number(settingGet("stateLateAt") || 0) > 5.5 * 3_600_000) syncStateLate().then((r) => { if (r.ok && (r.added || r.changed)) readAsked(); }).catch((e) => console.warn("[state late]", e.message)); };
+  if (!REHEARSAL) setTimeout(lateDue, Number(process.env.STATE_LATE_CHECK_MS || 240_000)).unref();
+  if (!REHEARSAL) setInterval(lateDue, 3_600_000).unref();
   if (!REHEARSAL) setTimeout(syncDue, Number(process.env.LOCAL_SYNC_CHECK_MS || 180_000)).unref();
   if (!REHEARSAL) setInterval(syncDue, 6 * 3_600_000).unref();
 
@@ -1168,5 +1241,5 @@ export function registerLocal(app) {
     return out;
   }
 
-  return { sync, state, checkHome, alertAdd, repairStored };
+  return { sync, state, checkHome, alertAdd, repairStored, syncStateLate, readOne };
 }

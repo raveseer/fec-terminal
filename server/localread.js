@@ -483,3 +483,52 @@ export async function readDocument(file, { models, isStopped = () => false, askO
   if (totals && !totals.confirmed) flags.push(totals.second ? `the two readers disagree on the summary figures (second reading: receipts ${totals.second.receipts ?? "—"}, disbursements ${totals.second.disbursements ?? "—"}, balance ${totals.second.balance ?? "—"})` : totals.source === "ocr" ? "summary figures were read by one reader only" : "a summary figure was not found in the page text");
   return { method: anyScan ? (anyText ? "mixed" : "ocr") : "text", pages, totals, periodStart, periodEnd, rows, flags };
 }
+
+// ---------- a report typed into an online form ----------
+// A state late report filed online has no pages: the filer typed each list into a box, one entry to a
+// line or several run together, with the parts in whatever order they liked. The text model lists the
+// entries, and each one must then be found in what was typed (its name and its amount), the same test a
+// PDF page with a text layer gets. A date the model gives that is not in the text is dropped.
+const TYPED = { contributions: "Direct contributions", inkind: "In-kind contributions", loans: "Loans" };
+const TYPED_PROMPT = (box, text) => `Below is what a campaign treasurer typed into the "${box}" box of a Tennessee interim (late) campaign finance report. It is free text: one entry may sit on one line or be spread over several, and its parts may come in any order.
+List every entry. Return JSON only, in this shape: {"rows":[{"name":"","amount":0,"date":"YYYY-MM-DD or null","address":"","city":"","state":"","zip":"","occupation":"","employer":""}]}
+- name: who gave the money (for a loan, who lent it), exactly as typed. A person, a company or a PAC.
+- amount: that entry's dollar amount, as a number.
+- date: the date of that entry, or null when none is typed. A two-digit year is in the 2000s.
+- Leave a field as an empty string when it is not typed. Copy; never guess, and never add an entry that is not in the text.
+- If the box holds no entry (for example "N/A", "None" or a note), return {"rows":[]}.
+
+TEXT:
+${text}`;
+// 2022-10-29 is in the text as 10/29/2022, 10-29-22, 10.29.22, Oct 29, October 29th …
+export function textHasDate(text, iso) {
+  const m = String(iso || "").match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return false;
+  const [y, mo, d] = [m[1], Number(m[2]), Number(m[3])], t = String(text || ""), month = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"][mo - 1];
+  return new RegExp(`(^|[^\\d])0?${mo}\\s?[/.\\-]\\s?0?${d}(\\s?[/.\\-]\\s?(${y}|${y.slice(2)}))?(?!\\d)`).test(t) || new RegExp(`\\b${month}[a-z]*\\.?\\s+0?${d}(st|nd|rd|th)?\\b`, "i").test(t) || new RegExp(`\\b0?${d}(st|nd|rd|th)?\\s+${month}`, "i").test(t);
+}
+// sections: { contributions, inkind, loans } as typed. `askFn` is the model; a test passes its own.
+export async function readTyped(sections, { models, isStopped = () => false, askOpts = {}, askFn = ask, blank = (t) => !String(t || "").trim() } = {}) {
+  const rows = [], flags = [];
+  let page = 0, asked = 0, answered = 0;
+  for (const [type, box] of Object.entries(TYPED)) {
+    const text = String(sections?.[type] || "").trim();
+    page++;
+    if (blank(text)) continue;
+    if (isStopped()) return { stopped: true };
+    asked++;
+    let parsed;
+    try { parsed = await askFn(models.text, TYPED_PROMPT(box, text.slice(0, 12_000)), null, askOpts); answered++; }
+    catch (e) { if (e.network) throw new Error(`The reading model did not answer (${e.message}).`); flags.push(`${box}: ${e.message}`); continue; }
+    const undated = new Set(), cleaned = cleanRows(parsed?.rows, type, 1).map((r, i) => { if (r.date && !textHasDate(text, r.date)) { undated.add(i); return { ...r, date: null }; } return r; });
+    // people type "$1000, Oct 26": a comma after an amount ends it here, where on a printed form it would run on
+    const chk = checkRows(cleaned, { scanned: false, text: text.replace(/(\d),(?=\D|$)/g, "$1 ,") });
+    chk.rows.forEach((r, i) => rows.push({ ...r, source: "typed", flags: undated.has(i) ? [...r.flags.filter((f) => f !== "no_date"), "date_not_in_text"] : r.flags }));
+    const dollars = (text.match(/\$\s?\d/g) || []).length;
+    if (parsed?.unfinished) flags.push(`${box}: the model did not finish; entries after ${cleaned[cleaned.length - 1]?.name || "the first lines"} may be missing`);
+    if (!chk.rows.length) flags.push(`${box}: no entry could be read from what was typed`);
+    else if (dollars > chk.rows.length) flags.push(`${box}: the text shows ${dollars} dollar amounts and ${chk.rows.length} ${chk.rows.length === 1 ? "entry was" : "entries were"} read`);
+  }
+  if (asked && !answered) throw new Error(`The reading model did not answer (${(flags[0] || "no reply").replace(/^[^:]+: /, "")}).`);
+  return { method: "typed", pages: 1, totals: null, periodStart: null, periodEnd: null, rows, flags };
+}
