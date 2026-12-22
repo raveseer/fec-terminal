@@ -273,6 +273,42 @@ export const css = `
   .tx-pages button { padding:6px 12px; border-radius:var(--radius-sm); }
   .tx-pages button[aria-selected="true"] { background:var(--brass); color:var(--brass-ink); font-weight:600; }
   .tx-navsel { display:none; }
+  .tx-cap { align-self:center; font-size:11px; letter-spacing:.06em; text-transform:uppercase; color:var(--muted); padding:0 4px 0 12px; white-space:nowrap; }
+  .tx-cap:first-child { padding-left:6px; }
+  .tx-where { margin:8px 2px 0; font-size:13px; color:var(--muted); }
+  /* the federal page's two lists, and the Donors tab's steps and scope */
+  .fed-mode { display:flex; gap:12px; align-items:center; flex-wrap:wrap; margin:14px 0 12px; }
+  .dn-steps { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-top:16px; font-size:14px; color:var(--bone); }
+  .dn-steps b { display:inline-flex; width:22px; height:22px; align-items:center; justify-content:center; border-radius:50%; background:var(--brass); color:var(--brass-ink); font-size:12px; margin-right:6px; }
+  .dn-steps i { color:var(--muted); font-style:normal; }
+  .dn-scope { margin-top:10px; padding:12px 14px; border:1px solid var(--line); border-radius:var(--radius-sm); background:var(--panel); font-size:13px; color:var(--muted); }
+  .dn-scope ul { list-style:none; padding:0; margin:6px 0 0; display:grid; gap:6px; }
+  .dn-scope li b { color:var(--bone); font-weight:600; }
+  .dn-scope .tx-pill { margin-right:6px; }
+  .tx-where b { color:var(--bone); font-weight:600; }
+  /* a person's page: the boxes under each person, then who they are, the money and the top donors, then sections that open */
+  .pp-people { display:grid; grid-template-columns:repeat(auto-fit, minmax(320px, 1fr)); gap:12px; margin-top:10px; }
+  .pp-person { border:1px solid var(--line); border-radius:var(--radius-sm); padding:12px 14px; background:var(--panel2); min-width:0; }
+  .pp-person-head { display:flex; justify-content:space-between; gap:10px; align-items:flex-start; flex-wrap:wrap; margin-bottom:4px; }
+  .pp-person-head b { font-family:var(--font-head); font-size:17px; }
+  .pp-acct { margin-top:6px; align-items:flex-start; font-size:13px; }
+  .pp-top { border-top:3px solid var(--brass); }
+  .pp-back { font-size:13px; }
+  .pp-title { display:flex; justify-content:space-between; gap:12px; align-items:flex-start; flex-wrap:wrap; margin-top:6px; }
+  .pp-title h2 { margin:0; font-family:var(--font-head); font-size:26px; line-height:1.15; }
+  .pp-sum { display:grid; grid-template-columns:repeat(auto-fit, minmax(170px, 1fr)); gap:10px; margin-top:12px; }
+  .pp-donors { margin-top:14px; }
+  .pp-donors h4 { margin:0 0 4px; }
+  .pp-donors ol { list-style:none; padding:0; margin:0 0 8px; max-width:660px; counter-reset:n; }
+  .pp-donors li { display:flex; gap:10px; align-items:baseline; padding:5px 0; border-bottom:1px solid var(--line-soft); font-size:14px; counter-increment:n; }
+  .pp-donors li::before { content:counter(n) "."; color:var(--muted); min-width:18px; }
+  .pp-amt { margin-left:auto; font-family:var(--font-num); color:var(--brass); white-space:nowrap; }
+  .pp-secs { margin-top:12px; border:1px solid var(--line); border-radius:var(--radius); overflow:hidden; background:var(--panel); }
+  .pp-sec { display:flex; justify-content:space-between; gap:12px; align-items:center; width:100%; text-align:left; background:none; border:none; border-bottom:1px solid var(--line-soft); padding:12px 16px; font:inherit; font-size:14px; color:var(--bone); cursor:pointer; }
+  .pp-sec:last-child { border-bottom:none; }
+  .pp-sec:hover { background:var(--panel2); }
+  .pp-sec[aria-expanded="true"] { background:var(--panel2); box-shadow:inset 3px 0 0 var(--brass); }
+  .pp-sec > span:last-child { white-space:nowrap; }
   /* the search box at the top */
   .fec-root .qf-in { width:100%; background:var(--panel); color:var(--bone); border:1px solid var(--line); padding:10px 14px; font:inherit; font-size:15px; min-height:42px; }
   .qf-list { position:absolute; top:calc(100% + 4px); left:0; right:0; z-index:40; background:var(--panel); border:1px solid var(--line); border-radius:var(--radius-sm);
@@ -363,6 +399,14 @@ export const css = `
     .status-pill span.lbl { display:none; }
   }
   @media (max-width: 640px) {
+    /* the tracked candidates page: one block per candidate, so "Open their page" is on screen without a sideways swipe */
+    table.cw-table thead { display:none; }
+    table.cw-table, .cw-table tbody, .cw-table tr, .cw-table td { display:block; }
+    .cw-table tr { padding:10px 0; border-bottom:1px solid var(--line-soft); }
+    table.cw-table td, table.cw-table td.amt, table.cw-table td:first-child { border:0; padding:2px 0; text-align:left; white-space:normal; min-width:0; }
+    .cw-table td[data-label]::before { content:attr(data-label) ": "; color:var(--muted); font-family:var(--font-ui); }
+    .cw-table td.amt .sub { display:inline; margin-left:6px; }
+    table.cw-table td:last-child { padding-top:8px; text-align:left !important; }
     .app-nav button { padding:0 10px; }
     .app-nav button .wide { display:none; }
     .app-nav button .wide + span { display:inline-block; }
@@ -373,6 +417,13 @@ export const css = `
     .fl-chart { display:none; }
     .fl-small { display:block; }
     .tx-groups, .tx-pages { display:none; }
+    .app-period > span, .icon-btn .lbl { display:none; }
+    .app-tools { gap:5px; }
+    .pp-title h2 { font-size:22px; }
+    .pp-sec { padding:12px; }
+    .pp-people { grid-template-columns:minmax(0, 1fr); }
+    .pp-sum { grid-template-columns:1fr 1fr; gap:8px; }
+    .pp-sum .tx-kpi b { font-size:18px; }
     .tx-nav { border:none; background:none; overflow:visible; }
     .fec-root .tx-navsel { display:block; width:100%; background:var(--panel); color:var(--bone); border:1px solid var(--line); padding:10px 12px; font:inherit; font-size:15px; font-weight:600; min-height:44px; }
     .tx-seg { max-width:100%; flex-wrap:wrap; }

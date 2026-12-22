@@ -949,7 +949,9 @@ export function contribEdgeRows({ recipientIds = null, donorKeys = null, kind = 
       if (kind) { conds.push("kind = ?"); args.push(kind); }
       if (rids?.length) {
         const ph = rids.map(() => "?").join(",");
-        conds.push(`(UPPER(recipient_id) IN (${ph}) OR UPPER(candidate_id) IN (${ph}))`);
+        // The ids are compared as stored (they are upper case already). Wrapping the columns in UPPER() kept
+        // SQLite from using their indexes, so every money map and timing view read all five million rows.
+        conds.push(`(recipient_id IN (${ph}) OR candidate_id IN (${ph}))`);
         args.push(...rids, ...rids);
       }
       if (dks?.length) {

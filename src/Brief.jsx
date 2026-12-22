@@ -48,7 +48,7 @@ export default function Brief({ onBills }) {
       {d && (
         <div className="tx-panel">
           <h3 style={{ margin: 0 }}>{d.subject}</h3>
-          <div className="sub" style={{ marginTop: 4 }}>{d.follows} Follow more from a candidate’s or PAC’s page, a county race on the Counties and cities page, or the <button className="tx-linkbtn" onClick={onBills}>bill tracker</button>.</div>
+          <div className="sub" style={{ marginTop: 4 }}>{d.follows} Follow more from a candidate’s or PAC’s page, a county race on the County and city campaigns page, or the <button className="tx-linkbtn" onClick={onBills}>bill tracker</button>.</div>
           {d.sections.map((s) => (
             <div key={s.id} style={{ marginTop: 14 }}>
               <h4 style={{ margin: "0 0 4px" }}>{s.title} <span className="sub" style={{ fontWeight: 400 }}>· {s.lines.filter((l) => !l.startsWith("    ")).length || "nothing new"}</span></h4>

@@ -307,12 +307,12 @@ export function registerLocal(app, { askFn = null, rollup = null, siteFetch = nu
       const rows = db.prepare(`SELECT name, amount FROM local_item WHERE doc_id = ? AND kind IN ('contribution','inkind') AND review IN ${COUNTED} ORDER BY amount DESC`).all(d.docId);
       const total = rows.reduce((a, x) => a + x.amount, 0);
       alerts.push({ kind: "local", subject: d.filer, amount: total || null, ref: `local-doc:${d.docId}`,
-        detail: `New ${d.county} County filing: ${d.name || "report"}${d.office ? ` — ${d.office}` : ""}${rows.length ? ` · ${rows.length} itemized gifts, ${usd(total)}` : " · scanned or not itemized; read it from Tennessee → Local"}` });
+        detail: `New ${d.county} County filing: ${d.name || "report"}${d.office ? ` — ${d.office}` : ""}${rows.length ? ` · ${rows.length} itemized gifts, ${usd(total)}` : " · scanned or not itemized; read it from Tennessee → Counties"}` });
       const big = rows.filter((x) => x.amount >= giftThreshold);
       if (big.length) alerts.push({ kind: "local", subject: d.filer, amount: big.reduce((a, x) => a + x.amount, 0), ref: `local-big:${d.docId}`,
         detail: `${big.length} gift${big.length === 1 ? "" : "s"} of ${usd(giftThreshold)}+: ${big.slice(0, 5).map((x) => `${x.name} ${usd(x.amount)}`).join(" · ")}` });
     }
-    if (fresh.length > 15) alerts.push({ kind: "local", subject: "Local filings", ref: `local-more:${new Date().toISOString().slice(0, 10)}`, detail: `${fresh.length - 15} more new local filings — see Tennessee → Local` });
+    if (fresh.length > 15) alerts.push({ kind: "local", subject: "Local filings", ref: `local-more:${new Date().toISOString().slice(0, 10)}`, detail: `${fresh.length - 15} more new local filings — see Tennessee → Counties` });
     return alerts;
   }
   const giftThreshold = () => { try { return Number(JSON.parse(settingGet("tnAuto") || "null")?.giftThreshold) || 5000; } catch { return 5000; } };

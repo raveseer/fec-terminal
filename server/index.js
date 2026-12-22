@@ -950,6 +950,16 @@ app.post("/api/donors/watchlist/refresh", fecLimiter, async (_req, res) => {
   });
 });
 
+// What the Donors tab's store holds, told from what the loaders recorded when they ran (no table is read):
+// committees are nationwide, people are one state's (Tennessee's) unless the FEC was asked about them by name.
+app.get("/api/donors/scope", (_req, res) => {
+  const people = [];
+  for (let c = currentCycle(); c >= currentCycle() - 8; c -= 2) { try { const m = JSON.parse(settingGet(`bulkIndiv:${c}`) || "null"); if (m) people.push({ cycle: c, state: m.state || "TN", gifts: m.kept || 0, committees: m.committees || 0, at: m.at || null }); } catch { /* not loaded */ } }
+  const last = bulkLastGet();
+  // the committee files load with every run, so they cover each cycle a run was made for, not only the last run's
+  const cycles = [...new Set([...(last?.cycles || []), ...people.map((x) => x.cycle)].map(String))].sort();
+  res.json({ state: people[0]?.state || "TN", people, committees: cycles.length ? { cycles, transfers: !!last?.oth, at: last?.at || null, ok: last?.ok !== false } : null });
+});
 app.get("/api/donors/stats", (_req, res) => {
   // bulk* consts are declared later in the file — fine at request time (handlers run post-load)
   const last = bulkLastGet();
@@ -4989,7 +4999,7 @@ async function runTnAuto(trigger = "manual") {
         alerts.push({ kind: "tn", subject: e.name, ref: `tn-new:${e.tnId}:${e.year}`,
           detail: `New Tennessee ${e.kind === "pac" ? "PAC" : "candidate"} registration${e.office ? ` — ${e.office}${e.district ? ` district ${e.district}` : ""}` : ""}${e.year ? ` (${e.year})` : ""}` });
       }
-      if (fresh.length > 12) alerts.push({ kind: "tn", subject: "Tennessee registry", ref: `tn-new-more:${startedAt}`, detail: `${fresh.length - 12} more new registrations — see Tennessee → Candidates and PACs` });
+      if (fresh.length > 12) alerts.push({ kind: "tn", subject: "Tennessee registry", ref: `tn-new-more:${startedAt}`, detail: `${fresh.length - 12} more new registrations — see Tennessee → State government → Candidates and PACs` });
     }
     let checked = 0;
     const cutShort = new Set(tnRelistTodo());

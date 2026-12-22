@@ -54,7 +54,7 @@ export function Industries({ seed, onCandidate, onOpenDonor }) {
       {d && <div className="tx-panel" style={{ padding: 0, overflow: "hidden" }}><div className="fec-table-wrap"><table className="fec-table">
         <thead><tr><th>Industry</th><th style={{ textAlign: "right" }}>Gave</th><th style={{ textAlign: "right" }}>Companies and PACs</th><th style={{ textAlign: "right" }}>People who work there</th><th>Largest names</th></tr></thead>
         <tbody>{real.map(line)}<tr><td colSpan={5} className="sub" style={{ paddingTop: 16 }}>Gifts with no industry to name</td></tr>{rest.map(line)}</tbody></table></div></div>}
-      <div className="tx-note">“Politicians, parties and caucuses” is money passed on from others; PAC and caucus money shows where it started. “Not sorted” names give no clue to what they do. Small gifts that campaigns did not itemize are not included.</div>
+      <div className="tx-note">“Politicians, parties and caucuses” is money passed on from others; PACs and caucuses shows where it started. “Not sorted” names give no clue to what they do. Small gifts that campaigns did not itemize are not included.</div>
     </>
   );
 }

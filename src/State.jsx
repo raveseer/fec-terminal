@@ -46,7 +46,7 @@ export function OrgPage({ name, onClose, onOpenLocal }) {
             <div className="tx-kpi"><span>Given by its people</span><b>{emp ? fmtUSDshort(empTotal) : "—"}</b><small>{emp ? `${fmtNum(emp.totals.reduce((a, t) => a + t.donors, 0))} donors list it as employer` : "no donors list it as employer"}</small></div>
           </div>
           <div className="tx-note">Matched by name after dropping suffixes like Inc and LLC, so subsidiaries and differently-written names are missed and unrelated organizations with the same name are merged. Two things being true of one name does not show that one caused the other.</div>
-          <Section title="Lobbying">{d.lobbying ? <div className="sub">Registered as an employer of lobbyists at the state capitol{d.lobbying.year ? ` (${d.lobbying.year} roster)` : ""} — see Tennessee → Lobbying.</div> : <div className="sub">Not on the state lobbying roster under this name.</div>}</Section>
+          <Section title="Lobbying">{d.lobbying ? <div className="sub">Registered as an employer of lobbyists at the state capitol{d.lobbying.year ? ` (${d.lobbying.year} roster)` : ""} — see Tennessee → State government → Lobbyists.</div> : <div className="sub">Not on the state lobbying roster under this name.</div>}</Section>
           <Section title="State incentives (FastTrack)" empty={!d.incentives.length && "None under this name since 2018."}>
             <table className="fec-table"><tbody>{d.incentives.map((r, i) => <tr key={i}><td>{r.landed || "—"}</td><td>{r.county} County · {r.type}{r.status === "pending" ? " · pending contract" : ""}</td><td className="sub">{fmtUSDshort(r.capital)} investment · {fmtNum(r.jn)} jobs</td><td style={num}>{fmtUSD(r.total)}</td></tr>)}</tbody></table>
           </Section>
