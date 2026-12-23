@@ -270,7 +270,9 @@ function ingestScheduleA(results) {
         source: "fec", subId: String(r.sub_id), kind: "contribution",
         donorKey: normalizeDonorKey(r.contributor_name, r.contributor_state),
         donorName: r.contributor_name, employer: r.contributor_employer,
-        occupation: r.contributor_occupation, city: r.contributor_city, state: r.contributor_state,
+        // a committee's own row always has a city, if only an empty one: a row with no address at all is
+        // how a row from a giver's report is known (server/twice.js)
+        occupation: r.contributor_occupation, city: r.contributor_city ?? "", state: r.contributor_state,
         zip: r.contributor_zip, entityType: r.entity_type,
         recipientId: r.committee_id || r.committee?.committee_id, recipientName: r.committee?.name,
         cycle: r.two_year_transaction_period, date: normDate(r.contribution_receipt_date),

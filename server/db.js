@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { giverRow, copiesOf, removeReplacedGiver, removeReplacedPeople, removeReplacedOwn, ownRowsSince } from "./twice.js";
 
 // Under `node --test` the default is a throwaway folder, never ./data. A test file that reached this
 // module without setting DATA_DIR opened the live store from the Mac while the container had it
@@ -1807,6 +1808,8 @@ export function fecCommitteesOf(candId) {
 // ---- candidate donor roll-up: every stored donor of a set of recipient committees ----
 // One row per donor_key across the given committees (and optionally two-year periods). Memo rows
 // are excluded (FEC accounting: they never count toward totals). Index: idx_contrib_recip.
+// A gift from a committee that the campaign's own report lists is counted from that report: the
+// giver's copy of it is left out (server/twice.js), as the stored totals leave it out.
 export function contribRecipientDonorGroups(recipientIds, { cycles = [], source = "fec", limit = 25000 } = {}) {
   const ids = (recipientIds || []).map(String).filter(Boolean);
   if (!ids.length) return [];
@@ -1829,6 +1832,8 @@ export function contribRecipientDonorGroups(recipientIds, { cycles = [], source 
       const conds = [`recipient_id IN (${ids.map(() => "?").join(",")})`, "source = ?", "kind = 'contribution'", "memo = 0"];
       const args = [...ids, source];
       if (cys.length) { conds.push(`cycle IN (${cys.map(() => "?").join(",")})`); args.push(...cys); }
+      const copies = source === "fec" ? ids.flatMap((id) => copiesOf(db, id)).filter((c) => !cys.length || cys.includes(c.cycle)).map((c) => c.id) : [];
+      if (copies.length) { conds.push("sub_id NOT IN (SELECT value FROM json_each(?))"); args.push(JSON.stringify(copies)); }
       return db.prepare(`
         SELECT donor_key AS donorKey, MAX(donor_name) AS name, MAX(employer) AS employer, MAX(occupation) AS occupation,
                MAX(city) AS city, MAX(state) AS state, MAX(entity_type) AS entityType, MAX(zip) AS zip,
@@ -1840,13 +1845,40 @@ export function contribRecipientDonorGroups(recipientIds, { cycles = [], source 
 }
 
 // Stored itemized rows for one committee + two-year period (memo rows included — it is a row count).
+// A federal committee's own lines only, as the FEC counts them: rows from a giver's report about it are
+// another committee's lines (server/twice.js).
 export function contribRecipientRowCount(recipientId, cycle = "", source = "fec") {
   if (!db) return [...memContrib.values()].filter((v) => v.source === source && String(v.recipientId) === String(recipientId) && (!cycle || String(v.cycle) === String(cycle))).length;
   try {
-    return Number(db.prepare(`SELECT COUNT(*) AS n FROM contributions WHERE recipient_id = ? AND source = ? AND kind = 'contribution'${cycle ? " AND cycle = ?" : ""}`)
+    return Number(db.prepare(`SELECT COUNT(*) AS n FROM contributions WHERE recipient_id = ? AND source = ? AND kind = 'contribution'${cycle ? " AND cycle = ?" : ""}${source === "fec" ? ` AND NOT ${giverRow()}` : ""}`)
       .get(...(cycle ? [String(recipientId), source, String(cycle)] : [String(recipientId), source]))?.n || 0);
   } catch { return 0; }
 }
+
+// ---- rows a later version of a report replaced (server/twice.js) ----
+// what: "giver" after a reload of both files of committee gifts ({ cycle, before });
+//       "people" after a reload of the file of gifts from people ({ cycle, before, committees, state });
+//       "own" after every line of a committee's own receipts was read again ({ committee, cycle, before }).
+// Removes the stored rows the reload or pull did not bring, and keeps a short record of what went.
+export function contribRemoveReplaced(what, opts = {}) {
+  if (!db) return { rows: 0, amount: 0 };
+  let r;
+  try {
+    r = what === "own" ? removeReplacedOwn(db, opts) : what === "people" ? removeReplacedPeople(db, opts) : what === "giver" ? removeReplacedGiver(db, opts) : { rows: 0, amount: 0 };
+  } catch (e) { console.warn("[contribRemoveReplaced]", e.message); return { rows: 0, amount: 0, error: e.message }; }
+  if (r.rows || r.held) {
+    bumpWrites();
+    try {
+      const log = JSON.parse(settingGet("replacedRows") || "[]");
+      log.push({ at: Date.now(), what, cycle: String(opts.cycle || ""), ...(opts.committee ? { committee: String(opts.committee) } : {}), rows: r.rows, amount: r.amount, ...(r.held ? { held: r.held, stored: r.stored } : {}) });
+      settingSet("replacedRows", JSON.stringify(log.slice(-200)));
+    } catch { /* the record is a courtesy */ }
+  }
+  return r;
+}
+export const contribReplacedLog = () => { try { return JSON.parse(settingGet("replacedRows") || "[]"); } catch { return []; } };
+// how many of a committee's own rows have been written since a pull began
+export const contribOwnRowsSince = (committee, cycle, since) => { try { return ownRowsSince(db, { committee, cycle, since }); } catch { return 0; } };
 
 // How many of these sub_ids are already stored (used to stop an incremental pull once it reaches known rows).
 export function contribExistingCount(source, subIds) {

@@ -28,13 +28,18 @@
 //   oth:  giver-side (2x) types only — receipt-side (1x) rows describe the same dollars from
 //         the recipient's filing and would double-count. Kept: 24K, 24Z, 24C, 24G.
 // Memo rows are stored with memo=1 (every aggregation already excludes them from sums).
+//
+// A reload replaces what it loaded before: once the files have been read to their end, the stored rows of
+// that cycle that they did not bring are removed. They are rows of report versions that were amended
+// since, which the FEC no longer lists (server/twice.js). For committee gifts that takes both files
+// (pas2 and oth, so --oth): a gift can move from one to the other.
 
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import readline from "node:readline";
 import { Readable } from "node:stream";
-import { contribUpsertMany, fecCommitteeUpsertMany, fecCandidateUpsertMany,
+import { contribUpsertMany, fecCommitteeUpsertMany, fecCandidateUpsertMany, contribRemoveReplaced,
          contribStats, fecRefStats, persistent, dbAnalyze, settingSet, rawDb } from "../server/db.js";
 import { createFecTables, loadSpend, loadIe, earmarks } from "../server/fecfiles.js";
 
@@ -251,7 +256,15 @@ async function importSpendAndIe(cycle, cm, linked) {
   settingSet(`bulkSpend:${cycle}`, JSON.stringify({ at: Date.now(), spend: sp.kept, ie: ie.kept }));
 }
 
-async function importIndiv(cycle, cm, linked) {
+// what a reload did not bring, said in the log and returned
+function dropReplaced(label, what, opts) {
+  const r = contribRemoveReplaced(what, opts);
+  if (r.held) console.log(`  ${label}: ${r.held.toLocaleString()} of ${r.stored.toLocaleString()} stored rows were not in this file. That is too many to be amended reports, so none were removed.`);
+  else console.log(`  ${label}: ${r.rows.toLocaleString()} rows of replaced reports removed${r.rows ? ` ($${Math.round(r.amount).toLocaleString()})` : ""}`);
+  return r;
+}
+
+async function importIndiv(cycle, cm, linked, began) {
   const yy = String(cycle).slice(2);
   const inScope = scopeOf(cm, linked);
   const conduits = new Set(), passed = earmarks(rawDb(), cycle, inScope, normKey, bulkDate, INDIV_STATE);
@@ -274,7 +287,8 @@ async function importIndiv(cycle, cm, linked) {
     batch.push({
       source: "fec", subId: c[20], kind: "contribution",
       donorKey: normKey(c[7], c[9]), donorName: c[7],
-      employer: c[11] || null, occupation: c[12] || null, city: c[8] || null, state: c[9] || null, zip: c[10] || null,
+      // the city is never left null: a row with no address at all is how a row from a giver's report is known
+      employer: c[11] || null, occupation: c[12] || null, city: c[8] || "", state: c[9] || null, zip: c[10] || null,
       entityType: c[6] || "IND",
       recipientId: c[0], recipientName: committee.name || null, candidateId: committee.candId || null,
       cycle, date: bulkDate(c[13]), amount: Number(c[14]) || 0, memo: c[18] === "X",
@@ -293,6 +307,7 @@ async function importIndiv(cycle, cm, linked) {
   // coverage marker: these committees' itemized individual donors are complete as of now
   settingSet(`bulkIndiv:${cycle}`, JSON.stringify({ at: Date.now(), state: INDIV_STATE, kept, scanned, committees: inScope.size }));
   settingSet(`bulkIndivCmtes:${cycle}`, JSON.stringify([...inScope]));
+  dropReplaced(`indiv${yy}`, "people", { cycle, before: began, committees: [...inScope], state: INDIV_STATE });
 }
 
 // ---- transaction files ----
@@ -319,6 +334,7 @@ async function importTransactions(cycle, kind, cm, cn) {
     const candId = isPas2 ? c[16] : null;
     const recipId = c[15] || (candId ? cn.get(candId)?.pcc : null);
     const recipName = c[7] || (candId ? cn.get(candId)?.name : null);
+    // No address and no job on these rows: that is how server/twice.js knows a row from a giver's report.
     batch.push({
       source: "fec", subId: c[subIdx], kind: "contribution",
       donorKey: normKey(donor.name || c[0], donor.state || ""),
@@ -352,13 +368,17 @@ createFecTables(rawDb());
 for (const cycle of cycles) {
   console.log(`\ncycle ${cycle}:`);
   const { cm, cn, linked } = await importMasters(cycle);
+  const began = Date.now(); // every row this run loads is written after this
   await importTransactions(cycle, "pas2", cm, cn);
-  if (withOth) await importTransactions(cycle, "oth", cm, cn);
+  if (withOth) {
+    await importTransactions(cycle, "oth", cm, cn);
+    dropReplaced(`oth${String(cycle).slice(2)}`, "giver", { cycle, before: began });
+  } else console.log(`  pas2${String(cycle).slice(2)}: rows of replaced reports are removed when both files of committee gifts are reloaded (--oth)`);
   await importSpendAndIe(cycle, cm, linked);
   if (withIndiv) {
     // a dropped connection mid-stream restarts the pass — upserts are idempotent (keyed on SUB_ID)
     for (let attempt = 1; ; attempt++) {
-      try { await importIndiv(cycle, cm, linked); break; }
+      try { await importIndiv(cycle, cm, linked, began); break; }
       catch (e) {
         if (attempt >= 3) throw e;
         console.log(`\n  indiv${String(cycle).slice(2)}: ${e.message} — retrying (${attempt}/3)`);

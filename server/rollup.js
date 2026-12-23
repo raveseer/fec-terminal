@@ -9,6 +9,7 @@
 // Accounts: "fec" a committee (itemized) or a candidate (reported), "tn" a state account, "local" a
 // county or city account.
 import { cycleOf } from "./flows.js";
+import { allCopies } from "./twice.js";
 
 const DAY = /^(19|20)\d\d-\d\d-\d\d$/, DAY_GLOB = "[12][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]", DAYISH = /^[12]\d{3}-\d\d-\d\d$/; // DAYISH is DAY_GLOB as a pattern
 const round = (v) => Math.round((Number(v) || 0) * 100) / 100;
@@ -100,6 +101,12 @@ export function buildRollup(src, out, has) {
     const r = at(g.s, g.id, cyc);
     if (g.kind === "contribution") { r.in_item += g.total || 0; r.n_in += g.n; } else { r.out_item += g.total || 0; r.n_out += g.n; }
     span(r, g.first, g.last);
+  }
+  // a gift from a committee that the campaign's own report lists is counted from that report: the giver's
+  // copy of it comes back off (server/twice.js)
+  if (has.has("contributions")) for (const c of allCopies(src)) {
+    const r = rows.get(`fec|${c.committee}|${cycleOf("", c.cycle) || cycleOf(c.year)}`);
+    if (r) { r.in_item -= c.amount; r.n_in -= 1; }
   }
 
   // ---- reported, federal: the newest totals the FEC gave for a candidate's cycle ----

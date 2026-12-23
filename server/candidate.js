@@ -19,6 +19,7 @@ import { parseLocal, nameKey, compatible, weigh, isPlaceholder } from "./merge.j
 import { wordsOf, parseQuery, matches as wordsMatch } from "./names.js";
 import { probeGet, probeSet, settingGet, settingSet,
          contribRecipientDonorGroups, contribRecipientRowCount, contribExistingCount, contribPlace,
+         contribRemoveReplaced, contribOwnRowsSince,
          contribTransfersIn, contribCycles, fecCandidatesTN, fecCommitteesOf,
          fecCommitteeGet, fecCommitteeByName, tnEntityUpsertMany, tnEntitySearch } from "./db.js";
 
@@ -180,6 +181,10 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
   //  Background pull of a committee's itemized receipts (FEC API, 100 rows per call)
   // =====================================================================================
   // Used when the bulk file hasn't been loaded. Largest-first, stored permanently, resumable.
+  // A pass that reads every line, from the first page to the last, also clears out what it did not bring:
+  // the committee's own rows from report versions that were amended since (server/twice.js). Such a pass
+  // runs the first time, when it is asked for by name ("restart"), and when the FEC lists fewer lines
+  // than are on file here.
   const pull = { running: false, startedAt: null, finishedAt: null, items: [], current: null, status: "", errors: [] };
   const pullKey = (cmte, cycle) => `fec:pullall:${cmte}:${cycle}`;
   const pullState = (cmte, cycle) => probeGet(pullKey(cmte, cycle))?.payload || null;
@@ -201,7 +206,8 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
     const prev = pullState(committee, cycle);
     const save = (st) => probeSet(pullKey(committee, cycle), String(st.available ?? ""), { ...st, at: Date.now() });
     const base = { committee_id: committee, two_year_transaction_period: String(cycle), per_page: "100" };
-    if (prev?.complete) {
+    let again = Boolean(item.restart && prev?.complete); // read every line again, from the top
+    if (prev?.complete && !again) {
       if (closed || Date.now() - (prev.at || 0) < DAY) { Object.assign(item, { pulled: prev.pulled, available: prev.available, complete: true, skipped: true }); return; }
       // open cycle, complete once already: only what was filed since — newest first, stop at the first page with nothing new
       let cursor = null, added = 0, available = prev.available;
@@ -217,11 +223,16 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
         if (!cursor || results.length < 100 || known === results.length) break;
         await sleep(250);
       }
-      save({ available, pulled: (prev.pulled || 0) + added, complete: true, cursor: null });
+      save({ available, pulled: (prev.pulled || 0) + added, complete: true, cursor: null, fullAt: prev.fullAt || null });
       item.complete = true;
-      return;
+      // more of its own lines on file than the FEC lists: some are from report versions it has replaced.
+      // Read every line again, when that fits in this run and was not done in the last week.
+      const stored = contribRecipientRowCount(committee, cycle);
+      again = available > 0 && stored > available && available <= cap && Date.now() - (prev.fullAt || 0) > 7 * DAY;
+      if (!again) return;
     }
-    let cursor = prev?.cursor || null, pulled = cursor ? prev.pulled || 0 : 0, available = prev?.available ?? null, complete = false, pages = 0;
+    const startedAt = again || !prev?.cursor ? Date.now() : prev.startedAt || null; // a pass picked up again keeps the moment it began
+    let cursor = again ? null : prev?.cursor || null, pulled = cursor ? prev.pulled || 0 : 0, available = prev?.available ?? null, complete = false, pages = 0;
     while (true) {
       const d = await fecPage({ ...base, sort: "-contribution_receipt_amount", ...(cursor || {}) });
       const results = d.results || [];
@@ -232,11 +243,17 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
       cursor = cursorOf(d);
       if (!cursor || results.length < 100) { complete = true; break; }
       if (pulled >= cap) break;
-      if (++pages === 1 || pages % 10 === 0) save({ available, pulled, complete: false, cursor });
+      if (++pages === 1 || pages % 10 === 0) save({ available, pulled, complete: false, cursor, startedAt });
       await sleep(250);
     }
-    save({ available, pulled, complete, cursor: complete ? null : cursor });
+    save({ available, pulled, complete, cursor: complete ? null : cursor, startedAt: complete ? null : startedAt, fullAt: complete ? Date.now() : prev?.fullAt || null });
     item.complete = complete;
+    // Every line was read from the top: the committee's own rows this pass did not bring are from report
+    // versions the FEC no longer lists. Only when the pass really wrote what the FEC says there is.
+    if (complete && startedAt && available > 0 && contribOwnRowsSince(committee, cycle, startedAt) >= available * 0.98) {
+      const gone = contribRemoveReplaced("own", { committee, cycle, before: startedAt });
+      item.removed = gone.rows; item.removedAmount = gone.amount;
+    }
   }
   async function runPull(pairs, cap) {
     Object.assign(pull, { running: true, startedAt: Date.now(), finishedAt: null, errors: [], status: "", current: null,
@@ -273,7 +290,7 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
     if (!committees.length || !cycles.length) return fail(res, 400, "Pick at least one federal committee and one cycle.");
     const cap = req.body?.full ? 500_000 : Math.min(20_000, Math.max(500, Number(req.body?.cap) || 3000));
     // the automatic first-look pull is skipped where the bulk file already covers the committee; an explicit "pull the rest" still runs
-    const pairs = committees.flatMap((committee) => cycles.map((cycle) => ({ committee, cycle }))).filter((p) => req.body?.full || !bulkCover(p.committee, p.cycle));
+    const pairs = committees.flatMap((committee) => cycles.map((cycle) => ({ committee, cycle, restart: req.body?.restart === true }))).filter((p) => req.body?.full || !bulkCover(p.committee, p.cycle));
     if (!pairs.length) return res.json({ started: false, reason: "Covered by the bulk file." });
     runPull(pairs, cap).catch((e) => { pull.running = false; pull.errors.push(e.message); });
     res.json({ started: true, pairs: pairs.length, cap });
