@@ -24,6 +24,7 @@ import Watchdog from "./Watchdog.jsx";
 import Brief from "./Brief.jsx";
 import { Industries, PacMoney, Spending, FederalOutside, Platforms, LobbyGifts, CampaignFlow, Through, Addresses } from "./Flows.jsx";
 import { StateDollars, Results, BillVotes, NonprofitLookup, Interests } from "./State.jsx";
+import { CountyVotes } from "./Results.jsx";
 
 
 const qsOf = (obj) => {
@@ -1931,6 +1932,7 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
   const [congressSeed, setCongressSeed] = useState(null); // { tab, t }
   const [billSeed, setBillSeed] = useState(null); // { bill, q, t }: the bill tracker, on a bill or a search
   const [watchSeed, setWatchSeed] = useState(null); // { county, t }: the Comptroller's reports for a county
+  const [votesSeed, setVotesSeed] = useState(null); // { county, election, t }: a county's election results
   const [visited, setVisited] = useState({ registry: true, candidate: true });
   const meta = useMeta();
   const show = (s) => { setSection(s); setLastIn((l) => ({ ...l, [groupOf(s)[0]]: s })); setVisited((v) => (v[s] ? v : { ...v, [s]: true })); };
@@ -1951,6 +1953,7 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
       else if (s === "congress") setCongressSeed({ tab: r.tab || "votes", t });
       else if (s === "bills") setBillSeed({ bill: Number(r.bill) || null, t });
       else if (s === "watchdog") setWatchSeed({ county: r.county || "", t });
+      else if (s === "countyvotes") setVotesSeed({ county: r.county || "", election: r.election || "", t });
       else if (s === "paid") setMoneySeed({ tab: r.tab, company: r.company, bill: Number(r.bill) || null, votes: r.dk || r.org ? { dk: r.dk, org: r.org, rid: r.rid, name: r.name } : null, t });
     } else if (seed.stateMoney) openMoney(seed.stateMoney);
     else if (seed.candidate) openCandidate(seed.candidate);
@@ -1995,6 +1998,7 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
       {visited.state && <div style={on("state")}><StateDollars onOpenLocal={openLocal} /></div>}
       {visited.paid && <div style={on("paid")}><StateMoney seed={moneySeed} onOpenDonor={onOpenDonor} /></div>}
       {visited.results && <div style={on("results")}><Results onCandidate={openCandidate} /></div>}
+      {visited.countyvotes && <div style={on("countyvotes")}><CountyVotes seed={votesSeed} onPerson={openCandidate} onLocal={openLocal} /></div>}
       {visited.outside && <div style={on("outside")}><OutsideSpending onOpenDonor={onOpenDonor} /></div>}
       {visited.industries && <div style={on("industries")}><Industries seed={flowSeed.industries} onCandidate={openCandidate} onOpenDonor={onOpenDonor} /></div>}
       {visited.pacs && <div style={on("pacs")}><PacMoney seed={flowSeed.pacs} onCandidate={openCandidate} onOpenDonor={onOpenDonor} onOpenEntity={open} /></div>}

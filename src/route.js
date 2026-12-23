@@ -11,7 +11,7 @@
 // more than one kind of page. A page keeps its id wherever it sits, so an old address still opens it.
 export const GROUPS = [
   ["People", [["candidate", "Find a person"], ["leg", "State legislators"], ["races", "U.S. House and Senate races"], ["congress", "Congress"], ["results", "Election results"]]],
-  ["Counties", [["local", "County and city campaigns"], ["late", "Late money"], ["interests", "Officials’ interests"], ["watchdog", "Audits and investigations"], ["records", "Records requests"]]],
+  ["Counties", [["local", "County and city campaigns"], ["countyvotes", "County map: 2026 results"], ["late", "Late money"], ["interests", "Officials’ interests"], ["watchdog", "Audits and investigations"], ["records", "Records requests"]]],
   ["Money", [["~search", "Search"], ["money", "Gifts and spending"], ["place", "By place"], ["industries", "By industry"], ["spent", "What campaigns bought"],
     ["~trace", "Trace"], ["pacs", "PACs and caucuses"], ["through", "Donor to PAC to candidate"], ["addresses", "Shared addresses"], ["outside", "Outside spending"], ["platforms", "ActBlue and WinRed"]]],
   ["State government", [["~capitol", "At the Capitol"], ["bills", "Bill tracker"], ["lobby", "Lobbyists"], ["penalties", "Penalties and late filers"],

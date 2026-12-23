@@ -8,6 +8,8 @@ import { personName } from "./people.js";
 import { CandidateDonors } from "./Tennessee.jsx";
 import { go, visit, readRoute, isShown } from "./route.js";
 import { CyclePicker, Period, StoredFigures, useCycle, setCycle as setAppCycle, getCycle } from "./period.jsx";
+import { RaceResult, SenateMap } from "./Results.jsx";
+import { DataSources, ResultsAdmin } from "./AdminSources.jsx";
 
 // ---------- constants ----------
 const STATES = [
@@ -46,6 +48,10 @@ const SENATE_CLASSES = {
   WI: [1, 3], WY: [1, 2],
 };
 
+// A seat left empty is filled at a special election, which can fall in a year the state's two classes
+// do not vote: Arizona in 2020, and Ohio and Florida in 2026.
+const SENATE_SPECIALS = { AZ: [2020], OH: [2026], FL: [2026] };
+
 // Valid election cycles per office: President every 4th year; Senate only the years the chosen
 // state actually votes; House every even year. (CYCLES is newest-first, so [0] = last known cycle.)
 const cyclesForOffice = (office, state) => {
@@ -54,7 +60,7 @@ const cyclesForOffice = (office, state) => {
     const classes = SENATE_CLASSES[state];
     if (!classes) return CYCLES; // territory / no senators — don't over-restrict
     const residues = new Set(classes.map((c) => SENATE_CLASS_RESIDUE[c]));
-    return CYCLES.filter((y) => residues.has(y % 6));
+    return CYCLES.filter((y) => residues.has(y % 6) || SENATE_SPECIALS[state]?.includes(y));
   }
   return CYCLES;
 };
@@ -664,6 +670,8 @@ function DistrictMap({ state, district, cycle, office, onSelect, memberRefreshKe
   const [geoLoading, setGeoLoading] = useState(false);
   const [members, setMembers]     = useState({});
   const [competitive, setCompetitive] = useState({}); // { "01": true, ... } for this state
+  const [won, setWon]             = useState(null);   // who won each seat in this cycle's election, where results are kept
+  const [lines, setLines]         = useState(119);    // which Congress's lines are drawn: 120 = the lines used in 2026
   const [hover, setHover]         = useState(null);   // { cd, name, party, x, y } in container px
   // zoom/pan state
   const [zoom, setZoom]     = useState(1);
@@ -688,12 +696,24 @@ function DistrictMap({ state, district, cycle, office, onSelect, memberRefreshKe
     if (!fips) return;
     setGeoLoading(true); setGeo(null); setGeoErr(null);
     const ctrl = new AbortController();
-    fetch(`/api/districts/${fips}`, { signal: ctrl.signal })
-      .then((r) => r.json().then((d) => (r.ok ? d : Promise.reject(new Error(d?.error?.message || `HTTP ${r.status}`)))))
+    const ask = (q) => fetch(`/api/districts/${fips}${q}`, { signal: ctrl.signal }).then((r) => r.json().then((d) => (r.ok ? d : Promise.reject(new Error(d?.error?.message || `HTTP ${r.status}`)))));
+    // an election from 2026 on was held on the lines drawn for it; they are used when they are on disk
+    const newer = Number(cycle) >= 2026;
+    (newer ? ask("?lines=120").then((d) => { setLines(120); return d; }, (e) => { if (e.name === "AbortError") throw e; setLines(119); return ask(""); }) : ask("").then((d) => { setLines(119); return d; }))
       .then((d) => { setGeo(d?.features || []); setGeoLoading(false); })
       .catch((e) => { if (e.name !== "AbortError") { setGeoErr(e.message); setGeoLoading(false); } });
     return () => ctrl.abort();
-  }, [fips]);
+  }, [fips, Number(cycle) >= 2026]);
+
+  // Who won each seat, from the results kept on disk (none for a cycle without them)
+  useEffect(() => {
+    if (!state || !cycle) return;
+    const ctrl = new AbortController();
+    setWon(null);
+    fetch(`/api/results/winners?office=H&state=${state}&cycle=${cycle}`, { signal: ctrl.signal })
+      .then((r) => (r.ok ? r.json() : null)).then((d) => setWon(d && !d.none ? d : null)).catch(() => {});
+    return () => ctrl.abort();
+  }, [state, cycle]);
 
   // Fetch member party data (re-runs when state changes OR after admin refresh)
   useEffect(() => {
@@ -815,11 +835,12 @@ function DistrictMap({ state, district, cycle, office, onSelect, memberRefreshKe
     const noHighlight = office === "S" || office === "P";
 
     const built = geo.map((f, i) => {
-      const cd      = f.properties?.CD119;
+      const cd      = f.properties?.CD120 ?? f.properties?.CD119;
       const sel     = !noHighlight && (isAtLarge ? cd === "00" : cd === district);
-      const member  = members[cd];
-      const party   = member?.party;
-      const contested = competitive[cd];
+      const seat    = won?.seats?.[cd];
+      const member  = seat ? { name: seat.name, share: seat.share, unofficial: !seat.certified } : members[cd];
+      const party   = seat ? (seat.open ? null : seat.party === "R" ? "Republican" : seat.party === "D" ? "Democrat" : "Independent") : member?.party;
+      const contested = !won?.redrawn && competitive[cd];
       const baseFill = PARTY_FILL[party] || "#252A1A";
       const [cLon, cLat] = f.geometry ? centroid(f.geometry) : [0, 0];
       const d = geo2path(f.geometry);
@@ -836,7 +857,7 @@ function DistrictMap({ state, district, cycle, office, onSelect, memberRefreshKe
             onMouseEnter={(e) => {
               const rect = containerRef.current?.getBoundingClientRect();
               if (!rect) return;
-              setHover({ cd, name: member?.name, party, contested,
+              setHover({ cd, name: member?.name, party, contested, share: member?.share, unofficial: member?.unofficial, won: !!seat,
                 x: e.clientX - rect.left, y: e.clientY - rect.top });
             }}
             onMouseLeave={() => setHover(null)}
@@ -868,10 +889,11 @@ function DistrictMap({ state, district, cycle, office, onSelect, memberRefreshKe
 
     // cityDots rendered BEFORE paths so district paths stay on top and receive clicks
     return { paths: built, cityDots: dots };
-  }, [geo, district, isAtLarge, members, competitive, onSelect, office, state, zoom]);
+  }, [geo, district, isAtLarge, members, competitive, won, onSelect, office, state, zoom]);
 
-  const selMember = members[district];
-  const distContested = competitive[district];
+  const selSeat = won?.seats?.[district];
+  const selMember = selSeat ? null : members[district];
+  const distContested = !won?.redrawn && competitive[district];
 
   return (
     <div style={{
@@ -883,7 +905,7 @@ function DistrictMap({ state, district, cycle, office, onSelect, memberRefreshKe
       <div style={{ flex: "1 1 auto", minWidth: 240, maxWidth: MAP_W }}>
         <div style={{ fontSize: 10, letterSpacing: ".14em", textTransform: "uppercase", color: "var(--muted)", marginBottom: 6, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
           <span>
-            {stateName} · 119th Congress
+            {stateName} · {lines === 120 ? "the district lines used in 2026" : "119th Congress"}
             {onSelect && office === "H" && <span style={{ marginLeft: 8, color: "var(--olive)" }}>· click district</span>}
           </span>
           {/* zoom controls */}
@@ -942,7 +964,7 @@ function DistrictMap({ state, district, cycle, office, onSelect, memberRefreshKe
               lineHeight: 1.6,
             }}>
               <div>{state}-{hover.cd}{hover.party ? ` · ${PARTY_LABEL[hover.party] || hover.party[0]}` : ""}{hover.contested ? " ⚡" : ""}</div>
-              {hover.name && <div style={{ color: "var(--muted)", fontSize: 9 }}>{hover.name.split(",")[0]}</div>}
+              {hover.name && <div style={{ color: "var(--muted)", fontSize: 9 }}>{hover.won ? `${hover.name} won${hover.share != null ? ` · ${hover.share.toFixed(1)}%` : ""}${hover.unofficial ? " · unofficial" : ""}` : hover.name.split(",")[0]}</div>}
             </div>
           )}
           {/* zoom level badge */}
@@ -967,6 +989,13 @@ function DistrictMap({ state, district, cycle, office, onSelect, memberRefreshKe
             {state}{isAtLarge ? " at-large" : `-${district}`}
           </span>
         </div>
+        {selSeat && !selSeat.open && (
+          <div style={{ fontSize: 11, lineHeight: 1.5 }}>
+            <div style={{ color: "var(--bone)" }}>{selSeat.name}</div>
+            <div style={{ color: selSeat.party === "R" ? "#C05050" : selSeat.party === "D" ? "#5070C0" : "var(--muted)" }}>won in {cycle}{selSeat.share != null ? ` · ${selSeat.share.toFixed(1)}%` : ""} · {selSeat.certified ? "certified" : "unofficial"}</div>
+          </div>
+        )}
+        {won?.redrawn && <div style={{ fontSize: 10, color: "var(--warn)", maxWidth: 190, lineHeight: 1.4 }}>This state’s lines were redrawn for 2026. A district’s number may cover different places than before.</div>}
         {selMember && (
           <div style={{ fontSize: 11, lineHeight: 1.5 }}>
             <div style={{ color: "var(--bone)" }}>{selMember.name}</div>
@@ -981,8 +1010,8 @@ function DistrictMap({ state, district, cycle, office, onSelect, memberRefreshKe
         <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 4 }}>
           {[
             ["var(--brass)", null, "Selected"],
-            [PARTY_FILL.Republican, null, "Republican"],
-            [PARTY_FILL.Democrat,   null, "Democrat"],
+            [PARTY_FILL.Republican, null, won ? `Republican won in ${cycle}` : "Republican"],
+            [PARTY_FILL.Democrat,   null, won ? `Democrat won in ${cycle}` : "Democrat"],
             ["var(--panel)", "1px solid var(--line)", "Unknown"],
             ["none", null, "⚡ contested"],
           ].map(([bg, border, label]) => (
@@ -6866,7 +6895,7 @@ function ConnectionsSection() {
   return (
     <div style={{ borderTop: "1px dashed var(--line)", marginTop: 14, paddingTop: 12 }}>
       <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 8 }}>
-        <span style={{ fontSize: 10, color: "var(--muted)", letterSpacing: ".1em", textTransform: "uppercase" }}>Connections & data sources</span>
+        <span style={{ fontSize: 10, color: "var(--muted)", letterSpacing: ".1em", textTransform: "uppercase" }}>Connections, and whether the FEC’s files are newer than the copies here</span>
         <button className="fec-btn ghost sm" onClick={() => load(true)} disabled={loading}
           title="Re-check every source now (bypasses the 10-minute status cache)">
           {loading ? "Checking…" : "↺ Re-check"}
@@ -6888,7 +6917,7 @@ function ConnectionsSection() {
           <div className="fec-table-wrap">
             <table className="fec-table">
               <thead>
-                <tr><th>Bulk file</th><th>Cycle</th><th>FEC last updated</th><th>Local copy</th><th>Status</th></tr>
+                <tr><th>FEC file</th><th>Cycle</th><th>The FEC last changed it</th><th>The copy here</th><th>Status</th></tr>
               </thead>
               <tbody>
                 {(src.bulk || []).map((b) => (
@@ -6897,7 +6926,7 @@ function ConnectionsSection() {
                       <a className="fec-extlink" href={safeUrl(b.url)} target="_blank" rel="noopener noreferrer"
                         title={b.url}>{b.kind}{String(b.cycle).slice(2)}.zip ↗</a>
                       <span className="sub" style={{ marginLeft: 8 }}>
-                        {{ cm: "committee master", cn: "candidate master", ccl: "linkages", pas2: "PAC→candidate", oth: "PAC→PAC" }[b.kind] || ""}
+                        {{ cm: "list of committees", cn: "list of candidates", ccl: "which committee is whose", pas2: "committees’ gifts to candidates", oth: "committee-to-committee gifts" }[b.kind] || ""}
                       </span>
                     </td>
                     <td className="sub">{b.cycle}</td>
@@ -6910,7 +6939,7 @@ function ConnectionsSection() {
             </table>
           </div>
           <div className="sub" style={{ marginTop: 6, fontSize: 10.5 }}>
-            "new data available" = the FEC regenerated the file since your last download — run the bulk import below to pick it up.
+            “new data available” means the FEC has changed the file since it was last downloaded here. The next scheduled load picks it up, or press Load the files now above.
           </div>
         </>
       )}
@@ -6964,7 +6993,7 @@ function BulkImportSection() {
       const d = await res.json().catch(() => null);
       if (!res.ok) throw new Error(d?.error?.message || `HTTP ${res.status}`);
       setSt((s) => ({ ...(s || {}), running: true, log: [] }));
-      setMsg("Import started — safe to close this page.");
+      setMsg("Loading has started. It goes on if you close this page.");
     } catch (e) { setMsg(`Failed: ${e.message}`); }
   };
 
@@ -6996,16 +7025,16 @@ function BulkImportSection() {
   return (
     <div style={{ borderTop: "1px dashed var(--line)", marginTop: 14, paddingTop: 12 }}>
       <div style={{ fontSize: 10, color: "var(--muted)", letterSpacing: ".1em", textTransform: "uppercase", marginBottom: 8 }}>
-        FEC bulk data — nationwide PAC layer
+        FEC bulk files: every committee’s gifts, nationwide
       </div>
       <div style={{ display: "flex", gap: 14, flexWrap: "wrap", fontSize: 12, marginBottom: 8, alignItems: "baseline" }}>
         <span>
           Last load:{" "}
-          {st?.running ? <b style={{ color: "var(--brass)" }}>⟳ importing now…</b>
+          {st?.running ? <b style={{ color: "var(--brass)" }}>loading now…</b>
             : last ? (
               <>
-                <b style={{ color: last.ok ? "var(--olive)" : "var(--rose)" }}>{last.ok ? "✓ ok" : "✕ failed"}</b>
-                {" "}<span className="sub">{timeAgo(last.at)} · cycles {(last.cycles || []).join(", ")}{last.oth ? " +oth" : ""} · {last.seconds}s · {last.trigger}</span>
+                <b style={{ color: last.ok ? "var(--olive)" : "var(--rose)" }}>{last.ok ? "✓ worked" : "✕ failed"}</b>
+                {" "}<span className="sub">{timeAgo(last.at)} · cycles {(last.cycles || []).join(", ")}{last.oth ? ", with committee-to-committee gifts" : ""} · took {last.seconds}s · started by {last.trigger === "schedule" ? "the schedule" : "hand"}</span>
                 {!last.ok && last.error ? <span style={{ color: "var(--rose)" }}> · {last.error}</span> : null}
               </>
             ) : <span className="sub">never</span>}
@@ -7029,14 +7058,14 @@ function BulkImportSection() {
         </label>
         <label className="fec-check">
           <input type="checkbox" checked={othIn} onChange={(e) => setOthIn(e.target.checked)} />
-          PAC→PAC (oth)
+          committee-to-committee gifts
         </label>
         <label className="fec-check" title="Every itemized individual gift to Tennessee committees and from Tennessee residents. Streams the nationwide file (1–2 GB per cycle) and keeps only Tennessee rows — expect several minutes per cycle.">
           <input type="checkbox" checked={indivIn} onChange={(e) => setIndivIn(e.target.checked)} />
-          TN individual donors (indiv)
+          Tennessee individual donors
         </label>
         <button className="fec-btn ghost" style={{ fontSize: 11, padding: "3px 12px" }} onClick={runNow} disabled={st?.running}>
-          {st?.running ? "⟳ Importing…" : "⬇ Load bulk data now"}
+          {st?.running ? "Loading…" : "Load the files now"}
         </button>
         <label className="fec-check" style={{ gap: 5 }}>
           every
@@ -7050,10 +7079,10 @@ function BulkImportSection() {
         {schedOn
           ? <>
               <button className="fec-btn ghost" style={{ fontSize: 11, padding: "3px 12px" }} onClick={() => saveSchedule(true)}
-                title="Save cycles/interval changes to the schedule">✓ Save schedule</button>
-              <button className="fec-btn ghost" style={{ fontSize: 11, padding: "3px 12px" }} onClick={() => saveSchedule(false)}>■ Disable</button>
+                title="Saves the cycles, the files ticked and how often">Save the schedule</button>
+              <button className="fec-btn ghost" style={{ fontSize: 11, padding: "3px 12px" }} onClick={() => saveSchedule(false)}>Switch the schedule off</button>
             </>
-          : <button className="fec-btn ghost" style={{ fontSize: 11, padding: "3px 12px" }} onClick={() => saveSchedule(true)}>▶ Enable schedule</button>}
+          : <button className="fec-btn ghost" style={{ fontSize: 11, padding: "3px 12px" }} onClick={() => saveSchedule(true)}>Switch the schedule on</button>}
         {msg && <span style={{ fontSize: 11, color: msg.startsWith("Failed") ? "var(--rose)" : "var(--olive)" }}>{msg}</span>}
       </div>
       {st?.running && (
@@ -7065,8 +7094,9 @@ function BulkImportSection() {
         </div>
       )}
       <div className="sub" style={{ marginTop: 6, fontSize: 10.5 }}>
-        Loads the FEC's nationwide bulk files (committee/candidate masters + every PAC→candidate contribution; +oth adds PAC→PAC transfers)
-        into the permanent ledger. Downloads cache in data/bulk and re-runs only re-read changed cycles' files. The import survives closing this page.
+        Loads the FEC’s nationwide files: the lists of committees and candidates, every committee’s gifts to candidates, what committees spent,
+        and outside spending. Ticking committee-to-committee gifts adds those; ticking Tennessee individual donors adds every listed gift to or from Tennessee, which takes several minutes a cycle.
+        A file downloaded less than 20 hours ago is reused. A load goes on if you close this page.
       </div>
     </div>
   );
@@ -7238,11 +7268,12 @@ function AdminPanel({ onClose, onMembersRefreshed }) {
       if (!res.ok) throw new Error(d?.error?.message || `HTTP ${res.status}`);
       setBackupMsg(`Compacted: ${(d.beforeBytes / 1e6).toFixed(1)} MB → ${(d.afterBytes / 1e6).toFixed(1)} MB`);
       await loadStatus();
-    } catch (e) { setBackupMsg(`Backup failed: compact — ${e.message}`); }
+    } catch (e) { setBackupMsg(`Compacting failed: ${e.message}`); }
     finally { setCompacting(false); }
   };
 
   const clearCache = async () => {
+    if (!window.confirm("Clear every saved lookup? Nothing you keep is lost, but pages will ask the FEC and the state again as they are opened, which is slower for a while.")) return;
     setCacheClearing(true);
     try {
       await fetch("/api/admin/clear-cache", { method: "POST" });
@@ -7284,42 +7315,36 @@ function AdminPanel({ onClose, onMembersRefreshed }) {
       padding: "16px 20px", marginBottom: 16,
     }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 14 }}>
-        <span style={{ fontSize: 11, letterSpacing: ".12em", textTransform: "uppercase", color: "var(--muted)" }}>System Status</span>
-        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-          <button className="fec-btn ghost" style={{ fontSize: 11, padding: "3px 12px" }}
-            onClick={runScript} disabled={scriptRunning}>
-            {scriptRunning ? "⟳ Running…" : "↺ Run Download Script"}
-          </button>
-          <button className="fec-btn ghost" style={{ fontSize: 11, padding: "3px 12px" }}
-            onClick={refreshMembers} disabled={membersRefreshing}
-            title="Re-read member data from disk and refresh map colors (run the download script first to update the data)">
-            {membersRefreshing ? "Refreshing…" : "⟳ Refresh Map Colors"}
-          </button>
+        <span style={{ fontSize: 11, letterSpacing: ".12em", textTransform: "uppercase", color: "var(--muted)" }}>Admin</span>
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", justifyContent: "flex-end" }}>
           <button className="fec-btn ghost" style={{ fontSize: 11, padding: "3px 12px" }}
             onClick={runBackup} disabled={backingUp}
-            title="Checked snapshot of the whole database into data/backups (also runs on a schedule)">
-            {backingUp ? "Backing up…" : "💾 Backup DB"}
-          </button>
-          <button className="fec-btn ghost" style={{ fontSize: 11, padding: "3px 12px" }}
-            onClick={clearCache} disabled={cacheClearing}>
-            {cacheClearing ? "Clearing…" : "🗑 Clear Cache"}
+            title="Saves a checked copy of the whole database into data/backups. This also happens by itself on a schedule (see Upkeep below).">
+            {backingUp ? "Backing up…" : "Back up now"}
           </button>
           <button className="fec-btn ghost" style={{ fontSize: 11, padding: "3px 12px" }}
             onClick={compactDb} disabled={compacting}
-            title="Delete long-expired cache rows, reclaim free pages (VACUUM) and refresh query-planner statistics">
-            {compacting ? "Compacting…" : "⇲ Compact DB"}
+            title="Makes the database file smaller: removes long-expired saved lookups and the empty space they leave. The app pauses for up to a minute. Nothing you keep is removed.">
+            {compacting ? "Compacting…" : "Compact the database"}
+          </button>
+          <button className="fec-btn ghost" style={{ fontSize: 11, padding: "3px 12px" }}
+            onClick={clearCache} disabled={cacheClearing}
+            title="Deletes the saved answers from the FEC and the state that pages reuse for a while (the cache). Stored gifts, reports and your own choices are not touched; a page asks its source again the next time it is opened.">
+            {cacheClearing ? "Clearing…" : "Clear saved lookups"}
           </button>
           <button className="fec-btn ghost" style={{ fontSize: 11, padding: "3px 12px" }}
             onClick={clearAi} disabled={aiClearing}
-            title="Delete all stored AI narratives — they regenerate on next view">
-            {aiClearing ? "Clearing…" : "🗑 Clear AI Summaries"}
+            title="Deletes every stored write-up by the local model. Each one is written again, slowly, the next time it is viewed.">
+            {aiClearing ? "Clearing…" : "Delete AI write-ups"}
           </button>
-          <button onClick={onClose} style={{ background: "none", border: "none", color: "var(--muted)", cursor: "pointer", fontSize: 16, padding: "0 4px" }}>✕</button>
+          <button onClick={onClose} aria-label="Close Admin" title="Close" style={{ background: "none", border: "none", color: "var(--muted)", cursor: "pointer", fontSize: 16, padding: "0 4px" }}>✕</button>
         </div>
       </div>
+      <div className="sub" style={{ fontSize: 11, marginBottom: 10 }}>In order below: upkeep of the database, the models and the system, then every data source with its schedule and button, election results, the FEC’s bulk files, and the connections.</div>
+      <div style={{ fontSize: 10, color: "var(--muted)", letterSpacing: ".1em", textTransform: "uppercase", marginBottom: 6 }}>Upkeep</div>
 
       {membersMsg && <div style={{ fontSize: 11, color: membersMsg.startsWith("Failed") ? "var(--rose)" : "var(--olive)", marginBottom: 10 }}>{membersMsg}</div>}
-      {backupMsg && <div style={{ fontSize: 11, color: backupMsg.startsWith("Backup failed") ? "var(--rose)" : "var(--olive)", marginBottom: 10 }}>{backupMsg}</div>}
+      {backupMsg && <div style={{ fontSize: 11, color: /^(Backup|Compacting) failed/.test(backupMsg) ? "var(--rose)" : "var(--olive)", marginBottom: 10 }}>{backupMsg}</div>}
       {status?.backup && (
         <div style={{ fontSize: 11, color: status.backup.overdue ? "var(--rose)" : "var(--muted)", marginBottom: 10 }}>
           {status.backup.newestAt
@@ -7340,17 +7365,17 @@ function AdminPanel({ onClose, onMembersRefreshed }) {
         </div>
       )}
       {statusLoading && <span className="fec-spin" style={{ fontSize: 11 }}>Loading…</span>}
+      {status && !statusLoading && <div style={{ fontSize: 10, color: "var(--muted)", letterSpacing: ".1em", textTransform: "uppercase", margin: "12px 0 6px", borderTop: "1px dashed var(--line)", paddingTop: 12 }}>Models and system</div>}
       {status && !statusLoading && (
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 16, marginBottom: scriptLog != null ? 14 : 0 }}>
           <div>
-            <div style={{ fontSize: 10, color: "var(--muted)", letterSpacing: ".1em", textTransform: "uppercase", marginBottom: 4 }}>Cache</div>
+            <div style={{ fontSize: 10, color: "var(--muted)", letterSpacing: ".1em", textTransform: "uppercase", marginBottom: 4 }} title="Answers from the FEC and the state that pages reuse for a while">Saved lookups</div>
             <div style={{ fontSize: 13 }}>{status.cache?.count ?? "—"} entries</div>
-            <div style={{ fontSize: 11, color: "var(--muted)" }}>DB: {fmtBytes(status.cache?.dbSizeBytes)}</div>
-            <div style={{ fontSize: 11, color: "var(--muted)" }}>{status.persistent ? "SQLite" : "In-memory"}</div>
+            <div style={{ fontSize: 11, color: "var(--muted)" }}>Database file: {fmtBytes(status.cache?.dbSizeBytes)}</div>
             {status.storage && (
               <div style={{ fontSize: 11, color: "var(--muted)" }}
                 title={`Expired responses are kept ${status.storage.staleGraceDays} days as a fallback for when the FEC or TREF is down`}>
-                + {status.storage.cacheStale} stale fallback · {fmtBytes(status.storage.reclaimableBytes)} reclaimable
+                + {status.storage.cacheStale} expired, kept as a fallback · {fmtBytes(status.storage.reclaimableBytes)} freed by compacting
               </div>
             )}
           </div>
@@ -7367,10 +7392,10 @@ function AdminPanel({ onClose, onMembersRefreshed }) {
             </div>
           )}
           <div>
-            <div style={{ fontSize: 10, color: "var(--muted)", letterSpacing: ".1em", textTransform: "uppercase", marginBottom: 4 }}>AI Summaries</div>
+            <div style={{ fontSize: 10, color: "var(--muted)", letterSpacing: ".1em", textTransform: "uppercase", marginBottom: 4 }}>AI write-ups</div>
             <div style={{ fontSize: 13 }}>{status.ai?.count ?? "—"} stored</div>
-            <div style={{ fontSize: 11, color: "var(--muted)" }}>TN reports: {status.tnReports ?? "—"}</div>
-            <div style={{ fontSize: 11, color: "var(--muted)" }}>refreshable per-item</div>
+            <div style={{ fontSize: 11, color: "var(--muted)" }}>Tennessee reports on file: {status.tnReports ?? "—"}</div>
+            <div style={{ fontSize: 11, color: "var(--muted)" }}>each can be redone on its own page</div>
           </div>
           <div>
             <div style={{ fontSize: 10, color: "var(--muted)", letterSpacing: ".1em", textTransform: "uppercase", marginBottom: 4 }}>Narrative AI</div>
@@ -7409,7 +7434,7 @@ function AdminPanel({ onClose, onMembersRefreshed }) {
               web search: {oll?.search?.configured ? oll.search.provider : "off (local only)"}
             </div>
           </div>
-          <div style={{ minWidth: 240 }}>
+          <div style={{ minWidth: 240, gridColumn: "span 2" }}>
             <div style={{ fontSize: 10, color: "var(--muted)", letterSpacing: ".1em", textTransform: "uppercase", marginBottom: 4 }}>One model for everything</div>
             <div style={{ display: "flex", gap: 6 }}>
               <input className="fec-ask-input" style={{ flex: 1, minWidth: 0, fontSize: 12, padding: "4px 8px" }} value={sharedUrl ?? oll?.shared?.url ?? ""} onChange={(e) => setSharedUrl(e.target.value)}
@@ -7429,14 +7454,14 @@ function AdminPanel({ onClose, onMembersRefreshed }) {
             <div style={{ fontSize: 11, color: "var(--muted)" }}>Heap {status.memory?.heapUsedMB} MB · RSS {status.memory?.rssMB} MB</div>
           </div>
           <div>
-            <div style={{ fontSize: 10, color: "var(--muted)", letterSpacing: ".1em", textTransform: "uppercase", marginBottom: 4 }}>Districts</div>
-            <div style={{ fontSize: 13 }}>{status.districts?.files ?? "—"} state files on disk</div>
-            <div style={{ fontSize: 11, color: "var(--muted)" }}>119th Congress</div>
+            <div style={{ fontSize: 10, color: "var(--muted)", letterSpacing: ".1em", textTransform: "uppercase", marginBottom: 4 }}>District maps</div>
+            <div style={{ fontSize: 13 }}>{status.districts?.files ?? "—"} states, lines to 2024</div>
+            <div style={{ fontSize: 11, color: "var(--muted)" }}>{status.districts?.files2026 ?? 0} states, lines used in 2026</div>
           </div>
           <div>
-            <div style={{ fontSize: 10, color: "var(--muted)", letterSpacing: ".1em", textTransform: "uppercase", marginBottom: 4 }}>Runtime</div>
-            <div style={{ fontSize: 13 }}>{status.node || "—"}</div>
-            <div style={{ fontSize: 11, color: "var(--muted)" }}>Node.js</div>
+            <div style={{ fontSize: 10, color: "var(--muted)", letterSpacing: ".1em", textTransform: "uppercase", marginBottom: 4 }}>Runs on</div>
+            <div style={{ fontSize: 13 }}>Node.js {status.node || "—"}</div>
+            <div style={{ fontSize: 11, color: "var(--muted)" }}>{status.persistent ? "data kept on disk" : "data in memory only"}</div>
           </div>
         </div>
       )}
@@ -7453,8 +7478,10 @@ function AdminPanel({ onClose, onMembersRefreshed }) {
         </div>
       )}
 
-      <ConnectionsSection />
+      <DataSources onMembers={{ run: runScript, running: scriptRunning, reload: refreshMembers, reloading: membersRefreshing }} onLeave={onClose} />
+      <ResultsAdmin />
       <BulkImportSection />
+      <ConnectionsSection />
     </div>
   );
 }
@@ -8005,6 +8032,11 @@ export default function App() {
   }, []);
 
   const [showAdmin, setShowAdmin] = useState(false);
+  useEffect(() => { // a page may ask for Admin to be opened (the upload of the state's results file lives there)
+    const open = () => { setShowAdmin(true); window.scrollTo({ top: 0 }); };
+    window.addEventListener("fec-open-admin", open);
+    return () => window.removeEventListener("fec-open-admin", open);
+  }, []);
   const [showAlerts, setShowAlerts] = useState(false);
   const [alertCount, setAlertCount] = useState(0);
   useEffect(() => { // badge on load without opening the panel
@@ -8468,6 +8500,12 @@ export default function App() {
             onSelect={(cd) => setDistrict(cd.padStart(2, "0"))}
             memberRefreshKey={memberRefreshKey}
           />
+        )}
+        {(view === "money" || view === "field") && !fedPerson && office === "S" && <SenateMap cycle={wantCycle} state={state} onSelect={setState} />}
+        {/* the result of the race chosen on the map or in the filters: votes beside money, read from disk */}
+        {view === "money" && !fedPerson && (office === "S" || (office === "H" && district)) && (
+          <RaceResult office={office} state={state} district={district} cycle={cycle}
+            onOpen={(r) => openFed({ candId: r.fec.id, name: r.fec.name, party: r.fec.party || "", office, state, district: office === "H" ? district : "", pcc: "", cycle })} />
         )}
 
         {visited.tn && (

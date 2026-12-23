@@ -29,6 +29,9 @@ import { registerPenalties } from "./penalties.js";
 import { registerCongress } from "./congress.js";
 import { registerRecords } from "./records.js";
 import { registerWatchdog } from "./watchdog.js";
+import { registerResults } from "./results.js";
+import { registerSources } from "./sources.js";
+import { STATE_LATE } from "./statelate.js";
 import { registerQuestions, createLookups, readOnlyDb } from "./question.js";
 import { registerBrief } from "./brief.js";
 import { SITES as COUNTY_SITES } from "./countysites.js";
@@ -3422,7 +3425,9 @@ function spawnDownloadScript(label = "auto") {
   child.on("close", () => { scriptRunning = false; console.log(`[${label}] download script finished.`); });
   child.on("error", (e) => { scriptRunning = false; console.error(`[${label}] script error: ${e.message}`); });
 }
-if (!REHEARSAL) setTimeout(() => {
+// Looked at soon after the start and every six hours after, so an app that runs for weeks still gets the
+// new member list (it used to be looked at only when the app started).
+const refreshMembersIfOld = () => {
   try {
     const legFile = path.join(DATA_DIR, "legislators-current.json");
     const stat = fs.statSync(legFile);
@@ -3434,7 +3439,8 @@ if (!REHEARSAL) setTimeout(() => {
   } catch {
     // File doesn't exist yet — user will trigger it from admin panel
   }
-}, 8_000); // 8s after startup so server is fully ready
+};
+if (!REHEARSAL) { setTimeout(refreshMembersIfOld, 8_000); setInterval(refreshMembersIfOld, 6 * HOUR).unref(); } // 8s after startup so server is fully ready
 
 /// ---- competitive / contested district data ----
 // (registered BEFORE /api/districts/:fips so the param route doesn't swallow the literal path)
@@ -3449,6 +3455,14 @@ app.get("/api/districts/competitive", (_req, res) => {
 app.get("/api/districts/:fips", async (req, res) => {
   const { fips } = req.params;
   if (!/^\d{2}$/.test(fips)) return res.status(400).json({ error: { message: "Invalid FIPS code." } });
+
+  // The lines drawn for the 2026 elections (the 120th Congress) are kept beside the older ones by
+  // server/results.js. They are only ever read from disk: no file yet, and the page draws the older lines.
+  if (req.query.lines === "120") {
+    const file = path.join(DATA_DIR, "districts120", `${fips}.json`);
+    try { if (fs.statSync(file).size > 200) return res.sendFile(file, { headers: { "Content-Type": "application/json; charset=utf-8" }, maxAge: 3_600_000, etag: true, lastModified: true }); } catch { /* not read yet */ }
+    return res.status(404).json({ error: { message: "The 2026 district lines for this state have not been read yet." } });
+  }
 
   // 1. Serve from pre-downloaded file (zero network, zero latency after first run)
   // Streamed straight off disk (no parse + re-stringify of a multi-MB file per request), gzipped by
@@ -3806,8 +3820,9 @@ app.get("/api/admin/status", (_req, res) => {
   const count = cacheCount();
   let dbSizeBytes = null;
   try { dbSizeBytes = fs.statSync(path.join(DATA_DIR, "fec-terminal.db")).size; } catch { /* no file */ }
-  let districtFiles = 0;
+  let districtFiles = 0, districtFiles2026 = 0;
   try { districtFiles = fs.readdirSync(DISTRICTS_DIR).length; } catch { /* dir missing */ }
+  try { districtFiles2026 = fs.readdirSync(path.join(DATA_DIR, "districts120")).length; } catch { /* not read yet */ }
   res.json({
     persistent,
     cache: { count, dbSizeBytes },
@@ -3816,7 +3831,7 @@ app.get("/api/admin/status", (_req, res) => {
     uptime: Math.round(process.uptime()),
     memory: { heapUsedMB: (process.memoryUsage().heapUsed / 1e6).toFixed(1), rssMB: (process.memoryUsage().rss / 1e6).toFixed(1) },
     node: process.version,
-    districts: { files: districtFiles },
+    districts: { files: districtFiles, files2026: districtFiles2026 },
     storage: dbStorageStats(),
     backup: backupStatus(),
     upkeep: upkeep.status(),
@@ -4792,6 +4807,8 @@ const profile = persistent && names ? registerProfile(app, { db: rawDb(), names,
 if (persistent && names) registerAddresses(app, { names });
 // local watchdog: the Comptroller's audits and investigations beside each county's officials and donors (server/watchdog.js)
 const watchdog = persistent ? registerWatchdog(app, { db: rawDb(), settingGet, settingSet, counties: TN_COUNTIES, background: !REHEARSAL }) : null;
+// election results kept on disk: every 2026 federal race, and Tennessee county by county (server/results.js)
+const results = persistent ? registerResults(app, { db: rawDb(), settingGet, settingSet, rollup, counties: TN_COUNTIES, dataDir: DATA_DIR, express, background: !REHEARSAL }) : null;
 // the weekly brief: one email a week about what the reader follows, through the existing mail settings, with a preview and an off switch (server/brief.js)
 const briefFollowing = () => {
   const d = rawDb(), has = (t) => !!d.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(t);
@@ -5066,6 +5083,12 @@ app.post("/api/tn/auto/run", (_req, res) => {
 });
 
 // unknown API routes get a JSON 404, never the SPA shell
+// every outside source in one list for Admin: its schedule, last read, last problem and the request its button sends (server/sources.js)
+if (persistent) registerSources(app, { db: rawDb(), settingGet, STATE_LATE, congress, penalties, interests, watchdog, bills, local, results,
+  bulk: { sched: bulkSchedGet, last: bulkLastGet, nextAt: bulkNextAt, running: () => bulkJob.running },
+  members: () => { let at = null; try { at = fs.statSync(path.join(DATA_DIR, "legislators-current.json")).mtimeMs; } catch { /* never downloaded */ } return { at, running: scriptRunning }; },
+  tnAuto: tnAutoCfg, tnAutoLast, tnAutoRunning: () => tnAuto.running,
+  backfill: () => ({ last: tnBackfillLast(), running: tnBackfill.running, current: tnBackfill.current }) });
 app.all("/api/*", (req, res) => res.status(404).json({ error: { message: `No such endpoint: ${req.method} ${req.path}` } }));
 
 // ---- static frontend ----

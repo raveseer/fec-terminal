@@ -162,26 +162,43 @@ export function StateDollars({ onOpenLocal }) {
 //  Election results
 // =============================================================================================
 export function Results({ onCandidate }) {
-  const [list, e0] = useFetch("/api/tn/results/elections", []);
+  // when the state's file for an election is saved in Admin, the list here is read again
+  const [saved, setSaved] = useState(0);
+  useEffect(() => { const again = () => setSaved((n) => n + 1); window.addEventListener("fec-state-file-saved", again); return () => window.removeEventListener("fec-state-file-saved", again); }, []);
+  const [list, e0] = useFetch(`/api/tn/results/elections?v=${saved}`, [saved]);
   const [el, setEl] = useState(""); const [office, setOffice] = useState(null); const [county, setCounty] = useState("");
-  useEffect(() => { if (list?.elections?.length && !el) setEl(list.elections[0].id); }, [list, el]);
-  const [idx, e1] = useFetch(el ? `/api/tn/results?${qs({ election: el })}` : null, [el]);
+  useEffect(() => { if (list?.elections?.length && !el) setEl((list.elections.find((x) => x.loaded) || list.elections[0]).id); }, [list, el]);
+  // an election that is not on file is not asked for: the page shows where its file is and how to bring it in
+  const here = list?.elections?.find((x) => x.id === el), onFile = !!here?.loaded;
+  const [idx, e1] = useFetch(el && onFile ? `/api/tn/results?${qs({ election: el })}` : null, [el, onFile]);
   useEffect(() => { if (idx?.offices?.length && !office) setOffice({ office: idx.offices[0].office, etype: idx.offices[0].etype }); }, [idx]); // eslint-disable-line react-hooks/exhaustive-deps
-  const [d, e2] = useFetch(el && office ? `/api/tn/results?${qs({ election: el, office: office.office, type: office.etype, county })}` : null, [el, office?.office, office?.etype, county]);
+  const [d, e2] = useFetch(el && onFile && office ? `/api/tn/results?${qs({ election: el, office: office.office, type: office.etype, county })}` : null, [el, onFile, office?.office, office?.etype, county]);
   const err = e0 || e1 || e2;
+  const [files] = useFetch(`/api/results/state-files?v=${saved}`, [saved]);
+  const up = files?.elections?.find((x) => x.id.replace(/-/g, "") === el) || null; // when the state's file for this election was uploaded, if it was
   return (
     <>
-      <p className="tx-lede">Official results by county. Pick an election and a race, then open a candidate to see who paid for the campaign.</p>
+      <p className="tx-lede">Official results by county. Pick an election and a race, then open a candidate to see who paid for the campaign. An election marked “not on file” is brought in from the state’s own spreadsheet.</p>
       <div className="tx-panel">
         <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-          <select style={inputStyle} value={el} onChange={(e) => { setEl(e.target.value); setOffice(null); setCounty(""); }} aria-label="Election">{list?.elections.map((x) => <option key={x.id} value={x.id}>{x.date}</option>)}</select>
+          <select style={inputStyle} value={el} onChange={(e) => { setEl(e.target.value); setOffice(null); setCounty(""); }} aria-label="Election">{list?.elections.map((x) => <option key={x.id} value={x.id}>{x.date}{x.loaded ? "" : " · not on file"}</option>)}</select>
           {idx && <select style={{ ...inputStyle, maxWidth: 420 }} value={office ? `${office.office}|${office.etype}` : ""} onChange={(e) => { const [o, t] = e.target.value.split("|"); setOffice(e.target.value ? { office: o, etype: t } : null); setCounty(""); }} aria-label="Race">
             <option value="">Choose a race ({idx.offices.length})</option>{idx.offices.map((o) => <option key={`${o.office}|${o.etype}`} value={`${o.office}|${o.etype}`}>{o.office}{o.etype ? ` — ${o.etype}` : ""}</option>)}</select>}
           {d && d.counties.length > 1 && <select style={inputStyle} value={county} onChange={(e) => setCounty(e.target.value)} aria-label="County"><option value="">All {d.counties.length} counties</option>{d.counties.map((c) => <option key={c.name}>{c.name}</option>)}</select>}
-          {el && !idx && !err && <span className="fec-spin">Loading the precinct spreadsheet (first time takes up to a minute)</span>}
+          {el && onFile && !idx && !err && <span className="fec-spin">Reading the stored results</span>}
         </div>
       </div>
       {err && <div className="fec-error" role="alert">{err}</div>}
+      {here && !onFile && (
+        <div className="tx-panel">
+          <h3>The {here.date} election is not on file</h3>
+          <div style={{ fontSize: 13 }}>The app does not read the Secretary of State’s site by itself. Bring this election in with two steps:</div>
+          <ol style={{ fontSize: 13, margin: "8px 0 0 18px", padding: 0, lineHeight: 1.9 }}>
+            <li>{up?.link?.direct ? <a className="fec-extlink" href={up.link.url} target="_blank" rel="noopener noreferrer">Get the state’s spreadsheet for this election ↗</a> : <><a className="fec-extlink" href={up?.link?.url || "https://sos.tn.gov/elections/results"} target="_blank" rel="noopener noreferrer">Open the state’s results page ↗</a> and choose “Results by Precinct Spreadsheet” under this election’s date</>}, and save it.</li>
+            <li><button className="fec-btn ghost sm" onClick={() => { try { sessionStorage.setItem("stateFileElection", here.date); } catch { /* private mode: Admin opens on its own choice */ } window.dispatchEvent(new CustomEvent("fec-open-admin")); }}>Upload it in Admin ▸</button> It is checked and shown to you before anything is saved, and then appears here and on the county map.</li>
+          </ol>
+        </div>
+      )}
       {d && (
         <div className="tx-cols" style={{ gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1.2fr)" }}>
           <div className="tx-panel">
@@ -199,7 +216,8 @@ export function Results({ onCandidate }) {
           </div>
         </div>
       )}
-      <div className="tx-note">Source: <a className="fec-extlink" href="https://sos.tn.gov/elections/results" target="_blank" rel="noopener noreferrer">Tennessee Secretary of State, election results ↗</a>. State and federal races only; county and city races are not in these files.</div>
+      <div className="tx-note">Source: <a className="fec-extlink" href="https://sos.tn.gov/elections/results" target="_blank" rel="noopener noreferrer">Tennessee Secretary of State, election results ↗</a>. State and federal races only; county and city races are not in these files.
+        {up?.uploaded ? ` This election’s count is the state’s official file, uploaded ${new Date(up.uploaded.at).toLocaleDateString([], { month: "short", day: "numeric", year: "numeric" })}.` : ""} A newer file from the state is brought in under Admin › Election results: a link straight to the file, then an upload.</div>
     </>
   );
 }

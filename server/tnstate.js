@@ -3,7 +3,7 @@
 //   • Contracts   — the Central Procurement Office's "All Contracts" Tableau view, exported as CSV
 //   • Organization— one name across incentives, contracts, lobbying, federal awards and the giving
 //                   of its employees and PAC, at federal, state and local level
-//   • Results     — Secretary of State precinct spreadsheets, rolled up to county
+//   • Results     — Secretary of State precinct spreadsheets, rolled up to county (uploaded by the reader in Admin; nothing is asked of the state's site)
 //   • Bill votes  — committee and floor votes from the General Assembly bill page
 //   • Nonprofits  — IRS filings via ProPublica's Nonprofit Explorer API
 // Every source was fetched and its structure checked in Nov 2026.
@@ -11,6 +11,7 @@
 import { rawDb, settingGet, settingSet } from "./db.js";
 import { cached, usa, currentFY, TN_COUNTIES } from "./tnx.js";
 import { xlsxRows, excelDate, csvRows } from "./xlsx.js";
+import { STATE_FILES } from "./results.js";
 import { orgKey, isPublic, tidy, ORG_WORD } from "./paid.js";
 import { ofOrg, UNSORTED } from "./industry.js";
 
@@ -302,48 +303,20 @@ export function registerTnState(app, { normalizeEmployerName, lobbyIndex, fecFet
   });
 
   // =====================================================================================
-  //  Election results (county totals from the precinct spreadsheet)
+  //  Election results (county totals from the state's precinct spreadsheet)
   // =====================================================================================
-  const electionFiles = () => cached("tn:sos:resultfiles:v2", DAY, async () => {
-    const html = await get("https://sos.tn.gov/elections/results");
-    const seen = new Map();
-    for (const m of html.matchAll(/href="([^"]+\/(\d{8})[A-Za-z]*by[Pp]recinct[^"]*\.xlsx)"/g)) if (!seen.has(m[2])) seen.set(m[2], m[1]);
-    return { files: [...seen].map(([d, url]) => ({ id: d, date: `${d.slice(0, 4)}-${d.slice(4, 6)}-${d.slice(6, 8)}`, url })).sort((a, b) => b.id.localeCompare(a.id)) };
-  }).then((x) => x.files || []);
-  const loadElection = (id) => once(`el:${id}`, async () => {
-    if (db.prepare("SELECT 1 FROM tn_result WHERE election = ? LIMIT 1").get(id)) return;
-    const f = (await electionFiles()).find((x) => x.id === id);
-    if (!f) throw new Error("No precinct spreadsheet is published for that election.");
-    const rows = xlsxRows(await get(f.url, { binary: true, timeout: 240_000 }));
-    const head = (rows[0] || []).map((h) => String(h || "").toUpperCase());
-    const c = (name) => head.indexOf(name);
-    const ix = { county: c("COUNTY"), office: c("OFFICENAME"), etype: c("ELECTTYPE") };
-    if (ix.county < 0 || ix.office < 0) throw new Error("The results spreadsheet layout has changed.");
-    const slots = []; for (let k = 1; k <= 20; k++) { const n = c(`RNAME${k}`); if (n < 0) break; slots.push([n, c(`PARTY${k}`), c(`PVTALLY${k}`)]); }
-    const agg = new Map();
-    for (const r of rows.slice(1)) {
-      const county = r[ix.county], office = r[ix.office]; if (!county || !office) continue;
-      for (const [n, p, v] of slots) {
-        const cand = r[n]; if (!cand) continue;
-        const key = `${r[ix.etype] || ""}\u0001${office}\u0001${county}\u0001${cand}`;
-        const cur = agg.get(key) || { party: r[p] || "", votes: 0 };
-        cur.votes += Number(r[v]) || 0; agg.set(key, cur);
-      }
-    }
-    if (agg.size < 50) throw new Error("The results spreadsheet came back nearly empty.");
-    tx(() => {
-      const ins = db.prepare("INSERT OR REPLACE INTO tn_result (election, etype, office, county, candidate, party, votes) VALUES (?, ?, ?, ?, ?, ?, ?)");
-      for (const [key, v] of agg) { const [etype, office, county, cand] = key.split("\u0001"); ins.run(id, etype, office, county, cand, v.party, v.votes); }
-    });
+  // The Secretary of State's servers turn programs away, so this page asks them for nothing. The reader
+  // gets the state's spreadsheet in their own browser and uploads it under Admin (server/results.js, which
+  // checks it and writes tn_result). Here: the elections on file, and the ones whose file is known but not yet in.
+  const storedElections = () => new Set(db.prepare("SELECT DISTINCT election FROM tn_result").all().map((r) => r.election));
+  app.get("/api/tn/results/elections", (_req, res) => {
+    const have = storedElections(), ids = new Set([...have, ...Object.keys(STATE_FILES).map((d) => d.replace(/-/g, ""))]);
+    res.json({ elections: [...ids].filter((id) => /^\d{8}$/.test(id)).sort().reverse().map((id) => ({ id, date: `${id.slice(0, 4)}-${id.slice(4, 6)}-${id.slice(6, 8)}`, loaded: have.has(id) })) });
   });
-  app.get("/api/tn/results/elections", async (_req, res) => {
-    try { const files = await electionFiles(); const have = new Set(db.prepare("SELECT DISTINCT election FROM tn_result").all().map((r) => r.election)); res.json({ elections: files.map((f) => ({ id: f.id, date: f.date, loaded: have.has(f.id) })) }); }
-    catch (e) { fail(res, 502, e.message); }
-  });
-  app.get("/api/tn/results", async (req, res) => {
+  app.get("/api/tn/results", (req, res) => {
     const id = qstr(req.query.election).replace(/\D/g, ""), office = qstr(req.query.office), etype = qstr(req.query.type), county = qstr(req.query.county);
     if (id.length !== 8) return fail(res, 400, "election must be YYYYMMDD.");
-    try { await loadElection(id); } catch (e) { return fail(res, 502, e.message); }
+    if (!db.prepare("SELECT 1 FROM tn_result WHERE election = ? LIMIT 1").get(id)) return res.status(404).json({ missing: true, election: id, error: { message: "This election is not on file. Get the state’s spreadsheet and upload it under Admin › Election results." } });
     const offices = db.prepare("SELECT office, etype, SUM(votes) votes, COUNT(DISTINCT county) counties FROM tn_result WHERE election = ? GROUP BY office, etype ORDER BY votes DESC").all(id);
     if (!office) return res.json({ election: id, offices });
     const where = ["election = ?", "office = ?"], args = [id, office];
