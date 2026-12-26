@@ -6,7 +6,7 @@ import path from "node:path";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fec-flows-"));
 process.env.DATA_DIR = dir;
-const { rawDb, settingGet } = await import("../server/db.js");
+const { rawDb, settingGet, settingSet } = await import("../server/db.js");
 const { createNames } = await import("../server/names.js");
 const { ofOrg, ofPerson, NO_JOB, NOT_GIVEN, SELF, UNSORTED } = await import("../server/industry.js");
 const { purposeOf, pacKinds, cycleOf, registerFlows } = await import("../server/flows.js");
@@ -32,7 +32,7 @@ const row = db.prepare("INSERT INTO contributions (source, sub_id, kind, donor_k
 let n = 0;
 const give = (to, name, amount, { employer = null, job = null, city = null, zip = null, date = "2026-03-01", src = "tn", type = null } = {}) => row.run(src, `g${++n}`, "contribution", `${name.replace(/[^A-Z ]/g, " ").replace(/\s+/g, " ").trim()}|TN`, name, employer, job, city, zip, type, to, date, "2026", amount);
 // SAMPAC is filled 3:1 by a brewer and the caucus; the caucus entirely by a bank
-give("20", "BIG BREWING COMPANY", 750); give("20", "HOUSE MAJORITY CAUCUS", 250); give("21", "FIRST BANK OF TENNESSEE", 1000);
+give("20", "BIG BREWING COMPANY", 750, { zip: "37203" }); give("20", "HOUSE MAJORITY CAUCUS", 250); give("21", "FIRST BANK OF TENNESSEE", 1000, { zip: "37010" }); // the brewer gives from Davidson County, the bank from Bedford
 give("10", "SAMPAC", 1000); give("10", "ACME HOSPITAL PAC", 500);
 give("10", "LAW, LEE", 100, { employer: "Self", job: "Attorney" }); give("10", "REST, RAY", 60, { employer: "Retired" });
 give("10", "HALL, HOLLY", 40, { employer: "City Consulting", job: "Lobbyist", city: "Nashville", zip: "37201" }); give("10", "SMITH, JOHN", 30, { employer: "Farm", city: "Nashville", zip: "37999" });
@@ -44,6 +44,8 @@ for (const [id, name, d, st] of [["C00000001", "RIVER FOR CONGRESS", "P", "TN"],
 give("C00000001", "RIVER SHARED FUND", 9000, { src: "fec", type: "PAC" }); give("C00000001", "SECOND BANK", 20000, { src: "fec", type: "ORG" }); give("C00000001", "RIVER, ROSE", 400, { src: "fec", type: "CAN" }); give("C00000001", "WINRED", 5000, { src: "fec", type: "PAC" });
 give("C00000001", "GRANT, GAIL", 250, { src: "fec", type: "IND", employer: "Mercy Hospital", date: "2026-05-02" });
 
+// which county each ZIP code lies in, as the Census list gives it (a made-up short list): Holly Hall's is Davidson's; John Smith's is on no list
+settingSet("tnZipCounty", JSON.stringify({ 37201: "037", 37203: "037", 37010: "003" }));
 const of = async function* (lines) { yield* lines; };
 test("organizations and people are sorted by what they do, and an unknown name is left unsorted", () => {
   for (const [name, want] of [["TENNESSEE HOSPITALITY PAC", "Retail, food and hotels"], ["TENNESSEE EDUC ASSN FUND FOR CHILDREN", "Labor unions"], ["FARMERS EMPLOYEE & AGENTS PAC", "Finance and insurance"], ["INT'L BROTHERHOOD OF ELECTRICAL WORKERS", "Labor unions"], ["SENATE REPUBLICAN CAUCUS", "Politicians, parties and caucuses"], ["XYZZY PAC", UNSORTED], ["XYZZY GOOD GOVERNMENT PAC", UNSORTED]]) assert.equal(ofOrg(name), want, name);
@@ -97,6 +99,32 @@ test("industries add up, and moving a name counts at once and can be undone", as
   assert.equal((await get())["Health care"], 500);
   const f = (await call("get /api/tn/flow/industries", { query: { src: "fec" } })).industries.map((i) => [i.industry, i.total]);
   assert.deepEqual(f, [["Health care", 250], ["Interest, refunds and other income", 20000], ["Joint fundraising committees", 9000], ["The candidate’s own money", 400]]); // and WinRed's own line is left out
+});
+test("the Money pages narrow to the giver's county, by the ZIP code on the gift, and say what they left out", async () => {
+  // by industry: of the gifts to state candidates, only Holly Hall's carries a Davidson ZIP code
+  const all = await call("get /api/tn/flow/industries", { query: { src: "tn", cycle: "2026" } }), dav = await call("get /api/tn/flow/industries", { query: { src: "tn", cycle: "2026", counties: "Davidson" } });
+  assert.equal(all.place, null);
+  assert.deepEqual([dav.total, dav.place.counties, dav.place.total, dav.place.n, dav.place.elsewhere.total, dav.place.outside.total], [40, ["Davidson"], 40, 1, 0, 0]);
+  assert.equal(dav.place.total + dav.place.noZip.total, all.total, "shown and left out add up to the whole");
+  assert.ok(dav.place.noZip.n >= 5, "a gift with no ZIP code, or a ZIP code on no list, is left out and counted as such, never placed by guess");
+  const one = await call("get /api/tn/flow/industry", { query: { name: dav.industries[0].industry, src: "tn", cycle: "2026", counties: "Davidson" } });
+  assert.deepEqual([one.total, one.place.total], [40, 40]);
+  assert.equal((await call("get /api/tn/flow/industries", { query: { src: "tn", cycle: "2026", counties: "Bedford" } })).total, 0, "nobody in Bedford gave to a candidate directly");
+  // PACs: what each took in from givers there; a PAC nobody there gave to is not listed
+  const pacs = await call("get /api/tn/flow/pacs", { query: { cycle: "2026", counties: "Davidson" } });
+  assert.deepEqual([pacs.rows.map((p) => [p.name, p.got]), pacs.place.total, pacs.place.elsewhere, pacs.place.noZip], [[["SAMPAC", 750]], 750, { total: 1000, n: 1 }, { total: 250, n: 1 }]);
+  assert.deepEqual([Object.values(pacs.counts).reduce((a, b) => a + b, 0), Object.values((await call("get /api/tn/flow/pacs", { query: { cycle: "2026" } })).counts).reduce((a, b) => a + b, 0)], [1, 3], "the count on each kind's tab is of the PACs listed, not of every PAC");
+  const pac = await call("get /api/tn/flow/pac", { query: { id: "20", cycle: "2026", counties: "Davidson" } });
+  assert.deepEqual([pac.donors.map((x) => [x.name, x.total]), pac.pac.got, pac.place.noZip.total], [[["BIG BREWING COMPANY", 750]], 750, 250]);
+  assert.equal((await call("get /api/tn/flow/pac", { query: { id: "20", cycle: "2026" } })).pac.got, 1000, "all of Tennessee: the PAC's whole intake, as before");
+  // donor to PAC to candidate: each donor's share, cut down to the part given from the place. The bank's money
+  // reached the candidate through the caucus and then SAMPAC, and is still the bank's county's.
+  const t = async (counties) => { const x = await call("get /api/tn/flow/through", { query: { cycle: "2026", counties } }); return [x.total, x.place?.whole ?? null, x.sources.filter((y) => !y.plain).map((y) => [y.name, y.total])]; };
+  assert.deepEqual(await t("Davidson"), [750, 1000, [["BIG BREWING COMPANY", 750]]]);
+  assert.deepEqual(await t("Bedford"), [250, 1000, [["FIRST BANK OF TENNESSEE", 250]]]);
+  assert.deepEqual((await t("Davidson|Bedford")).slice(0, 2), [1000, 1000]);
+  assert.deepEqual((await t("Anderson")).slice(0, 2), [0, 1000], "nobody there gave: nothing, not a guess");
+  assert.equal((await call("get /api/tn/flow/through", { query: { cycle: "2026" } })).place, null);
 });
 test("spending leaves money passed on out of the list of firms", async () => {
   const s = await call("get /api/tn/flow/spending", { query: { cycle: "2026" } });

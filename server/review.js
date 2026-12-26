@@ -35,9 +35,10 @@ export function createReview({ db, normName, stateLate = "state-late", now = Dat
   const PLACE = "COALESCE(f.county, s.county)";
 
   // the held rows, a batch at a time: { rows, total, amount, counties, reasons }
-  function held({ county = "", reason = "", doc = "", q = "", min = 0, sort = "amount", offset = 0, limit = 25 } = {}) {
+  function held({ county = "", several = [], reason = "", doc = "", q = "", min = 0, sort = "amount", offset = 0, limit = 25 } = {}) {
     const where = [], args = [];
     if (county) { where.push(`${PLACE} = ?`); args.push(county); }
+    else if (several.length) { where.push(`${PLACE} IN (SELECT value FROM json_each(?))`); args.push(JSON.stringify(several)); } // the counties picked on the map
     if (reason) { where.push("i.flags LIKE ?"); args.push(`%"${String(reason).replace(/[%"]/g, "")}%`); }
     if (doc) { where.push("i.doc_id = ?"); args.push(doc); }
     if (q) { where.push("(i.name LIKE ? OR f.display LIKE ?)"); const w = `%${String(q).replace(/[%_]/g, " ").trim()}%`; args.push(w, w); }

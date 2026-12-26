@@ -51,3 +51,21 @@ test("back at the list of people, everyone can be opened again", () => {
   assert.deepEqual(restoreTicks(people, { fed: {}, state: {}, local: {} }), ticks, "nothing ticked: the first ticks again");
   assert.deepEqual(restoreTicks(null, ticks), { fed: {}, state: {}, local: {} });
 });
+
+test("a federal candidate opened by name alone still gets a page: with a committee it adds it up, with none it says so", async () => {
+  const { fedFound, anyTick } = await import("../src/people.js");
+  const c = { candId: "H6TN00901", name: "RIVERS, DANA", party: "Republican", office: "H", state: "TN", district: "01", cycle: "2026" };
+  // the committee the stored FEC files name for them: its box starts ticked, so the page has donors to ask for
+  const withOne = fedFound(c, [{ id: "C00000901", name: "RIVERS FOR CONGRESS", role: "principal" }, { id: "C00000903", name: "RIVERS VICTORY FUND", role: "joint fundraising" }]);
+  const people = groupPeople(withOne), ticks = defaultTicks(people);
+  assert.deepEqual([people.length, people[0].name, people[0].lines], [1, "Dana Rivers", ["U.S. House, TN-01"]]);
+  assert.deepEqual(ticks, { fed: { C00000901: true }, state: {}, local: {} });
+  assert.equal(anyTick(ticks), true);
+  assert.deepEqual([withOne.fedOnly.candId, withOne.federal[0].cycles], ["H6TN00901", ["2026"]]);
+  // no committee anywhere: one person, nothing ticked, so the page must not ask the server to add up nothing
+  const none = fedFound(c, []), nobody = defaultTicks(groupPeople(none));
+  assert.deepEqual([groupPeople(none).length, nobody, anyTick(nobody)], [1, { fed: {}, state: {}, local: {} }, false]);
+  assert.equal(openPersonOf(groupPeople(none), nobody), null);
+  assert.deepEqual(fedFound({ candId: "S6TN00001", name: "FOX, PAT", office: "S", state: "TN" }, null, "2026").federal[0], { candId: "S6TN00001", name: "FOX, PAT", office: "S", state: "TN", district: "", party: "", cycles: ["2026"], committees: [] });
+  assert.deepEqual([anyTick(null), anyTick({ fed: { C1: false } }), anyTick({ fed: {}, state: {}, local: { F1: true } })], [false, false, true]);
+});

@@ -13,6 +13,7 @@ export const css = `
     --bone:#E7ECEE; --muted:#93A1A9; --sub:#93A1A9; --border:#2E3D46;
     --brass:#DDB548; --brass-hi:#EBC766; --brass-ink:#1B1403;
     --olive:#63BDB1; --rose:#E8776A; --danger:#E8776A; --warn:#E39A4E;
+    --seq1:#1F7068; --seq2:#2F968B; --seq3:#63BDB1; --seq4:#B5E6DF; /* how much is on file, least to most: one hue, checked against --panel */
     --radius:8px; --radius-sm:5px;
     --font-ui:'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
     --font-num:'IBM Plex Mono', ui-monospace, Menlo, monospace;
@@ -27,6 +28,7 @@ export const css = `
       --bone:#141D23; --muted:#586872; --sub:#586872; --border:#C9D3D9;
       --brass:#7A5B00; --brass-hi:#93700A; --brass-ink:#FFFFFF;
       --olive:#136F68; --rose:#B33A2B; --danger:#B33A2B; --warn:#A85A0C;
+      --seq1:#6CC4BA; --seq2:#3A9F94; --seq3:#17786F; --seq4:#0A4A45;
       --shadow:0 1px 2px rgb(20 29 35 / .08), 0 10px 28px rgb(20 29 35 / .10);
     }
   }
@@ -36,6 +38,7 @@ export const css = `
     --bone:#141D23; --muted:#586872; --sub:#586872; --border:#C9D3D9;
     --brass:#7A5B00; --brass-hi:#93700A; --brass-ink:#FFFFFF;
     --olive:#136F68; --rose:#B33A2B; --danger:#B33A2B; --warn:#A85A0C;
+    --seq1:#6CC4BA; --seq2:#3A9F94; --seq3:#17786F; --seq4:#0A4A45;
     --shadow:0 1px 2px rgb(20 29 35 / .08), 0 10px 28px rgb(20 29 35 / .10);
   }
 

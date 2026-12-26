@@ -25,6 +25,7 @@ import { createAsked } from "./asked.js";
 import { isCycle, periodOf, localCycleSql } from "./rollup.js";
 import { createCountySites, SITES, siteOf } from "./countysites.js";
 import { createReview } from "./review.js";
+import { countiesOf, IN_COUNTIES } from "./place.js";
 import { STATE_LATE, LATE_URL, COUNTED_BY_STATE, lateDocId, lateIdOf, parseLateList, lateEmpty, typedBlank } from "./statelate.js";
 
 const API = "https://ecf-api.easyvoteapp.com";
@@ -887,14 +888,16 @@ export function registerLocal(app, { askFn = null, rollup = null, siteFetch = nu
     const sub = qstr(req.query.sub), q = normName(qstr(req.query.q)), office = qstr(req.query.office), active = req.query.active === "1", cycle = isCycle(qstr(req.query.cycle)) ? qstr(req.query.cycle) : "";
     const where = [], args = [], fol = followed();
     if (req.query.followed === "1") { where.push("f.filer_id IN (SELECT value FROM json_each(?))"); args.push(fol.json); }
+    const several = sub ? [] : countiesOf(req.query.counties); // the counties picked on the map, when they are not one county's own list
     if (sub) { where.push("f.sub = ?"); args.push(sub); }
+    else if (several.length) { where.push(IN_COUNTIES("f.county")); args.push(JSON.stringify(several)); }
     if (q) { for (const tok of q.split(" ").slice(0, 4)) { where.push("(f.norm LIKE ? OR UPPER(f.office) LIKE ?)"); args.push(`%${tok}%`, `%${tok}%`); } }
     if (office) { where.push("f.office = ?"); args.push(office); }
     if (active) where.push("f.status IN ('Active','Unlisted')");
     const w = where.length ? `WHERE ${where.join(" AND ")}` : "";
     // Raised and spent come from the stored figures (server/rollup.js) for the app's period, the same ones every
     // other page shows. While the index is being built the rows are added up here over every year instead.
-    const byMoney = q || sub;
+    const byMoney = q || sub || several.length;
     let rows = db.prepare(`
       SELECT f.filer_id id, f.sub, f.county, f.display name, f.office, f.filer_type type, f.status,
         (SELECT COUNT(*) FROM local_doc d WHERE d.filer_id = f.filer_id) docs,
@@ -953,7 +956,9 @@ export function registerLocal(app, { askFn = null, rollup = null, siteFetch = nu
     const where = [`i.review IN ${COUNTED}`], args = [];
     if (cycle) where.push(`${localCycleSql("i", "d")} = '${cycle}'`);
     for (const tok of q.split(" ").slice(0, 4)) { where.push("i.norm LIKE ?"); args.push(`%${tok}%`); }
+    const several = sub ? [] : countiesOf(req.query.counties);
     if (sub) { where.push("i.sub = ?"); args.push(sub); }
+    else if (several.length) { where.push(`i.filer_id IN (SELECT filer_id FROM local_filer WHERE ${IN_COUNTIES("county")})`); args.push(JSON.stringify(several)); }
     if (kind === "out") where.push("i.kind = 'expenditure'"); else where.push("i.kind != 'expenditure'");
     const w = where.join(" AND ");
     const rows = db.prepare(`SELECT i.id, i.name, i.kind, i.date, i.amount, i.source, i.city, i.state, i.employer, i.recipient, i.office, i.filer_id filerId, i.doc_id docId, (i.review = 'ok' AND i.flags LIKE '%${NO_TOTAL}%') noTotal, COALESCE(f.county, s.county) county
@@ -973,6 +978,9 @@ export function registerLocal(app, { askFn = null, rollup = null, siteFetch = nu
     if (scope === "state") { where.push("d.sub = ?"); args.push(STATE_LATE); }
     else if (sub) { where.push("d.sub = ?"); args.push(sub); }
     else if (scope === "county") { where.push("d.sub != ?"); args.push(STATE_LATE); }
+    // the counties picked on the map: their own reports only (a state late report names no county)
+    const several = scope === "state" || sub ? [] : countiesOf(req.query.counties);
+    if (several.length) { where.push(`d.sub != ? AND d.sub IN (SELECT sub FROM local_source WHERE ${IN_COUNTIES("county")})`); args.push(STATE_LATE, JSON.stringify(several)); }
     if (year) { where.push("substr(d.submitted, 1, 4) = ?"); args.push(year); }
     // the app's period: reports filed in the cycle's two years
     const cycle = isCycle(qstr(req.query.cycle)) ? qstr(req.query.cycle) : "";
@@ -1172,7 +1180,7 @@ export function registerLocal(app, { askFn = null, rollup = null, siteFetch = nu
 
   // ---- the review workbench: held rows beside their page, decided in batches, with an undo (server/review.js) ----
   const review = createReview({ db, normName, stateLate: STATE_LATE });
-  app.get("/api/tn/local/held", (req, res) => res.json({ ...review.held({ county: qstr(req.query.county), reason: qstr(req.query.reason), doc: up(qstr(req.query.doc)), q: qstr(req.query.q), min: Number(req.query.min) || 0, sort: qstr(req.query.sort), offset: Number(req.query.offset) || 0, limit: Number(req.query.limit) || 25 }), undo: review.recent(5) }));
+  app.get("/api/tn/local/held", (req, res) => res.json({ ...review.held({ county: qstr(req.query.county), several: countiesOf(req.query.counties), reason: qstr(req.query.reason), doc: up(qstr(req.query.doc)), q: qstr(req.query.q), min: Number(req.query.min) || 0, sort: qstr(req.query.sort), offset: Number(req.query.offset) || 0, limit: Number(req.query.limit) || 25 }), undo: review.recent(5) }));
   app.post("/api/tn/local/held/decide", (req, res) => { try { res.json({ ...review.decide(req.body?.items), undo: review.recent(5) }); } catch (e) { fail(res, 400, e.message); } });
   app.post("/api/tn/local/held/undo", (req, res) => { try { res.json({ ...review.undo(qstr(req.body?.batch)), undo: review.recent(5) }); } catch (e) { fail(res, 409, e.message); } });
 
@@ -1307,5 +1315,7 @@ export function registerLocal(app, { askFn = null, rollup = null, siteFetch = nu
     return out;
   }
 
-  return { sync, state, checkHome, alertAdd, repairStored, syncStateLate, readOne, sites };
+  // how the reader stands, for Admin's status (server/sources.js). It only looks: nothing here starts, stops or reorders it.
+  const reading = () => ({ ...readerState(), autoCfg: autoCfg(), inHours: inReadingHours(autoCfg(), localHour()), progress: progress() });
+  return { sync, state, checkHome, alertAdd, repairStored, syncStateLate, readOne, sites, reading };
 }

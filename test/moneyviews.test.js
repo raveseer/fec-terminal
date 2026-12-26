@@ -8,7 +8,7 @@ import path from "node:path";
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fec-views-"));
 process.env.DATA_DIR = dir;
-const { rawDb, settingGet } = await import("../server/db.js");
+const { rawDb, settingGet, settingSet } = await import("../server/db.js");
 const { createNames } = await import("../server/names.js");
 const { tiers, registerFlows, P_OWN, P_NONE, P_OTHER } = await import("../server/flows.js");
 const { streetKey, addressOf, clearOrg, isPacName, looseKey, nearKey, registerAddresses } = await import("../server/address.js");
@@ -102,7 +102,7 @@ give("22", "NURSE, NAN", 50, { type: "IND", employer: "Acme Hospital" }); // sta
 give("10", "ACME HOSPITAL PAC", 500); give("11", "SAMPAC", 200);
 
 test("the index builds, and money is followed from donor through PAC to candidate", async () => {
-  registerFlows(app, { db, names, settingGet }); registerAddresses(app, { names }); registerPaid(app, { db, names });
+  registerFlows(app, { db, names, settingGet }); registerAddresses(app, { names, settingGet }); registerPaid(app, { db, names });
   assert.equal(await names.build(), true);
   const t = await call("get /api/tn/flow/through", { query: { cycle: "2026" } });
   assert.equal(t.total, 1700);
@@ -122,6 +122,11 @@ test("the index builds, and money is followed from donor through PAC to candidat
 
 test("companies at one street address are grouped; a person at that address and a lone company are not", async () => {
   const a = await call("get /api/tn/flow/addresses", { query: { cycle: "2026" } });
+  // narrowed to the counties picked on the map: an address is placed by its ZIP code, with a made-up list of which county each lies in
+  settingSet("tnZipCounty", JSON.stringify({ 37219: "037", 37902: "093" }));
+  const here = await call("get /api/tn/flow/addresses", { query: { cycle: "2026", counties: "Davidson" } }), there = await call("get /api/tn/flow/addresses", { query: { cycle: "2026", counties: "Knox" } });
+  assert.deepEqual([a.place, here.total, here.amount, here.place.counties, here.place.total, here.rows[0].zip, "co" in here.rows[0]], [null, a.total, a.amount, ["Davidson"], a.amount, "37219", false]);
+  assert.deepEqual([there.total, there.amount, there.place.total, there.place.elsewhere.total], [0, 0, 0, a.amount], "none in Knox County: nothing, and the page says how much lies elsewhere");
   assert.deepEqual(a.rows.map((g) => [g.line, g.zip, g.orgs, g.names, g.total, g.gifts, g.recipients, g.together]), [["500 CHURCH ST", "37219", 2, ["RIVER BEND HOLDINGS LLC", "RIVER BEND DEVELOPMENT LLC"], 3700, 3, 2, 2]]);
   const d = await call("get /api/tn/flow/address", { query: { key: a.rows[0].key, cycle: "2026" } });
   assert.deepEqual(d.members.map((m) => [m.names.length, m.total, m.units]), [[2, 2100, ["200"]], [1, 1600, ["310"]]], "the same company spelled two ways is one member");

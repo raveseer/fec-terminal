@@ -62,6 +62,15 @@ export function linesOf(p, sel) {
   const t = ticksOf(p, sel), out = [...(p?.federal || []).filter((c) => c.committees.some((pc) => t.fed[pc.id])).map(fedLine), ...(p?.state || []).filter((s) => t.state[s.tnId]).map(stateLine), ...(p?.local || []).filter((f) => t.local[f.filerId]).map(localLine)];
   return out.length ? [...new Set(out)] : p?.lines || [];
 }
+// A federal candidate opened from a race list, a map or a race's results, as the Tennessee search would have
+// found them: one candidacy with the committees given. With no committee there is nothing to add up, and the
+// page says so instead of asking for donors of nothing.
+export function fedFound(c, committees, cycle = "") {
+  return { q: c.name, stored: true, notes: [], state: [], local: [], fedOnly: c,
+    federal: [{ candId: c.candId, name: c.name, office: c.office, state: c.state || "", district: c.district || "", party: c.party || "", cycles: [String(c.cycle || cycle || "")].filter(Boolean), committees: committees || [] }] };
+}
+// is any account ticked at all?
+export const anyTick = (sel) => [sel?.fed, sel?.state, sel?.local].some((m) => Object.values(m || {}).some(Boolean));
 export const tickCount = (p, sel) => { const t = ticksOf(p, sel); return Object.keys(t.fed).length + Object.keys(t.state).length + Object.keys(t.local).length; };
 // the person whose boxes are ticked (the page that is open), if any
 export const openPersonOf = (people, sel) => (people || []).find((p) => tickCount(p, sel) > 0) || null;

@@ -5,6 +5,8 @@ import { go } from "./route.js";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { fmtUSD, fmtUSDshort, fmtNum, timeAgo, downloadCSV } from "./lib.js";
 import { post, qs, inputStyle, num, row, plural, partyPill, Seg, useGet, Cycle, Period, useCycle, Panel, Follow, years, Pager } from "./parts.jsx";
+import { usePlace, PlaceNote } from "./PlaceBar.jsx";
+import { placeParam } from "./place.js";
 
 const pct = (x) => (x >= 0.0995 ? `${Math.round(x * 100)}%` : `${(x * 100).toFixed(1)}%`);
 const seat = (w) => [w.office && (/^(Senate|House)/.test(w.office) ? `State ${w.office}` : w.office), w.district && Number(w.district) ? `district ${Number(w.district)}` : ""].filter(Boolean).join(", ");
@@ -37,7 +39,8 @@ function useOpen(sub, name, seed) {
 const SRC = [["tn", "State campaigns"], ["fec", "U.S. House and Senate"]];
 export function Industries({ seed, onCandidate, onOpenDonor }) {
   const [src, setSrc] = useState("tn"), [cycle] = useCycle(), [pick, setPick] = useOpen("industries", "industry", seed);
-  const { d, err, reload } = useGet(`/api/tn/flow/industries?${qs({ src, cycle })}`);
+  const [place] = usePlace(), counties = placeParam(place); // the counties picked on the Tennessee map: the givers there only
+  const { d, err, reload } = useGet(`/api/tn/flow/industries?${qs({ src, cycle, counties })}`);
   const real = (d?.industries || []).filter((i) => !i.plain), rest = (d?.industries || []).filter((i) => i.plain), max = Math.max(...(d?.industries || []).map((i) => i.total), 1);
   const line = (i) => (
     <tr key={i.industry}>
@@ -47,10 +50,11 @@ export function Industries({ seed, onCandidate, onOpenDonor }) {
   return (
     <>
       <p className="tx-lede">Who pays for campaigns, by <b>line of work</b>. A company or PAC is sorted by its name; a person by the employer and job on the report. Open an industry to see the names, and move any that are in the wrong place.</p>
+      <PlaceNote info={d?.place} cycle={cycle} />
       <div className="tx-panel"><div style={row}><Seg label="Campaigns" value={src} onChange={setSrc} options={SRC} /><Cycle value={cycle} list={d?.cycles} />{d && <span className="sub">{fmtUSD(d.total)} in itemized gifts{d.choices > 0 ? ` · ${plural(d.choices, "name")} moved by you` : ""}</span>}</div></div>
       <Err e={err} />
       {!d && !err && <Busy>Adding up the gifts</Busy>}
-      {pick && d && <Industry key={pick} name={pick} src={src} cycle={cycle} all={d.all} onClose={() => setPick("")} onMoved={reload} onCandidate={onCandidate} onOpenDonor={onOpenDonor} />}
+      {pick && d && <Industry key={`${pick}|${counties}`} name={pick} src={src} cycle={cycle} counties={counties} all={d.all} onClose={() => setPick("")} onMoved={reload} onCandidate={onCandidate} onOpenDonor={onOpenDonor} />}
       {d && <div className="tx-panel" style={{ padding: 0, overflow: "hidden" }}><div className="fec-table-wrap"><table className="fec-table">
         <thead><tr><th>Industry</th><th style={{ textAlign: "right" }}>Gave</th><th style={{ textAlign: "right" }}>Companies and PACs</th><th style={{ textAlign: "right" }}>People who work there</th><th>Largest names</th></tr></thead>
         <tbody>{real.map(line)}<tr><td colSpan={5} className="sub" style={{ paddingTop: 16 }}>Gifts with no industry to name</td></tr>{rest.map(line)}</tbody></table></div></div>}
@@ -58,9 +62,9 @@ export function Industries({ seed, onCandidate, onOpenDonor }) {
     </>
   );
 }
-function Industry({ name, src, cycle, all, onClose, onMoved, onCandidate, onOpenDonor }) {
+function Industry({ name, src, cycle, counties = "", all, onClose, onMoved, onCandidate, onOpenDonor }) {
   const [q, setQ] = useState(""), [err2, setErr] = useState(null), [said, setSaid] = useState(null);
-  const { d, err, reload } = useGet(`/api/tn/flow/industry?${qs({ name, src, cycle, q })}`), ref = useReveal(name);
+  const { d, err, reload } = useGet(`/api/tn/flow/industry?${qs({ name, src, cycle, q, counties })}`), ref = useReveal(name);
   const move = async (o, industry) => { setErr(null); try { await post("/api/tn/flow/industry", { key: o.key, name: o.name, industry }); setSaid(industry ? `${o.name} now counts under ${industry}.` : `${o.name} is sorted by its name again.`); reload(); onMoved(); } catch (e) { setErr(e.message); } };
   return (
     <Panel title={name} sub={d ? fmtUSD(d.total) : ""} onClose={onClose} refTo={ref}>
@@ -85,15 +89,18 @@ function Industry({ name, src, cycle, all, onClose, onMoved, onCandidate, onOpen
 const KIND = { politician: "a politician’s PAC", party: "party or caucus", interest: "company or trade group", unsorted: "purpose not clear from its name" };
 export function PacMoney({ seed, onCandidate, onOpenDonor, onOpenEntity }) {
   const [kind, setKind] = useState("politician"), [cycle] = useCycle(), [q, setQ] = useState(""), [pick, setPick] = useOpen("pacs", "pac", seed);
-  const { d, err } = useGet(`/api/tn/flow/pacs?${qs({ kind, cycle, q })}`);
+  const [place] = usePlace(), counties = placeParam(place); // the counties picked on the Tennessee map: money in from givers there
+  const { d, err } = useGet(`/api/tn/flow/pacs?${qs({ kind, cycle, q, counties })}`);
   return (
     <>
       <p className="tx-lede">Politicians’ own PACs, caucuses and parties collect money and <b>pass it on</b> to candidates. Open one to see who filled it and whom it paid.</p>
+      <PlaceNote info={d?.place} cycle={cycle} />
+      {d?.place && <div className="sub" style={{ marginTop: 4 }}>“Took in” below is what each PAC got from givers there; “gave” is all of the PAC’s giving, wherever its money came from.</div>}
       <div className="tx-panel"><div style={row}>
         <Seg label="Kind" value={kind} onChange={setKind} options={[["politician", "Politicians’ PACs"], ["party", "Parties and caucuses"], ["unsorted", "Unclear"], ["interest", "Companies and trade groups"], ["", "All"]].map(([v, l]) => [v, `${l}${d ? ` (${fmtNum(v ? d.counts[v] || 0 : Object.values(d.counts).reduce((a, b) => a + b, 0))})` : ""}`])} />
         <Cycle value={cycle} list={d?.cycles} /><input style={{ ...inputStyle, width: 190 }} value={q} onChange={(e) => setQ(e.target.value)} placeholder="PAC or politician" aria-label="PAC or politician" /></div></div>
       <Err e={err} />
-      {pick && <Pac key={pick} id={pick} cycle={cycle} onClose={() => setPick("")} onPac={setPick} onCandidate={onCandidate} onOpenDonor={onOpenDonor} onOpenEntity={onOpenEntity} />}
+      {pick && <Pac key={`${pick}|${counties}`} id={pick} cycle={cycle} counties={counties} onClose={() => setPick("")} onPac={setPick} onCandidate={onCandidate} onOpenDonor={onOpenDonor} onOpenEntity={onOpenEntity} />}
       {!d && !err && <Busy>Reading the PACs</Busy>}
       {d && !d.rows.length && <div className="fec-empty">No PAC matches.</div>}
       {d?.rows.length > 0 && <div className="tx-panel" style={{ padding: 0, overflow: "hidden" }}><div className="fec-table-wrap"><table className="fec-table">
@@ -103,8 +110,8 @@ export function PacMoney({ seed, onCandidate, onOpenDonor, onOpenEntity }) {
     </>
   );
 }
-function Pac({ id, cycle, onClose, onPac, onCandidate, onOpenDonor, onOpenEntity }) {
-  const { d, err } = useGet(`/api/tn/flow/pac?${qs({ id, cycle })}`), ref = useReveal(id);
+function Pac({ id, cycle, counties = "", onClose, onPac, onCandidate, onOpenDonor, onOpenEntity }) {
+  const { d, err } = useGet(`/api/tn/flow/pac?${qs({ id, cycle, counties })}`), ref = useReveal(id);
   const p = d?.pac;
   return (
     <Panel title={p?.name || "PAC"} sub={p ? [p.who ? `${p.who}’s` : KIND[p.kind], cycle ? years(cycle) : "every year on file"].join(" · ") : ""} onClose={onClose} refTo={ref}>
@@ -201,11 +208,13 @@ export function FederalOutside({ onOpenDonor }) {
 // =============================================================================================
 export function Platforms({ seed }) {
   const [cycle] = useCycle(), [platform, setPlatform] = useState(""), [to, setTo] = useState("tn"), [q, setQ] = useState(""), [pick, setPick] = useOpen("platforms", "campaign", seed), [who, setWho] = useState(null);
-  const { d, err, busy } = useGet(`/api/tn/flow/platforms?${qs({ cycle, platform, to, q })}`), c = cycle || d?.cycle || "";
+  const [place] = usePlace(), counties = placeParam(place); // the counties picked on the Tennessee map: the givers there only
+  const { d, err, busy } = useGet(`/api/tn/flow/platforms?${qs({ cycle, platform, to, q, counties })}`), c = cycle || d?.cycle || "";
   const one = useGet(pick ? `/api/tn/flow/platform?${qs({ id: pick, cycle: c })}` : null), person = useGet(who ? `/api/tn/flow/platform?${qs({ dk: who.dk })}` : null), ref = useReveal(pick), ref2 = useReveal(who?.dk);
   return (
     <>
       <p className="tx-lede">ActBlue and WinRed collect gifts online and pass them on, so a campaign’s own report can hide who gave. This shows <b>which campaign each gift was for</b>.</p>
+      <PlaceNote info={d?.place} cycle={c} />
       <div className="tx-panel"><div style={row}><Seg label="Campaigns" value={to} onChange={setTo} options={[["tn", "Tennessee campaigns"], ["", "Campaigns anywhere"]]} /><Seg label="Platform" value={platform} onChange={setPlatform} options={[["", "Both"], ["ActBlue", "ActBlue"], ["WinRed", "WinRed"]]} /><Cycle value={d?.cycle ?? cycle} list={d?.cycles} all="" /><input style={{ ...inputStyle, width: 200 }} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Campaign or donor" aria-label="Campaign or donor" />{busy && <span className="fec-spin" />}</div></div>
       <Err e={err} />
       {d && <div className="tx-kpis">{d.sums.map((s) => <div className="tx-kpi" key={s.platform}><span>Tennesseans through {s.platform}</span><b>{fmtUSDshort(s.total)}</b><small>{plural(s.donors, "donor")}, {plural(s.n, "gift")}, {plural(s.campaigns, "campaign")}</small></div>)}</div>}
@@ -343,7 +352,8 @@ export function Through({ seed, onCandidate, onOpenDonor, onPac }) {
   const [cycle] = useCycle(), [kind, setKind] = useState(""), [q, setQ] = useState(""), [f, setF] = useState(from(seed));
   useEffect(() => { if (seed?.t) setF(from(seed)); }, [seed?.t]); // eslint-disable-line react-hooks/exhaustive-deps
   const set = (x) => { const n = { ...f, ...x }; setF(n); go({ view: "tennessee", sub: "through", ...n }); };
-  const { d, err } = useGet(`/api/tn/flow/through?${qs({ cycle, kind, q: f.src ? "" : q.trim().length > 1 ? q.trim() : "", ...f })}`);
+  const [place] = usePlace(), counties = placeParam(place); // the counties picked on the Tennessee map: each donor's share given from there
+  const { d, err } = useGet(`/api/tn/flow/through?${qs({ cycle, kind, q: f.src ? "" : q.trim().length > 1 ? q.trim() : "", ...f, counties })}`);
   const pick = (col, o) => { if (o.other || (col === 0 && o.plain)) return; set(col === 0 ? { src: o.id } : col === 1 ? { pac: o.id } : { rid: o.id }); };
   const chip = (label, text, clear, open) => <span className="tx-pill" style={{ display: "inline-flex", gap: 6, alignItems: "center" }}>{label}: <b style={{ fontWeight: 600 }}>{text}</b>{open && <button className="tx-linkbtn" onClick={open}>open ▸</button>}<button className="tx-linkbtn" onClick={clear} aria-label={`Stop showing only ${text}`}>✕</button></span>;
   const nameOf = (list, id) => list.find((x) => x.id === id)?.name || id;
@@ -352,6 +362,8 @@ export function Through({ seed, onCandidate, onOpenDonor, onPac }) {
   return (
     <>
       <p className="tx-lede">Money that reached state candidates <b>through a PAC</b>: who filled the PAC, the PAC, and the candidates it paid. Click a donor, a PAC or a candidate to see only the money that ran through it.</p>
+      <PlaceNote info={d?.place} cycle={cycle} />
+      {d?.place && <div className="sub" style={{ marginTop: 4 }}>A PAC’s money is pooled, so this is each PAC’s giving cut down to the share its donors there put in. A company or trade PAC’s own money has no giver and is left out.</div>}
       <div className="tx-panel"><div style={row}>
         <Cycle value={cycle} list={d?.cycles} /><Seg label="Kind of PAC" value={kind} onChange={setKind} options={PAC_KINDS} />
         <input style={{ ...inputStyle, width: 200 }} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Find a donor behind the PACs" aria-label="Find a donor behind the PACs" disabled={!!f.src} /></div>
@@ -385,11 +397,14 @@ export function Addresses({ seed, onCandidate, onOpenDonor, onOpenLocal }) {
   const [cycle] = useCycle(), [pacs, setPacs] = useState(false), [toPacs, setToPacs] = useState(false), [together, setTogether] = useState(false), [q, setQ] = useState(""), [off, setOff] = useState(0), [pick, setPick] = useOpen("addresses", "address", seed);
   const flag = (set) => (e) => { set(e.target.checked); setOff(0); };
   useEffect(() => { setOff(0); }, [cycle]); // the app's period changed: back to the first page
-  const { d, err } = useGet(`/api/tn/flow/addresses?${qs({ cycle, pacs: pacs ? "1" : "", topacs: toPacs ? "1" : "", together: together ? "1" : "", q: q.trim().length > 1 ? q.trim() : "", offset: off || "" })}`);
+  const [place] = usePlace(), counties = placeParam(place); // the counties picked on the Tennessee map: the addresses there only
+  useEffect(() => { setOff(0); }, [counties]);
+  const { d, err } = useGet(`/api/tn/flow/addresses?${qs({ cycle, pacs: pacs ? "1" : "", topacs: toPacs ? "1" : "", together: together ? "1" : "", q: q.trim().length > 1 ? q.trim() : "", offset: off || "", counties })}`);
   const csv = () => downloadCSV(`tn-shared-addresses-${cycle || "all"}.csv`, ["address", "city", "state", "zip", "organizations", "names", "gave", "gifts", "recipients", "most_giving_to_one_recipient", "last_gift"], d.rows.map((g) => [g.line, g.city, g.state, g.zip, g.orgs, g.names.join(" | "), g.total, g.gifts, g.recipients, g.together, g.last]));
   return (
     <>
       <p className="tx-lede">Companies that gave to candidates <b>from the same street address</b>. Businesses under one owner often share an address, and each can give up to the limit. A shared address is a lead to check, not proof: office towers, law firms and registered agents house many unrelated companies.</p>
+      <PlaceNote info={d?.place} cycle={cycle} what="addresses" />
       <div className="tx-panel"><div style={row}>
         <Cycle value={cycle} list={d?.cycles} />
         <input style={{ ...inputStyle, width: 220 }} value={q} onChange={(e) => { setQ(e.target.value); setOff(0); }} placeholder="Street, city, ZIP or company" aria-label="Street, city, ZIP or company" />

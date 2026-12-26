@@ -6,6 +6,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { fmtUSD, fmtNum, timeAgo, getJSON } from "./lib.js";
 import { post, qs, inputStyle, row, Seg, Pager, plural } from "./parts.jsx";
 import { flagText, placeOf, Typed } from "./Local.jsx";
+import { usePlace } from "./PlaceBar.jsx";
+import { placeText, placeParam } from "./place.js";
 
 const KIND = { contribution: "Gift", inkind: "In-kind gift", loan: "Loan", expenditure: "Payment" };
 const FIELD = [["name", "Name", 260], ["amount", "Amount", 110], ["date", "Date (YYYY-MM-DD)", 140], ["kind", "Type", 130], ["address", "Street", 220], ["city", "City", 140], ["state", "State", 60], ["zip", "ZIP", 80], ["occupation", "Occupation", 160], ["employer", "Employer", 180], ["purpose", "Purpose", 220]];
@@ -39,7 +41,10 @@ export default function Review({ onOpenLocal }) {
   const [f, setF] = useState({ county: "", reason: "", sort: "amount", min: "", q: "" }), [off, setOff] = useState(0);
   const [d, setD] = useState(null), [err, setErr] = useState(null), [said, setSaid] = useState(null), [busy, setBusy] = useState(false);
   const [at, setAt] = useState(0), [picked, setPicked] = useState(() => new Set()), [draft, setDraft] = useState(null);
-  const url = `/api/tn/local/held?${qs({ ...f, offset: off || "" })}`;
+  // the counties picked on the Tennessee map: their entries only (the state's late reports name no county)
+  const [place, setPlace] = usePlace(), placeKey = place.join("|");
+  useEffect(() => { setOff(0); }, [placeKey]);
+  const url = `/api/tn/local/held?${qs({ ...f, county: place.length === 1 ? place[0] : place.length ? "" : f.county, counties: place.length > 1 ? placeParam(place) : "", offset: off || "" })}`;
   const load = useCallback((keep) => getJSON(url).then((x) => { setD(x); setErr(null); setPicked(new Set()); setAt((i) => (keep ? Math.min(i, Math.max(0, x.rows.length - 1)) : 0)); }).catch((e) => setErr(e.message)), [url]);
   useEffect(() => { const t = setTimeout(() => load(false), 200); return () => clearTimeout(t); }, [load]);
   const cur = d?.rows[at] || null;
@@ -72,8 +77,8 @@ export default function Review({ onOpenLocal }) {
           <div className="tx-kpi"><span>Shown with these filters</span><b>{fmtNum(d.total)}</b><small>{fmtUSD(d.amount)}</small></div>
         </div>}
         <div style={{ ...row, marginTop: 10 }}>
-          <select style={inputStyle} value={f.county} onChange={(e) => set("county", e.target.value)} aria-label="County">
-            <option value="">Every county</option>
+          <select style={inputStyle} value={place.length === 1 ? place[0] : place.length ? "" : f.county} onChange={(e) => { const v = e.target.value; if (v && v !== "State") { set("county", ""); setPlace([v]); } else { setPlace([]); set("county", v); } }} aria-label="County">
+            <option value="">{place.length > 1 ? placeText(place) : "Every county"}</option>
             {(d?.counties || []).map((c) => <option key={c.county} value={c.county}>{c.county === "State" ? "State late reports" : c.county} ({fmtNum(c.n)})</option>)}
           </select>
           <select style={{ ...inputStyle, maxWidth: 330 }} value={f.reason} onChange={(e) => set("reason", e.target.value)} aria-label="Why it was held">

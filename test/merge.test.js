@@ -143,3 +143,18 @@ test("a candidate with only a local account has a page too", async () => {
   assert.equal(p.donors.length, 8);
   assert.equal(p.totals.federal, 0);
 });
+
+test("a federal candidate's committees are found by the candidate's id alone, from the stored files", async () => {
+  db.fecCandidateUpsertMany([{ candId: "H6TN00901", name: "RIVERS, DANA", state: "TN", office: "H", district: "01", pcc: "C00000901", lastCycle: "2026" },
+    { candId: "H6TN00902", name: "FOX, PAT", state: "TN", office: "H", district: "01", lastCycle: "2026" }, { candId: "S6TN00903", name: "ORR, LEE", state: "TN", office: "S", pcc: "C00000905", lastCycle: "2026" }]);
+  db.fecCommitteeUpsertMany([{ cmteId: "C00000901", name: "RIVERS FOR CONGRESS", designation: "P", candId: "H6TN00901", lastCycle: "2026" }, { cmteId: "C00000903", name: "RIVERS VICTORY FUND", designation: "J", candId: "H6TN00901", lastCycle: "2024" }]);
+  const one = await call("get /api/tn/candidate/committees", { query: { cand: "h6tn00901" } });
+  assert.deepEqual([one.candId, one.name], ["H6TN00901", "RIVERS, DANA"]);
+  assert.deepEqual(one.committees, [{ id: "C00000901", name: "RIVERS FOR CONGRESS", role: "principal", cycles: ["2026"] }, { id: "C00000903", name: "RIVERS VICTORY FUND", role: "joint fundraising", cycles: ["2024"] }]);
+  // a candidate with no committee on file is an empty list, not an error
+  assert.deepEqual((await call("get /api/tn/candidate/committees", { query: { cand: "H6TN00902" } })).committees, []);
+  // the candidate list names a main committee that the committee file does not have yet: it is still theirs
+  assert.deepEqual((await call("get /api/tn/candidate/committees", { query: { cand: "S6TN00903" } })).committees, [{ id: "C00000905", name: "C00000905", role: "principal", cycles: [] }]);
+  assert.deepEqual((await call("get /api/tn/candidate/committees", { query: { cand: "H9XX00000" } })).committees, []);
+  assert.equal((await call("get /api/tn/candidate/committees", { query: { cand: "not an id" } })).code, 400);
+});

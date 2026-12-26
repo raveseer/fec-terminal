@@ -4,6 +4,7 @@
 import { useEffect, useRef, useState } from "react";
 import { fmtNum, timeAgo, downloadCSV, getJSON } from "./lib.js";
 import { post, inputStyle, row, Seg } from "./parts.jsx";
+import { usePlace } from "./PlaceBar.jsx";
 
 const STATUS = [["", "Not sent"], ["sent", "Sent"], ["answered", "Answered"], ["received", "Reports received"]];
 const dateOf = (d) => (/^\d{4}-\d\d-\d\d$/.test(d || "") ? new Date(`${d}T12:00:00`).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" }) : "");
@@ -51,6 +52,7 @@ export default function Records({ onUpload }) {
   const fileRef = useRef(null);
   const load = () => getJSON("/api/tn/records").then((x) => { setD(x); setName((n) => n || x.myName); setErr(null); }).catch((e) => setErr(e.message));
   useEffect(() => { load(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  const [place] = usePlace(); // the counties picked on the Tennessee map: only they are listed, whatever their request stands at
   const save = async (county, change) => { try { const r = await post("/api/tn/records/county", { county, ...change }); setD((x) => (x ? { ...x, counties: x.counties.map((c) => (c.county === county ? r.county : c)) } : x)); setTick((n) => n + 1); load(); return true; } catch (e) { setSaid(e.message); return false; } };
   const saveName = async () => { try { await post("/api/tn/records/me", { name }); setSaid("Your name is saved on this machine."); setTick((n) => n + 1); load(); } catch (e) { setSaid(e.message); } };
   const refresh = async () => { setSaid("Asking the Secretary of State’s list…"); try { const r = await post("/api/tn/records/contacts/refresh", {}); setSaid(`${fmtNum(r.counties)} counties read from the state’s list${r.kept ? `; ${fmtNum(r.kept)} of your own contacts were left as they are` : ""}.`); load(); } catch (e) { setSaid(e.message); } };
@@ -58,7 +60,7 @@ export default function Records({ onUpload }) {
   if (err) return <div className="fec-error" role="alert">{err}</div>;
   if (!d) return <div className="fec-empty"><span className="fec-spin">Loading the counties</span></div>;
   const n = d.counts, words = q.trim().toUpperCase();
-  const rows = d.counties.filter((c) => (show === "all" || (show === "ask" && c.need === "request" && c.decision !== "ignore") || (show === "undecided" && c.need === "request" && !c.decision) || (show === "tosend" && c.decision === "generate" && !c.status) || (show === "out" && (c.status === "sent" || c.status === "answered")) || (show === "received" && c.status === "received") || (show === "ignored" && c.decision === "ignore") || (show === "portal" && c.need === "portal")) && (!words || `${c.county} ${c.contact.name} ${c.contact.email}`.toUpperCase().includes(words)));
+  const rows = d.counties.filter((c) => (place.length ? place.includes(c.county) : show === "all" || (show === "ask" && c.need === "request" && c.decision !== "ignore") || (show === "undecided" && c.need === "request" && !c.decision) || (show === "tosend" && c.decision === "generate" && !c.status) || (show === "out" && (c.status === "sent" || c.status === "answered")) || (show === "received" && c.status === "received") || (show === "ignored" && c.decision === "ignore") || (show === "portal" && c.need === "portal")) && (!words || `${c.county} ${c.contact.name} ${c.contact.email}`.toUpperCase().includes(words)));
   const csv = () => downloadCSV("tn-county-records-requests.csv", ["county", "needs_a_request", "choice", "status", "sent", "answered", "received", "contact", "email", "email_confirmed", "email_check", "contact_from", "contact_note", "phone", "notes", "reports_uploaded"], d.counties.map((c) => [c.county, c.need === "portal" ? "no: the app gets its reports online" : "yes", c.decision || "undecided", c.status || "not sent", c.sentAt, c.answeredAt, c.receivedAt, c.contact.name, c.contact.email, c.contact.confirmed ? "yes" : "no", c.contact.checked, c.contact.source, c.contact.note, c.contact.phone, c.notes, c.uploaded]));
   return (
     <>

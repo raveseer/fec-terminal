@@ -79,3 +79,48 @@ test("a part whose record cannot be read does not take the list down with it", (
   let out; registerSources({ get: (p, f) => { if (p === "/api/admin/data-sources") f({}, { json: (x) => { out = x; } }); } }, m.ctx);
   assert.equal(out.sources.length, 29);
 });
+
+test("the reading status counts every queue and says whether the reader is moving, without touching it", async () => {
+  const { readingStatus } = await import("../server/sources.js");
+  const now = Date.parse("2026-12-25T20:00:00Z"), H = 3_600_000, db = new DatabaseSync(":memory:");
+  db.exec(`CREATE TABLE local_doc (doc_id TEXT, sub TEXT, kind TEXT, efiled INTEGER, extract_status TEXT, extracted_at INTEGER, first_seen INTEGER, needs_review INTEGER);
+    CREATE TABLE local_item (id INTEGER PRIMARY KEY, review TEXT);
+    CREATE TABLE tn_investigation (url TEXT, read_at INTEGER, error TEXT);
+    CREATE TABLE tn_audit (county TEXT, checked_at INTEGER, error TEXT);
+    CREATE TABLE tn_interest (fid TEXT, read_at INTEGER, error TEXT);
+    CREATE TABLE el_county_doc (url TEXT, read_at INTEGER, error TEXT);
+    INSERT INTO local_doc VALUES ('a', 'pickettcountytn', 'cfd', 0, 'done', ${now - 10 * 60_000}, ${now - 90 * H}, 1), ('b', 'pickettcountytn', 'cfd', 0, 'done', ${now - 5 * H}, ${now - 90 * H}, 0), ('c', 'pickettcountytn', 'cfd', 0, 'done', ${now - 50 * H}, ${now - 90 * H}, 0),
+      ('d', 'pickettcountytn', 'cfd', 0, 'none', NULL, ${now - 2 * H}, 0), ('e', 'pickettcountytn', 'interim', 0, 'reading', NULL, ${now - 90 * H}, 0), ('f', 'pickettcountytn', 'cfd', 0, 'failed', ${now - 3 * H}, ${now - 90 * H}, 0),
+      ('g', 'pickettcountytn', 'cfd', 1, 'none', NULL, ${now - 90 * H}, 0), ('h', 'pickettcountytn', 'other', 0, 'none', NULL, ${now - 90 * H}, 0),
+      ('s1', 'statelate', 'interim', 0, 'done', ${now - 30 * H}, ${now - 90 * H}, 0), ('s2', 'statelate', 'interim', 0, 'done', ${now - 2 * H}, ${now - 90 * H}, 0);
+    INSERT INTO local_item (review) VALUES ('pending'), ('pending'), ('ok');
+    INSERT INTO tn_investigation VALUES ('1', ${now - 40 * H}, NULL), ('2', NULL, NULL), ('3', ${now - H}, 'unreadable');
+    INSERT INTO tn_audit VALUES ('Pickett', ${now - 70 * H}, NULL), ('Madeup', ${now - 70 * H}, 'no summary is posted at the usual address');
+    INSERT INTO tn_interest VALUES ('1', ${now - 60 * H}, NULL), ('2', ${now - H}, NULL), ('3', NULL, NULL);
+    INSERT INTO el_county_doc VALUES ('u', ${now - 60 * H}, NULL);`);
+  const reader = { running: true, current: { name: "Dana Rivers, 2nd quarter report" }, autoCfg: { enabled: true }, inHours: true, modelDown: null, waitingFor: null, note: null, progress: { perDay: 3, doneAt: now + 16 * H } };
+  const s = readingStatus({ db, STATE_LATE: "statelate", local: { reading: () => reader } }, now), by = Object.fromEntries(s.queues.map((q) => [q.id, q]));
+  assert.deepEqual(s.queues.map((q) => q.id), ["campaigns", "state-late", "investigations", "audits", "interests", "results"]);
+  // paper reports only: one filed online, a document that is not a report and the state's late reports are not this queue
+  assert.deepEqual([by.campaigns.read, by.campaigns.waiting, by.campaigns.failed, by.campaigns.day, by.campaigns.hour, by.campaigns.arrived, by.campaigns.lastAt], [3, 2, 1, 2, 1, 1, now - 10 * 60_000]);
+  assert.deepEqual([by.campaigns.moving, by.campaigns.why, by.campaigns.perDay, by.campaigns.doneAt], [true, "", 3, now + 16 * H]);
+  assert.deepEqual(s.reader, { running: true, current: "Dana Rivers, 2nd quarter report", auto: true, inHours: true, modelDown: null, note: null });
+  assert.deepEqual([by["state-late"].read, by["state-late"].waiting, by["state-late"].day], [2, 0, 1]);
+  assert.deepEqual([by.investigations.read, by.investigations.waiting, by.investigations.failed, by.investigations.day], [1, 1, 1, 0]);
+  assert.deepEqual([by.audits.read, by.audits.failed, by.audits.failedWord], [1, 1, "not posted by the Comptroller"]);
+  assert.deepEqual([by.interests.read, by.interests.waiting, by.interests.day, by.results.read], [2, 1, 1, 1]);
+  assert.deepEqual(s.held, { entries: 2, reports: 1 });
+  // stopped, and why: each reason in its own words
+  const why = (over) => readingStatus({ db, STATE_LATE: "statelate", local: { reading: () => ({ ...reader, running: false, current: null, ...over }) } }, now + 2 * H).queues[0];
+  assert.deepEqual([why({}).moving, why({}).why], [false, "the reader is not running; it starts by itself a few minutes after a restart"]);
+  assert.equal(why({ autoCfg: { enabled: false } }).why, "reading in the background is switched off");
+  assert.equal(why({ inHours: false }).why, "it is outside the hours set for reading");
+  assert.equal(why({ modelDown: "no answer in 60 seconds" }).why, "the model is not answering: no answer in 60 seconds");
+  assert.equal(why({ running: true }).why, "it is between reports");
+  // without the reader to ask, the counts still come
+  const bare = readingStatus({ db, STATE_LATE: "statelate" }, now);
+  assert.deepEqual([bare.reader, bare.queues[0].waiting, bare.queues[0].perDay, bare.queues[0].moving], [null, 2, null, false]);
+  // it only reads: nothing in the function writes
+  const src = (await import("node:fs")).readFileSync(new URL("../server/sources.js", import.meta.url), "utf8"), fn = src.slice(src.indexOf("export function readingStatus"), src.indexOf("export function registerSources"));
+  assert.equal(/\b(INSERT|UPDATE|DELETE|settingSet|\.run\()/.test(fn), false);
+});

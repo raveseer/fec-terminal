@@ -7,7 +7,7 @@
 //   Federal dollars  USAspending.gov — contracts, grants, loans and payments landing in Tennessee
 import { GROUPS, ABOUT, sections, isPage, pagesOf, go, visit } from "./route.js";
 import { Follow } from "./parts.jsx";
-import { groupPeople, defaultTicks, restoreTicks, ticksOf, tickCount, openPersonOf, linesOf, partyWord, personName } from "./people.js";
+import { groupPeople, defaultTicks, restoreTicks, ticksOf, tickCount, fedFound, anyTick, openPersonOf, linesOf, partyWord, personName } from "./people.js";
 import { Period, useCycle, useRollup, RollFigures, currentCycle, periodText, years as yearsOf } from "./period.jsx";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { fmtUSD, fmtUSDshort, fmtNum, timeAgo, partyColor, downloadCSV, getJSON } from "./lib.js";
@@ -24,7 +24,9 @@ import Watchdog from "./Watchdog.jsx";
 import Brief from "./Brief.jsx";
 import { Industries, PacMoney, Spending, FederalOutside, Platforms, LobbyGifts, CampaignFlow, Through, Addresses } from "./Flows.jsx";
 import { StateDollars, Results, BillVotes, NonprofitLookup, Interests } from "./State.jsx";
-import { CountyVotes } from "./Results.jsx";
+import { CountyMap } from "./CountyMap.jsx";
+import { PlaceBar, usePlace, setPlace as setTnPlace, fipsOf, nameOfFips } from "./PlaceBar.jsx";
+import { placeText } from "./place.js";
 
 
 const qsOf = (obj) => {
@@ -688,7 +690,10 @@ function FederalDollars({ meta }) {
   const [error, setError] = useState(null);
   const [perCapita, setPerCapita] = useState(false);
 
-  const placeQs = place ? { [place.type]: place.code } : {};
+  // The counties picked on the Tennessee map narrow this page; with none picked, a district chosen here does.
+  const [tn, setTn] = usePlace(), tnFips = tn.map(fipsOf).filter(Boolean);
+  const eff = tnFips.length ? { type: "county", code: tnFips.join(","), name: placeText(tn) } : place;
+  const placeQs = !eff ? {} : tnFips.length > 1 ? { counties: eff.code } : { [eff.type]: eff.code };
   useEffect(() => {
     let live = true; setGeo(null); setError(null);
     getJSON(`/api/tn/federal/spending/geo?${qsOf({ fy, group, layer })}`).then((d) => { if (live) setGeo(d); }).catch((e) => { if (live) setError(e.message); });
@@ -699,15 +704,15 @@ function FederalDollars({ meta }) {
     getJSON(`/api/tn/federal/spending/summary?${qsOf({ fy, group, q: qLive, ...placeQs })}`).then((d) => { if (live) setSum(d); }).catch((e) => { if (live) setError(e.message); });
     return () => { live = false; };
     // eslint-disable-next-line
-  }, [fy, group, qLive, place?.code, place?.type]);
+  }, [fy, group, qLive, eff?.code, eff?.type]);
   const effAwardGroup = group || awardGroup;
   useEffect(() => {
     let live = true; setAwards(null);
     getJSON(`/api/tn/federal/spending/awards?${qsOf({ fy, group: effAwardGroup, q: qLive, page: awardPage, ...placeQs })}`).then((d) => { if (live) setAwards(d); }).catch((e) => { if (live) setAwards({ error: e.message }); });
     return () => { live = false; };
     // eslint-disable-next-line
-  }, [fy, effAwardGroup, qLive, awardPage, place?.code, place?.type]);
-  useEffect(() => { setAwardPage(1); }, [fy, effAwardGroup, qLive, place?.code]);
+  }, [fy, effAwardGroup, qLive, awardPage, eff?.code, eff?.type]);
+  useEffect(() => { setAwardPage(1); }, [fy, effAwardGroup, qLive, eff?.code]);
 
   const geoRows = useMemo(() => {
     const rows = [...(geo?.results || [])];
@@ -715,7 +720,7 @@ function FederalDollars({ meta }) {
     return rows;
   }, [geo, perCapita]);
   const geoMax = Math.max(...geoRows.map((r) => (perCapita ? r.perCapita || 0 : r.amount)), 1);
-  const scopeLabel = place ? place.name : "Tennessee";
+  const scopeLabel = eff ? eff.name : "Tennessee";
   const counts = sum?.counts || null;
 
   return (
@@ -766,14 +771,14 @@ function FederalDollars({ meta }) {
                 {fmtUSDshort(geo.total)} tied to a specific {layer}{geo.stale ? " · saved copy" : ""}. Select one to focus the breakdown.
               </div>
               <ol className="tx-rank" style={{ maxHeight: 620, overflowY: "auto", paddingRight: 6 }}>
-                {place && <li><span className="nm"><button onClick={() => setPlace(null)}>← All of Tennessee</button></span><span /></li>}
+                {eff && <li><span className="nm"><button onClick={() => { setPlace(null); setTn([]); }}>← All of Tennessee</button></span><span /></li>}
                 {geoRows.map((r) => {
-                  const on = place?.code === r.code && place?.type === layer;
+                  const on = layer === "county" && tnFips.length ? tnFips.includes(r.code) : place?.code === r.code && place?.type === layer;
                   const val = perCapita ? r.perCapita || 0 : r.amount;
                   return (
                     <li key={r.code} style={on ? { "--bar": "var(--olive)" } : undefined}>
                       <span className="nm"><button style={on ? { color: "var(--olive)", fontWeight: 600 } : undefined}
-                        onClick={() => setPlace(on ? null : { type: layer, code: r.code, name: r.name })}>{r.name}</button></span>
+                        onClick={() => { if (layer === "county") { setPlace(null); setTn(on ? [] : [nameOfFips(r.code)]); } else { setTn([]); setPlace(on ? null : { type: layer, code: r.code, name: r.name }); } }}>{r.name}</button></span>
                       <span className="amt">{perCapita ? `${fmtUSD(val)}` : fmtUSDshort(val)}</span>
                       <span className="meter"><i style={{ width: `${Math.max(1, (val / geoMax) * 100)}%` }} /></span>
                     </li>
@@ -1095,20 +1100,23 @@ export function CandidateDonors({ onOpenDonor, seed, onOpenLocal, onStateMoney, 
 
   const [selLocal, setSelLocal] = useState({}); // filerId -> bool
   const [choosing, setChoosing] = useState(false); // the list of accounts is open
+  const [empty, setEmpty] = useState(false); // the person open has no account on file, so there is nothing to add up
+  const asked = useRef(0); // the newest request to open someone; an older answer that comes late is dropped
   const auto = useRef(false);
   const people = useMemo(() => groupPeople(found), [found]);
   // one person's page: only that person's ticked accounts, whoever else the search found
   // A person with no box ticked (another person's page was open, which leaves only that person's boxes ticked)
   // opens with the accounts first ticked for them, so the button is never a dead end.
-  const openPerson = (x) => { const cur = { fed: selFed, state: selState, local: selLocal }, t = ticksOf(x, tickCount(x, cur) ? cur : defaultTicks([x])); setSelFed(t.fed); setSelState(t.state); setSelLocal(t.local); setChoosing(false); setData(null); auto.current = true; window.scrollTo({ top: 0 }); };
+  const openPerson = (x) => { const cur = { fed: selFed, state: selState, local: selLocal }, t = ticksOf(x, tickCount(x, cur) ? cur : defaultTicks([x])); setSelFed(t.fed); setSelState(t.state); setSelLocal(t.local); setChoosing(false); setData(null); setEmpty(false); auto.current = true; window.scrollTo({ top: 0 }); };
   // back to the list of people: the open person's boxes stay as they are, everyone else's are ticked as first found
   const everyone = () => { const cur = { fed: selFed, state: selState, local: selLocal }, t = restoreTicks(people, cur); setSelFed(t.fed); setSelState(t.state); setSelLocal(t.local); };
-  const back = () => { if (people.length > 1) { everyone(); setData(null); setChoosing(true); } else if (embedded) onBack?.(); else { setFound(null); setData(null); setQ(""); setError(null); go({ view: "tennessee", sub: "candidate" }); } window.scrollTo({ top: 0 }); };
+  const back = () => { if (people.length > 1) { everyone(); setData(null); setEmpty(false); setChoosing(true); } else if (embedded) onBack?.(); else { setFound(null); setData(null); setQ(""); setError(null); go({ view: "tennessee", sub: "candidate" }); } window.scrollTo({ top: 0 }); };
   const find = async (override, web = false) => { // web: ask the FEC and the state registry too
     const name = (typeof override === "string" ? override : q).trim();
     if (name.length < 2) return;
     if (!embedded) go({ view: "tennessee", sub: "candidate", name });
-    setFinding(web ? "web" : "stored"); setChoosing(false); setError(null); setData(null); setFound(null); setView("");
+    asked.current++;
+    setFinding(web ? "web" : "stored"); setChoosing(false); setError(null); setData(null); setFound(null); setView(""); setEmpty(false);
     try {
       let d = await getJSON(`/api/tn/candidate/find?q=${encodeURIComponent(name)}&cycle=${appCycle}${web ? "&web=1" : ""}`);
       // nothing under the name as typed (a nickname, when the account is filed under the full first name): everyone with that last name
@@ -1131,15 +1139,30 @@ export function CandidateDonors({ onOpenDonor, seed, onOpenLocal, onStateMoney, 
   useEffect(() => {
     if (!seed?.t) return;
     if (seed.fed) { // one federal candidate, as the race list has them: no search, their page opens
-      const c = seed.fed, d = { q: c.name, stored: true, notes: [], state: [], local: [], fedOnly: c,
-        federal: [{ candId: c.candId, name: c.name, office: c.office, state: c.state || "", district: c.district || "", party: c.party || "", cycles: [String(c.cycle || appCycle || currentCycle)], committees: c.pcc ? [{ id: c.pcc, name: c.pccName || `campaign committee ${c.pcc}`, role: "principal" }] : [] }] };
-      const t = defaultTicks(groupPeople(d));
-      setQ(c.name); setFound(d); setChoosing(false); setError(null); setData(null); setView("");
-      setSelFed(t.fed); setSelState(t.state); setSelLocal(t.local); auto.current = true;
+      const c = seed.fed, mine = ++asked.current;
+      const open = (committees, fecDown = false) => {
+        if (mine !== asked.current) return; // the reader has opened someone else since
+        const d = { ...fedFound(c, committees, appCycle || currentCycle), fecDown }, t = defaultTicks(groupPeople(d));
+        setFound(d); setFinding(false); setSelFed(t.fed); setSelState(t.state); setSelLocal(t.local); auto.current = true;
+      };
+      setQ(c.name); setFound(null); setChoosing(false); setError(null); setData(null); setView(""); setEmpty(false);
+      if (c.pcc) { open([{ id: c.pcc, name: c.pccName || `campaign committee ${c.pcc}`, role: "principal" }]); return; }
+      // The name came without its committee (a race's results, or a candidate a list shows without one). The
+      // stored FEC files say which committees are theirs; the FEC itself is asked only when they name none.
+      setFinding("stored");
+      getJSON(`/api/tn/candidate/committees?cand=${encodeURIComponent(c.candId)}`).then((x) => x.committees || []).catch(() => [])
+        .then(async (list) => {
+          if (list.some((pc) => pc.role === "principal") || mine !== asked.current) return open(list);
+          try {
+            const r = await getJSON(`/api/fec/candidates/search/?candidate_id=${encodeURIComponent(c.candId)}&per_page=1`);
+            const main = (r?.results?.[0]?.principal_committees || []).map((pc) => ({ id: pc.committee_id, name: pc.name, role: "principal" }));
+            return open([...main, ...list.filter((x) => !main.some((m) => m.id === x.id))]);
+          } catch { return open(list, true); } // the FEC could not be asked: the page says so
+        });
       return;
     }
-    setQ(seed.name || "");
-    if (seed.name) find(seed.name); else { setFound(null); setData(null); setError(null); }
+    setQ(seed.name || ""); setEmpty(false);
+    if (seed.name) find(seed.name); else { asked.current++; setFound(null); setData(null); setError(null); }
     /* eslint-disable-next-line */
   }, [seed?.t]);
   // sitting legislators among the selected state accounts → committee seats and bills
@@ -1199,7 +1222,8 @@ export function CandidateDonors({ onOpenDonor, seed, onOpenLocal, onStateMoney, 
     if (d?.coverage?.some((c) => !c.complete && !c.bulkAt && c.available == null)) startPull(false);
   };
 
-  useEffect(() => { if (auto.current && found) { auto.current = false; show(); } }); // after the ticks above have settled
+  // after the ticks above have settled: the page of the ticked accounts, or, with none on file, a page that says so
+  useEffect(() => { if (auto.current && found) { auto.current = false; if (anyTick({ fed: selFed, state: selState, local: selLocal })) show(); else setEmpty(true); } });
   useEffect(() => { if (data) loadDonors(); }, [appCycle]); // eslint-disable-line react-hooks/exhaustive-deps -- the period changed: the same accounts, the new years
   // the stored figures for the accounts shown: the same ones every other page reads (server/rollup.js)
   const rollIds = data ? [...(data.committees || []).map((c) => `fec:${c}`), ...(found?.federal || []).filter((c) => c.committees.some((pc) => selFed[pc.id])).map((c) => `fec:${c.candId}`), ...(data.stateAccounts || []).map((a) => `tn:${a.tnId}`), ...(data.localAccounts || []).map((a) => `local:${a.filerId}`)] : [];
@@ -1360,6 +1384,24 @@ export function CandidateDonors({ onOpenDonor, seed, onOpenLocal, onStateMoney, 
       </div>
 
       {error && <div className="fec-error" role="alert">{error}</div>}
+      {embedded && finding && !found && <div className="fec-empty"><span className="fec-spin">Opening {q}</span></div>}
+      {empty && found && !choosing && !data && !loading && (() => {
+        const who = people[0], c = found.fedOnly;
+        return (
+          <div className="tx-panel pp-top">
+            <button className="tx-linkbtn pp-back" onClick={back}>◂ {people.length > 1 ? `All ${people.length} people found for “${found.q}”` : embedded ? backLabel : "Find someone else"}</button>
+            <div className="pp-title"><div style={{ minWidth: 0 }}>
+              <h2>{who?.name || found.q}</h2>
+              <div className="sub" style={{ fontSize: 14 }}>{[...(who?.lines || []), partyWord(who?.party)].filter(Boolean).join(" · ")}</div>
+            </div></div>
+            <div className="tx-note warn" style={{ marginTop: 10 }}>
+              <b>No campaign account is on file here for {who?.name || found.q}.</b> {!c ? "No federal committee, state account or county account was found to tick" : found.fecDown ? "The stored FEC files name no campaign committee for this candidacy, and the FEC could not be reached just now to ask" : "Neither the stored FEC files nor the FEC’s candidate list names a campaign committee for this candidacy"}, so there are no donors or spending to add up.
+              {c?.candId ? <> <a className="fec-extlink" href={`https://www.fec.gov/data/candidate/${c.candId}/`} target="_blank" rel="noopener noreferrer">This candidate on fec.gov ↗</a></> : null}
+            </div>
+            {foundCount > 0 && <div style={{ marginTop: 10 }}><button className="fec-btn ghost sm" onClick={() => { setEmpty(false); setChoosing(true); }}>Choose from the {foundCount} account{foundCount === 1 ? "" : "s"} found</button></div>}
+          </div>
+        );
+      })()}
 
       {!embedded && !found && !finding && !error && top?.length > 0 && (
         <div className="tx-panel">
@@ -1576,6 +1618,13 @@ function ByPlace({ meta, onOpenDonor, onOpenLocal }) {
     try { setD(await getJSON(`/api/tn/place?${qsOf(qs)}`)); } catch (e) { setErr(e.message); setD(null); } finally { setLoading(false); }
   };
   useEffect(() => { if (asked.current) run(asked.current); }, [cycle]); // eslint-disable-line react-hooks/exhaustive-deps -- the period changed: the same place, the new years
+  // The counties picked on the Tennessee map: the giving from them, added together. Back to all of Tennessee, the page waits for a place again.
+  const [tn, setTn] = usePlace(), tnKey = tn.join("|"), started = useRef(false);
+  useEffect(() => {
+    const codes = tn.map(fipsOf).filter(Boolean);
+    if (codes.length) { started.current = true; setMode("county"); setCounty(codes.length === 1 ? codes[0] : ""); run({ county: codes.join(",") }); }
+    else if (started.current) { started.current = false; asked.current = null; setCounty(""); setD(null); setLoc(null); setErr(null); }
+  }, [tnKey]); // eslint-disable-line react-hooks/exhaustive-deps
   const src = (s) => (s === "tn" ? "state" : "federal");
   return (
     <>
@@ -1587,7 +1636,7 @@ function ByPlace({ meta, onOpenDonor, onOpenLocal }) {
           </div>
           <div className="fec-field" style={{ minWidth: 220 }}>
             {mode === "zip" && <input value={zip} onChange={(e) => setZip(e.target.value.replace(/\D/g, "").slice(0, 5))} onKeyDown={(e) => e.key === "Enter" && run()} placeholder="5-digit ZIP" inputMode="numeric" aria-label="ZIP code" />}
-            {mode === "county" && <select value={county} onChange={(e) => setCounty(e.target.value)} aria-label="County"><option value="">Choose a county</option>{counties.map(([f, n]) => <option key={f} value={f}>{n}</option>)}</select>}
+            {mode === "county" && <select value={county} onChange={(e) => setTn(e.target.value ? [nameOfFips(e.target.value)] : [])} aria-label="County"><option value="">{tn.length > 1 ? placeText(tn) : "Choose a county"}</option>{counties.map(([f, n]) => <option key={f} value={f}>{n}</option>)}</select>}
             {mode === "city" && <input value={city} onChange={(e) => setCity(e.target.value)} onKeyDown={(e) => e.key === "Enter" && run()} placeholder="City name" aria-label="City" />}
           </div>
           <button className="fec-btn" onClick={() => run()} disabled={loading}>{loading ? "Looking…" : "Show giving"}</button>
@@ -1595,7 +1644,7 @@ function ByPlace({ meta, onOpenDonor, onOpenLocal }) {
       </div>
       {!d && !loading && !err && counties.length > 0 && (
         <div className="tx-panel"><h3>Or start with a county</h3>
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>{["Davidson", "Shelby", "Knox", "Hamilton", "Williamson", "Rutherford", "Sullivan", "Washington"].map((n) => counties.find(([, c]) => c.replace(/ County$/, "") === n)).filter(Boolean).map(([f, n]) => <button key={f} className="fec-btn ghost sm" style={{ fontSize: 13, padding: "6px 12px" }} onClick={() => { setMode("county"); setCounty(f); run({ county: f }); }}>{n}</button>)}</div></div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>{["Davidson", "Shelby", "Knox", "Hamilton", "Williamson", "Rutherford", "Sullivan", "Washington"].map((n) => counties.find(([, c]) => c.replace(/ County$/, "") === n)).filter(Boolean).map(([f, n]) => <button key={f} className="fec-btn ghost sm" style={{ fontSize: 13, padding: "6px 12px" }} onClick={() => setTn([nameOfFips(f)])}>{n}</button>)}</div></div>
       )}
       {err && <div className="fec-error" role="alert">{err}</div>}
       {d && (
@@ -1932,7 +1981,7 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
   const [congressSeed, setCongressSeed] = useState(null); // { tab, t }
   const [billSeed, setBillSeed] = useState(null); // { bill, q, t }: the bill tracker, on a bill or a search
   const [watchSeed, setWatchSeed] = useState(null); // { county, t }: the Comptroller's reports for a county
-  const [votesSeed, setVotesSeed] = useState(null); // { county, election, t }: a county's election results
+  const [votesSeed, setVotesSeed] = useState(null); // { county, election, show, t }: the county map, on a county
   const [visited, setVisited] = useState({ registry: true, candidate: true });
   const meta = useMeta();
   const show = (s) => { setSection(s); setLastIn((l) => ({ ...l, [groupOf(s)[0]]: s })); setVisited((v) => (v[s] ? v : { ...v, [s]: true })); };
@@ -1945,6 +1994,8 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
       const r = seed.route, s = sections.has(r.sub) ? r.sub : "candidate", t = Date.now();
       show(s);
       if (seed.shown) return;
+      // an address that names a county (by name, or by its three-digit code) picks it on the map, for every page
+      if (r.county && s !== "countyvotes") { const name = /^\d{3}$/.test(r.county) ? nameOfFips(r.county) : r.county; if (name) setTnPlace([name]); }
       if (s === "candidate") setCandSeed({ name: r.name || "", t });
       else if (s === "local") setLocalSeed({ filerId: r.filer, donor: r.donor, upload: r.upload, plain: !r.filer && !r.donor && !r.upload, t });
       else if (["industries", "pacs", "through", "addresses", "spent", "platforms"].includes(s)) setFlowSeed((f) => ({ ...f, [s]: { ...r, t } }));
@@ -1953,7 +2004,7 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
       else if (s === "congress") setCongressSeed({ tab: r.tab || "votes", t });
       else if (s === "bills") setBillSeed({ bill: Number(r.bill) || null, t });
       else if (s === "watchdog") setWatchSeed({ county: r.county || "", t });
-      else if (s === "countyvotes") setVotesSeed({ county: r.county || "", election: r.election || "", t });
+      else if (s === "countyvotes") setVotesSeed({ county: r.county || "", election: r.election || "", show: r.show || "", t });
       else if (s === "paid") setMoneySeed({ tab: r.tab, company: r.company, bill: Number(r.bill) || null, votes: r.dk || r.org ? { dk: r.dk, org: r.org, rid: r.rid, name: r.name } : null, t });
     } else if (seed.stateMoney) openMoney(seed.stateMoney);
     else if (seed.candidate) openCandidate(seed.candidate);
@@ -1968,6 +2019,8 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
   const openMoney = (to) => { setMoneySeed({ ...to, t: Date.now() }); show("paid"); window.scrollTo({ top: 0 }); };
   const openCandidate = (name) => { setCandSeed({ name, t: Date.now() }); show("candidate"); window.scrollTo({ top: 0 }); };
   const openFlow = (s, what) => { setFlowSeed((f) => ({ ...f, [s]: { ...what, t: Date.now() } })); if (s === "congress") setCongressSeed({ tab: what?.tab || "votes", t: Date.now() }); show(s); go({ view: "tennessee", sub: s, ...what }); window.scrollTo({ top: 0 }); };
+  // from the county page: another page. The county is already picked on the map, so the page opens on it.
+  const openCounty = (s) => { if (s === "local") setLocalSeed({ plain: true, t: Date.now() }); show(s); go({ view: "tennessee", sub: s }); window.scrollTo({ top: 0 }); };
   const group = groupOf(section);
   return (
     <>
@@ -1983,6 +2036,8 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
         </select>
       </nav>
       <div className="tx-where"><b>{group[0]}</b> · {ABOUT[group[0]]}</div>
+      {/* the one place for every Tennessee page, and the map it is picked on */}
+      <PlaceBar page={section} pinned={section === "countyvotes"} />
       {/* sections stay mounted once opened so a search isn't lost when you look at another one */}
       <div style={on("candidate")}><CandidateDonors onOpenDonor={onOpenDonor} seed={candSeed} onOpenLocal={openLocal} onStateMoney={openMoney} onFlow={openFlow} fedTools={fedTools} /></div>
       <div style={on("registry")}>{registry}</div>
@@ -1993,12 +2048,12 @@ export default function TennesseeHub({ registry, seed, onOpenEntity, onOpenRace,
       {visited.merge && <div style={on("merge")}><MergeQueue onOpenDonor={onOpenDonor} /></div>}
       {visited.review && <div style={on("review")}><Review onOpenLocal={openLocal} /></div>}
       {visited.brief && <div style={on("brief")}><Brief onBills={() => tab("bills")} /></div>}
-      {visited.watchdog && <div style={on("watchdog")}><Watchdog seed={watchSeed} onOpenLocal={openLocal} onInterests={() => tab("interests")} /></div>}
+      {visited.watchdog && <div style={on("watchdog")}><Watchdog seed={watchSeed} active={section === "watchdog"} onOpenLocal={openLocal} onInterests={() => tab("interests")} /></div>}
       {visited.bills && <div style={on("bills")}><BillTracker seed={billSeed} onCandidate={openCandidate} onOpenDonor={onOpenDonor} onVotes={(id) => openMoney({ bill: id })} /></div>}
       {visited.state && <div style={on("state")}><StateDollars onOpenLocal={openLocal} /></div>}
       {visited.paid && <div style={on("paid")}><StateMoney seed={moneySeed} onOpenDonor={onOpenDonor} /></div>}
       {visited.results && <div style={on("results")}><Results onCandidate={openCandidate} /></div>}
-      {visited.countyvotes && <div style={on("countyvotes")}><CountyVotes seed={votesSeed} onPerson={openCandidate} onLocal={openLocal} /></div>}
+      {visited.countyvotes && <div style={on("countyvotes")}><CountyMap seed={votesSeed} active={section === "countyvotes"} onPerson={openCandidate} onLocal={openLocal} onOpen={openCounty} /></div>}
       {visited.outside && <div style={on("outside")}><OutsideSpending onOpenDonor={onOpenDonor} /></div>}
       {visited.industries && <div style={on("industries")}><Industries seed={flowSeed.industries} onCandidate={openCandidate} onOpenDonor={onOpenDonor} /></div>}
       {visited.pacs && <div style={on("pacs")}><PacMoney seed={flowSeed.pacs} onCandidate={openCandidate} onOpenDonor={onOpenDonor} onOpenEntity={open} /></div>}

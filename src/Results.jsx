@@ -1,19 +1,17 @@
 // Election results beside the money.
 //   RaceResult    one federal race: each candidate's share of the votes next to their share of the money
 //   SenateMap     the states, to pick a Senate race by clicking one
-//   CountyVotes   Tennessee county by county: every race on a county's ballot, with the whole race beside it
+//   CountyResults one Tennessee county's ballot: every race, with the whole race beside it (shown under the county map)
 // Everything shown is read from the app's own store (server/results.js): a click asks nothing of the web.
 import { useEffect, useMemo, useState } from "react";
 import { fmtUSD, fmtNum, timeAgo, getJSON } from "./lib.js";
-import { go } from "./route.js";
 import US from "./maps/us-states.json";
-import TN from "./maps/tn-counties.json";
 
 const PARTY_NAME = { R: "Republican", D: "Democrat", I: "Independent", L: "Libertarian", G: "Green", O: "Other" };
 export const SEAT_FILL = { R: "#8E2B2B", D: "#24468F", other: "#2F6B46", none: "var(--panel3)" };
 export const seatFill = (p) => (p === "R" || p === "D" ? SEAT_FILL[p] : p ? SEAT_FILL.other : SEAT_FILL.none);
-const pctText = (v) => (v == null ? "—" : `${v >= 10 ? v.toFixed(1) : v.toFixed(2)}%`);
-const dayText = (iso) => { const m = String(iso || "").match(/^(\d{4})-(\d\d)-(\d\d)/); return m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" }) : ""; };
+export const pctText = (v) => (v == null ? "—" : `${v >= 10 ? v.toFixed(1) : v.toFixed(2)}%`);
+export const dayText = (iso) => { const m = String(iso || "").match(/^(\d{4})-(\d\d)-(\d\d)/); return m ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3])).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric", timeZone: "UTC" }) : ""; };
 const Party = ({ p }) => (p ? <span className={`tx-pill ${p === "D" ? "dem" : p === "R" ? "rep" : ""}`} title={PARTY_NAME[p] || p}>{p}</span> : null);
 // certified or unofficial, said the same way on every race
 export const Standing = ({ r }) => <span className="tx-pill" style={r.certified ? { borderColor: "var(--olive)", color: "var(--olive)" } : { borderColor: "var(--warn)", color: "var(--warn)" }} title={r.detail}>{r.label}</span>;
@@ -194,15 +192,10 @@ function CountyRace({ r, county, period, onPerson, onLocal }) {
   );
 }
 
-export function CountyVotes({ seed, onPerson, onLocal }) {
-  const [election, setElection] = useState(""); const [county, setCounty] = useState("");
-  const [map, setMap] = useState(null); const [d, setD] = useState(null); const [err, setErr] = useState(null); const [hover, setHover] = useState("");
-  const [st, setSt] = useState(null);
-  useEffect(() => { if (seed?.t) { if (seed.county) setCounty(seed.county); if (seed.election) setElection(seed.election); } }, [seed?.t]); // eslint-disable-line react-hooks/exhaustive-deps
-  // when the state's file for an election is saved in Admin, the map and the county are read again
-  const [saved, setSaved] = useState(0);
-  useEffect(() => { const again = () => setSaved((n) => n + 1); window.addEventListener("fec-state-file-saved", again); return () => window.removeEventListener("fec-state-file-saved", again); }, []);
-  useEffect(() => { let live = true; getJSON(`/api/tn/countyvotes/map?election=${election}`).then((x) => { if (live) { setMap(x); if (!election) setElection(x.election); } }).catch((e) => { if (live) setErr(e.message); }); return () => { live = false; }; }, [election, saved]);
+// One county's results for one election: every race on its ballot, the county's votes beside the whole race.
+// The county map (CountyMap.jsx) picks the county and the election; this reads and shows the races.
+export function CountyResults({ county, election, saved = 0, onPerson, onLocal }) {
+  const [d, setD] = useState(null); const [err, setErr] = useState(null); const [st, setSt] = useState(null);
   useEffect(() => { getJSON("/api/results/status").then(setSt).catch(() => setSt(null)); }, []);
   useEffect(() => {
     if (!county || !election) { setD(null); return undefined; }
@@ -210,44 +203,11 @@ export function CountyVotes({ seed, onPerson, onLocal }) {
     getJSON(`/api/tn/countyvotes?${new URLSearchParams({ county, election })}`).then((x) => { if (live) setD(x); }).catch((e) => { if (live) setErr(e.message); });
     return () => { live = false; };
   }, [county, election, saved]);
-  const pick = (name) => { setCounty(name); go({ view: "tennessee", sub: "countyvotes", county: name, election }); };
-  const by = map?.counties || {}, list = useMemo(() => [...TN.counties].sort((a, b) => a.name.localeCompare(b.name)), []);
-  const say = (c) => { const x = by[c.fips]; return `${c.name} County${x?.leader ? `: ${x.leader} (${x.party}) led the ${map.shade.race} race here with ${pctText(x.share)}` : ""}${x?.local ? " · county and city races on file" : x && !x.state ? " · no results yet" : ""}`; };
   const groups = useMemo(() => { const g = new Map(); for (const r of d?.races || []) (g.get(r.group) || g.set(r.group, []).get(r.group)).push(r); return [...g]; }, [d]);
   return (
     <>
-      <p className="tx-lede">Pick a county on the map. For each race on its 2026 ballot the page shows every person, their <b>votes in that county</b>, the <b>whole-race result</b> beside it, and what the whole campaign raised where the app has it. Money is never a county figure.</p>
-      <div className="tx-panel">
-        <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-          <div className="tx-seg" role="group" aria-label="Election">{(map?.elections || []).map((e) => <button key={e.id} aria-pressed={election === e.id} onClick={() => { setElection(e.id); if (county) go({ view: "tennessee", sub: "countyvotes", county, election: e.id }); }}>{e.name}</button>)}</div>
-          <select value={county} onChange={(e) => pick(e.target.value)} aria-label="County" style={{ background: "var(--ink)", color: "var(--bone)", border: "1px solid var(--line)", padding: "7px 10px", fontSize: 13, borderRadius: "var(--radius-sm)" }}>
-            <option value="">Choose a county</option>{list.map((c) => <option key={c.fips} value={c.name}>{c.name}</option>)}
-          </select>
-          {map && <span className="sub">{map.electionName}</span>}
-        </div>
-        <svg viewBox={`0 0 ${TN.width} ${TN.height}`} role="group" aria-label="Tennessee counties" style={{ width: "100%", height: "auto", display: "block", marginTop: 10 }}>
-          {TN.counties.map((c) => {
-            const x = by[c.fips], on = c.name === county;
-            return (
-              <path key={c.fips} d={c.d} role="button" tabIndex={0} aria-label={say(c)} aria-pressed={on} fill={x?.party ? seatFill(x.party) : SEAT_FILL.none} fillOpacity={x && !x.state ? 0.45 : 1} stroke={on ? "var(--brass)" : "var(--ink)"} strokeWidth={on ? 2.5 : 0.8} style={{ cursor: "pointer", outline: "none" }}
-                onClick={() => pick(c.name)} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(c.name); } }} onMouseEnter={() => setHover(c.fips)} onMouseLeave={() => setHover("")} onFocus={() => setHover(c.fips)} onBlur={() => setHover("")}><title>{say(c)}</title></path>
-            );
-          })}
-          {TN.counties.filter((c) => by[c.fips]?.local).map((c) => <circle key={`l${c.fips}`} cx={c.at[0]} cy={c.at[1]} r={3.2} fill="var(--bone)" stroke="var(--ink)" strokeWidth={1} style={{ pointerEvents: "none" }} />)}
-          {TN.counties.filter((c) => c.name === county).map((c) => <path key="sel" d={c.d} fill="none" stroke="var(--brass)" strokeWidth={2.5} style={{ pointerEvents: "none" }} />)}
-        </svg>
-        <div className="sub" style={{ minHeight: 18, marginTop: 4 }}>{hover ? say(TN.counties.find((c) => c.fips === hover)) : "Click a county, or choose it from the list."}</div>
-        <div className="sub" style={{ display: "flex", gap: 14, flexWrap: "wrap", marginTop: 6 }}>
-          {map?.shade ? <>
-            <span>Shaded by who led the {map.shade.race} race in the county (certified):</span>
-            <span><i style={{ display: "inline-block", width: 14, height: 10, background: SEAT_FILL.R, borderRadius: 2, marginRight: 5 }} />Republican</span>
-            <span><i style={{ display: "inline-block", width: 14, height: 10, background: SEAT_FILL.D, borderRadius: 2, marginRight: 5 }} />Democrat</span>
-          </> : <span>No shading for this election: it had party primaries, not one race every county shared.</span>}
-          <span><svg width="10" height="10" style={{ marginRight: 5, verticalAlign: "-1px" }}><circle cx="5" cy="5" r="3.5" fill="var(--bone)" stroke="var(--ink)" /></svg>county and city races on file</span>
-        </div>
-      </div>
       {err && <div className="fec-error" role="alert">{err}</div>}
-      {county && !d && !err && <div className="fec-empty"><span className="fec-spin">Reading {county} County</span></div>}
+      {county && !d && !err && <div className="fec-empty"><span className="fec-spin">Reading {county} County’s results</span></div>}
       {d && (
         <>
           <div className="tx-panel">
@@ -264,7 +224,7 @@ export function CountyVotes({ seed, onPerson, onLocal }) {
         </>
       )}
       <div className="tx-note">
-        Sources: the Tennessee Secretary of State’s <a className="fec-extlink" href="https://sos.tn.gov/elections/results" target="_blank" rel="noopener noreferrer">results by precinct ↗</a>, added up by county, for state and federal races; each county election commission’s own report for county and city races, where one has been read; and, for Governor until the state publishes it, <a className="fec-extlink" href="https://www.callthemap.com/results" target="_blank" rel="noopener noreferrer">Call the Map ↗</a> (CC BY 4.0), whose Tennessee count comes from <a className="fec-extlink" href="https://civicapi.org" target="_blank" rel="noopener noreferrer">civicAPI ↗</a>.
+        Sources for the results: the Tennessee Secretary of State’s <a className="fec-extlink" href="https://sos.tn.gov/elections/results" target="_blank" rel="noopener noreferrer">results by precinct ↗</a>, added up by county, for state and federal races; each county election commission’s own report for county and city races, where one has been read; and, for Governor until the state publishes it, <a className="fec-extlink" href="https://www.callthemap.com/results" target="_blank" rel="noopener noreferrer">Call the Map ↗</a> (CC BY 4.0), whose Tennessee count comes from <a className="fec-extlink" href="https://civicapi.org" target="_blank" rel="noopener noreferrer">civicAPI ↗</a>.
         {st ? <> Stored results were last read {timeAgo(st.lastRunAt) || "never"}; they are read again each day until every race is certified{st.races ? ` (${fmtNum(st.certified)} of ${fmtNum(st.races)} races in Call the Map’s file are)` : ""}.</> : null}
       </div>
     </>

@@ -31,6 +31,8 @@ import { registerRecords } from "./records.js";
 import { registerWatchdog } from "./watchdog.js";
 import { registerResults } from "./results.js";
 import { registerSources } from "./sources.js";
+import { registerCountyFile } from "./countyfile.js";
+import { registerDonorSame } from "./donorsame.js";
 import { STATE_LATE } from "./statelate.js";
 import { registerQuestions, createLookups, readOnlyDb } from "./question.js";
 import { registerBrief } from "./brief.js";
@@ -43,7 +45,7 @@ import { cacheGet, cacheSet, cacheGetWithAge, cacheGetStale, cacheCount, cacheFl
          tnSearchSave, tnSearchList,
          contribUpsertMany, contribDeleteBySubIdPrefix, contribDonorGroups, contribDonorNamePool, contribDonorRows,
          contribRecipientRows, contribStats, contribEdgeRows, contribFieldAgg,
-         fecCommitteeUpsertMany, fecCandidateUpsertMany, candidateTotalsUpsertMany, fecRefStats, fecCommitteeGet,
+         fecCommitteeUpsertMany, fecCandidateUpsertMany, candidateTotalsUpsertMany, fecRefStats, fecCommitteeGet, fecCandidateGet,
          tnWatchAdd, tnWatchRemove, tnWatchHas, tnWatchList, tnWatchMarkSeen,
          candWatchAdd, candWatchRemove, candWatchHas, candWatchRows, candWatchMarkSeen,
          fecMasterFind, candidateTotalsList, candidateTotalsForMany, dbBackup, dbBackupList, tnLedgerRederive, tnEntityBackfillList, tnLedgerCoverage,
@@ -824,8 +826,10 @@ function donorsNamed(q, limit) {
 // row by the period the FEC filed it under, a state row by its date
 const giftCycle = (r) => (r.source === "fec" ? cycleOf("", r.cycle) || cycleOf(r.date || "") : cycleOf(r.date || "", r.cycle));
 // cycle: the app's period. The totals, recipients and gifts then cover that cycle only; "Giving by cycle" always shows every cycle.
-function buildDonorHistory(key, cycle = "") {
-  const all = contribDonorRows(key); // newest first, capped at 2000
+// extra: other spellings of the same donor that the reader has joined to this one (server/donorsame.js)
+function buildDonorHistory(key, cycle = "", extra = []) {
+  const lists = [key, ...extra].map((k) => contribDonorRows(k)); // each newest first, capped at 2000
+  const all = extra.length ? lists.flat().sort((a, b) => String(b.date || "").localeCompare(String(a.date || "")) || (Number(b.amount) || 0) - (Number(a.amount) || 0)) : lists[0];
   if (!all.length) return null;
   const rows = isCycle(cycle) ? all.filter((r) => giftCycle(r) === String(cycle)) : all;
 
@@ -863,7 +867,7 @@ function buildDonorHistory(key, cycle = "") {
   return {
     donor,
     totals: { amount, count: rows.filter((r) => !r.memo).length, firstDate, lastDate },
-    period: periodOf(isCycle(cycle) ? cycle : ""), capped: all.length >= 2000, // capped: only the newest 2,000 stored gifts were read
+    period: periodOf(isCycle(cycle) ? cycle : ""), capped: lists.some((l) => l.length >= 2000), // capped: only the newest 2,000 stored gifts of a spelling were read
     byCycle: [...byCycleM.values()].sort((a, b) => a.cycle.localeCompare(b.cycle)),
     recipients: [...recipM.values()].sort((a, b) => b.total - a.total),
     gifts: rows.map((r) => ({ date: r.date || "", amount: r.amount, recipientId: r.recipientId ?? null,
@@ -873,12 +877,44 @@ function buildDonorHistory(key, cycle = "") {
   };
 }
 
+// Who a donor's money reached. A federal committee: the candidate it belongs to and, where the app holds the
+// race's result, how they did. A state account: its office. Read from the stored records only.
+function recipientLinks(recipients, cycle) {
+  const seats = new Map(), d = persistent ? rawDb() : null;
+  const tn = d ? d.prepare("SELECT name, kind, office, district FROM tn_entity WHERE tn_id = ? ORDER BY year DESC LIMIT 1") : null;
+  return recipients.map((r, i) => {
+    if (i >= 80 || !r.recipientId) return r;
+    try {
+      if (r.source === "fec") {
+        const cm = fecCommitteeGet(r.recipientId), c = cm?.cand_id && ["P", "A"].includes(cm.designation) ? fecCandidateGet(cm.cand_id) : null;
+        if (!c) return r;
+        const cy = isCycle(cycle) ? String(cycle) : String(c.last_cycle || ""), district = c.office === "H" ? String(c.district || "").padStart(2, "0") : "";
+        const cand = { candId: c.cand_id, name: c.name, office: c.office, state: c.state || "", district, party: c.party || "", pcc: c.pcc || r.recipientId, pccName: cm.name || "", cycle: cy };
+        let result = null;
+        if (results && isCycle(cy) && (c.office === "S" || c.office === "H") && c.state) {
+          const key = `${c.office}|${c.state}|${district}|${cy}`;
+          if (!seats.has(key)) seats.set(key, results.fedRace({ office: c.office, st: c.state, district, cycle: cy }));
+          const race = seats.get(key), row = race?.rows?.find((x) => x.fec?.id === c.cand_id && x.onBallot);
+          if (row) result = { won: !!row.won, share: row.voteShare, certified: !!race.certified, cycle: cy };
+        }
+        return { ...r, cand, result };
+      }
+      const e = tn?.get(String(r.recipientId));
+      return e ? { ...r, account: { kind: e.kind, name: e.name, office: e.office || "", district: e.district || "" } } : r;
+    } catch { return r; }
+  });
+}
+// other spellings of a donor, and the reader's decisions about which are the same person (server/donorsame.js)
+const donorSame = persistent ? registerDonorSame(app, { db: rawDb(), watch: { has: watchHas, add: watchAdd, remove: watchRemove, list: watchList } }) : null;
+// a donor and the spellings joined to it that are tracked: one person on the tracked list
+const watchedGroup = (key) => (donorSame ? donorSame.groupOf(key).filter((k) => k === key || watchHas(k)) : [key]);
 app.get("/api/donors/history", (req, res) => {
   const key = qstr(req.query.key).trim();
   if (!key) return res.status(400).json({ error: { message: "Missing donor key." } });
-  const history = buildDonorHistory(key, qstr(req.query.cycle).trim());
+  const joined = donorSame?.joinedWith(key) || []; // spellings the reader joined to this one: their gifts are added in, and the page says so
+  const history = buildDonorHistory(key, qstr(req.query.cycle).trim(), joined);
   if (!history) return res.status(404).json({ error: { message: "No stored contributions for that donor key." } });
-  res.json({ ...history, watched: watchHas(key), local: merge?.localGiftsOf([key]) || null, stateMoney: stateMoneyOf(key, history), platforms: flows?.throughPlatforms(key) || null }); // local: county and city gifts someone confirmed as this donor's
+  res.json({ ...history, recipients: recipientLinks(history.recipients, qstr(req.query.cycle).trim()), joined: joined.map((k) => ({ key: k, name: donorSame.facts(k)?.name || k.split("|")[0], state: k.split("|")[1] || "" })), watched: watchHas(key) || joined.some((k) => watchHas(k)), local: merge?.localGiftsOf([key, ...joined]) || null, stateMoney: stateMoneyOf(key, history), platforms: flows?.throughPlatforms(key) || null }); // local: county and city gifts someone confirmed as this donor's
 });
 
 // Companies the state pays that this donor is, or has worked for, and their gifts to sitting or past legislators
@@ -898,11 +934,18 @@ const donorTotals = (donorKey) => {
 };
 
 app.get("/api/donors/watchlist", (_req, res) => {
-  const donors = watchList().map((w) => ({
-    donorKey: w.donorKey, displayName: w.displayName, employer: w.employer, state: w.state,
-    addedAt: w.addedAt, lastChecked: w.lastChecked,
-    total: w.total, count: w.count, newCount: w.newCount, newAmount: w.newAmount,
-  }));
+  // one line a person: spellings the reader joined are added together under the one with the most money
+  const rows = watchList(), seen = new Set(), donors = [];
+  for (const w of rows) {
+    if (seen.has(w.donorKey)) continue;
+    const group = donorSame ? donorSame.groupOf(w.donorKey) : [w.donorKey], members = rows.filter((r) => group.includes(r.donorKey)).sort((a, b) => b.total - a.total), top = members[0];
+    for (const m of members) seen.add(m.donorKey);
+    const sum = (k) => members.reduce((a, m) => a + (Number(m[k]) || 0), 0);
+    donors.push({ donorKey: top.donorKey, displayName: top.displayName, employer: top.employer, state: top.state,
+      addedAt: Math.min(...members.map((m) => m.addedAt || Infinity)) || top.addedAt, lastChecked: top.lastChecked || null, // when the main spelling was last looked at: a spelling joined today was "checked" at that moment
+      total: sum("total"), count: sum("count"), newCount: sum("newCount"), newAmount: sum("newAmount"),
+      spellings: members.length > 1 ? members.map((m) => ({ donorKey: m.donorKey, displayName: m.displayName, state: m.state })) : null });
+  }
   res.json({ donors });
 });
 
@@ -912,20 +955,22 @@ app.post("/api/donors/watch", (req, res) => {
   if (!key) return res.status(400).json({ error: { message: "Missing donorKey." } });
   watchAdd({ donorKey: key, displayName: String(name || key).trim(), employer: String(employer || ""), state: String(state || "") });
   watchMarkSeen(key, donorTotals(key)); // baseline "new gifts since" at add time
+  // the spellings the reader joined to this donor are tracked with it
+  for (const k of donorSame?.joinedWith(key) || []) if (!watchHas(k)) { const f = donorSame.facts(k); if (f) { watchAdd({ donorKey: k, displayName: f.name, employer: f.employers[0] || "", state: f.state }); watchMarkSeen(k, donorTotals(k)); } }
   res.json({ ok: true });
 });
 
 app.delete("/api/donors/watch", (req, res) => {
   const key = qstr(req.query.key).trim();
   if (!key) return res.status(400).json({ error: { message: "Missing donor key." } });
-  watchRemove(key);
+  for (const k of watchedGroup(key)) watchRemove(k); // the person: this spelling and the tracked ones joined to it
   res.json({ ok: true });
 });
 
 app.post("/api/donors/watch/seen", (req, res) => {
   const key = String(req.body?.donorKey || "").trim();
   if (!key) return res.status(400).json({ error: { message: "Missing donorKey." } });
-  watchMarkSeen(key, donorTotals(key));
+  for (const k of watchedGroup(key)) watchMarkSeen(k, donorTotals(k)); // the person: every tracked spelling joined to this one
   res.json({ ok: true });
 });
 
@@ -4804,7 +4849,7 @@ const congress = persistent ? registerCongress(app, { db: rawDb(), settingGet, s
 const records = persistent ? registerRecords(app, { db: rawDb(), settingGet, settingSet, counties: TN_COUNTIES, express, sites: COUNTY_SITES }) : null;
 // one search and one profile: everything on file under a name, a company or an address (server/profile.js)
 const profile = persistent && names ? registerProfile(app, { db: rawDb(), names, rollup, bills, cacheGet }) : null;
-if (persistent && names) registerAddresses(app, { names });
+if (persistent && names) registerAddresses(app, { names, settingGet });
 // local watchdog: the Comptroller's audits and investigations beside each county's officials and donors (server/watchdog.js)
 const watchdog = persistent ? registerWatchdog(app, { db: rawDb(), settingGet, settingSet, counties: TN_COUNTIES, background: !REHEARSAL }) : null;
 // election results kept on disk: every 2026 federal race, and Tennessee county by county (server/results.js)
@@ -5082,6 +5127,8 @@ app.post("/api/tn/auto/run", (_req, res) => {
   res.json({ started: true });
 });
 
+// the county map: what is on file about each Tennessee county, read from the database alone (server/countyfile.js)
+if (persistent) registerCountyFile(app, { db: rawDb(), counties: TN_COUNTIES, rollup, records, stateLate: STATE_LATE, isCycle, periodOf });
 // unknown API routes get a JSON 404, never the SPA shell
 // every outside source in one list for Admin: its schedule, last read, last problem and the request its button sends (server/sources.js)
 if (persistent) registerSources(app, { db: rawDb(), settingGet, STATE_LATE, congress, penalties, interests, watchdog, bills, local, results,

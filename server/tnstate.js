@@ -12,6 +12,7 @@ import { rawDb, settingGet, settingSet } from "./db.js";
 import { cached, usa, currentFY, TN_COUNTIES } from "./tnx.js";
 import { xlsxRows, excelDate, csvRows } from "./xlsx.js";
 import { STATE_FILES } from "./results.js";
+import { countiesOf, IN_COUNTIES } from "./place.js";
 import { orgKey, isPublic, tidy, ORG_WORD } from "./paid.js";
 import { ofOrg, UNSORTED } from "./industry.js";
 
@@ -221,7 +222,9 @@ export function registerTnState(app, { normalizeEmployerName, lobbyIndex, fecFet
     const q = qstr(req.query.q).toUpperCase().trim(), county = qstr(req.query.county), status = qstr(req.query.status);
     const where = [], args = [];
     if (q) { where.push("UPPER(company) LIKE ?"); args.push(`%${q}%`); }
+    const several = county ? [] : countiesOf(req.query.counties); // the counties picked on the map
     if (county) { where.push("county = ?"); args.push(county); }
+    else if (several.length) { where.push(IN_COUNTIES("county")); args.push(JSON.stringify(several)); }
     if (status) { where.push("status = ?"); args.push(status); }
     const w = where.length ? `WHERE ${where.join(" AND ")}` : "";
     const rows = db.prepare(`SELECT company, norm, landed, capital, jobs_incent ji, jobs_new jn, type, county, tier, fjtap, fidp, ed, total, status FROM tn_incentive ${w} ORDER BY total DESC LIMIT 1000`).all(...args);
@@ -322,7 +325,9 @@ export function registerTnState(app, { normalizeEmployerName, lobbyIndex, fecFet
     const where = ["election = ?", "office = ?"], args = [id, office];
     if (etype) { where.push("etype = ?"); args.push(etype); }
     const w = where.join(" AND ");
-    const cands = db.prepare(`SELECT candidate, MAX(party) party, SUM(votes) votes, COUNT(DISTINCT county) counties FROM tn_result WHERE ${w} ${county ? "AND county = ?" : ""} GROUP BY candidate ORDER BY votes DESC`).all(...args, ...(county ? [county] : []));
+    // one county, or the several picked on the map: their votes added together
+    const several = county ? [] : countiesOf(req.query.counties), here = county ? "AND county = ?" : several.length ? `AND ${IN_COUNTIES("county")}` : "", hereArgs = county ? [county] : several.length ? [JSON.stringify(several)] : [];
+    const cands = db.prepare(`SELECT candidate, MAX(party) party, SUM(votes) votes, COUNT(DISTINCT county) counties FROM tn_result WHERE ${w} ${here} GROUP BY candidate ORDER BY votes DESC`).all(...args, ...hereArgs);
     const total = cands.reduce((a, c) => a + c.votes, 0);
     const byCounty = db.prepare(`SELECT county, candidate, votes FROM tn_result WHERE ${w} ORDER BY county, votes DESC`).all(...args);
     const counties = {};

@@ -5,6 +5,7 @@ import { useEffect, useRef, useState } from "react";
 import { fmtUSD, fmtNum, timeAgo } from "./lib.js";
 import { post, inputStyle, row, num, plural, useGet } from "./parts.jsx";
 import { go } from "./route.js";
+import { usePlace } from "./PlaceBar.jsx";
 
 const day = (s) => (s ? new Date(`${s}T12:00:00`).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : "—");
 const findings = (n) => (n === 0 ? "no findings" : plural(n, "finding"));
@@ -68,14 +69,17 @@ function County({ county, onClose, onOpenLocal, onInterests }) {
   );
 }
 
-export default function Watchdog({ seed, onOpenLocal, onInterests }) {
+export default function Watchdog({ seed, active, onOpenLocal, onInterests }) {
   const { d, err, reload } = useGet("/api/tn/watchdog"), [pick, setPick] = useState(seed?.county || ""), [q, setQ] = useState(""), [only, setOnly] = useState(false), [said, setSaid] = useState(null), st = d?.status;
-  useEffect(() => { if (seed?.t) setPick(seed.county || ""); }, [seed?.t]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => { go({ view: "tennessee", sub: "watchdog", ...(pick ? { county: pick } : {}) }); }, [pick]);
+  // The counties picked on the Tennessee map: one opens here; several narrow the list. (An address that names
+  // a county picks it on the map first, so it arrives here the same way.)
+  const [place] = usePlace(), placeKey = place.join("|");
+  useEffect(() => { setPick(place.length === 1 ? place[0] : ""); }, [placeKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (active) go({ view: "tennessee", sub: "watchdog", ...(pick ? { county: pick } : {}) }); }, [pick, active]);
   useEffect(() => { if (!st?.running) return undefined; const t = setInterval(reload, 5000); return () => clearInterval(t); }, [st?.running, reload]);
   const look = async () => { setSaid(null); try { await post("/api/tn/watchdog/sync", {}); setSaid("Looking now: a few reports at a time."); reload(); } catch (e) { setSaid(e.message); } };
   const pause = async (on) => { try { await post("/api/tn/watchdog/auto", { on }); reload(); } catch (e) { setSaid(e.message); } };
-  const rows = (d?.counties || []).filter((c) => (!q || c.county.toLowerCase().includes(q.trim().toLowerCase())) && (!only || c.investigations > 0 || c.audit?.findings > 0));
+  const rows = (d?.counties || []).filter((c) => (!place.length || place.includes(c.county)) && (!q || c.county.toLowerCase().includes(q.trim().toLowerCase())) && (!only || c.investigations > 0 || c.audit?.findings > 0));
   return (
     <>
       <p className="tx-lede"><b>Audits and investigations.</b> What the Tennessee Comptroller has published about each county, beside the county’s officials and donors on file here. Every line links to the Comptroller’s own report.</p>

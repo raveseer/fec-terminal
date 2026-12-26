@@ -6,6 +6,8 @@ import { useEffect, useState } from "react";
 import { go } from "./route.js";
 import { fmtNum, timeAgo, downloadCSV, getJSON } from "./lib.js";
 import { post, qs, inputStyle, row, useGet, Pager, Period, useCycle } from "./parts.jsx";
+import { usePlace } from "./PlaceBar.jsx";
+import { placeText, placeParam } from "./place.js";
 
 function Statement({ fid, onClose, onOpen }) {
   const { d, err } = useGet(fid ? `/api/tn/interests/local/statement?fid=${fid}` : null);
@@ -37,9 +39,12 @@ export default function LocalInterests({ seed }) {
   const [cycle] = useCycle();
   const [f, setF] = useState({ county: "", year: "", position: "", q: "", names: "", has: false }), [off, setOff] = useState(0), [open, setOpen] = useState(seed?.fid || ""), [tick, setTick] = useState(0), [said, setSaid] = useState(null);
   useEffect(() => { if (seed?.t) setOpen(seed.fid || ""); }, [seed?.t]); // eslint-disable-line react-hooks/exhaustive-deps
+  // the counties picked on the Tennessee map: one is this page's county, several are asked for together
+  const [place, setPlace] = usePlace(), placeKey = place.join("|");
+  useEffect(() => { setF((x) => ({ ...x, county: place.length === 1 ? place[0] : "", position: "" })); setOff(0); }, [placeKey]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { setOff(0); }, [cycle]);
   const set = (k) => (v) => { setF((x) => ({ ...x, [k]: v, ...(k === "county" ? { position: "" } : {}) })); setOff(0); };
-  const { d, err } = useGet(`/api/tn/interests/local?${qs({ county: f.county, year: f.year, position: f.position, q: f.q.trim(), names: f.names.trim(), has: f.has ? "1" : "", cycle, offset: off || "", t: tick || "" })}`);
+  const { d, err } = useGet(`/api/tn/interests/local?${qs({ county: f.county, counties: place.length > 1 ? placeParam(place) : "", year: f.year, position: f.position, q: f.q.trim(), names: f.names.trim(), has: f.has ? "1" : "", cycle, offset: off || "", t: tick || "" })}`);
   const st = d?.status;
   // while the app is asking the Commission, look again now and then
   useEffect(() => { if (!st?.running) return undefined; const t = setTimeout(() => setTick((n) => n + 1), 8000); return () => clearTimeout(t); }, [d]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -54,7 +59,7 @@ export default function LocalInterests({ seed }) {
       <Statement fid={open} onClose={() => show("")} onOpen={show} />
       <div className="tx-panel">
         <div style={row}>
-          <select style={inputStyle} value={f.county} onChange={(e) => set("county")(e.target.value)} aria-label="County"><option value="">All 95 counties</option>{(d?.allCounties || []).map((c) => <option key={c} value={c}>{c}{have.get(c) ? ` (${fmtNum(have.get(c).n)})` : " (not asked yet)"}</option>)}</select>
+          <select style={inputStyle} value={f.county} onChange={(e) => setPlace(e.target.value ? [e.target.value] : [])} aria-label="County"><option value="">{place.length > 1 ? placeText(place) : "All 95 counties"}</option>{(d?.allCounties || []).map((c) => <option key={c} value={c}>{c}{have.get(c) ? ` (${fmtNum(have.get(c).n)})` : " (not asked yet)"}</option>)}</select>
           <select style={inputStyle} value={f.year} onChange={(e) => set("year")(e.target.value)} aria-label="Report year"><option value="">{cycle ? `Report years ${Number(cycle) - 1} and ${cycle}` : "Every report year"}</option>{(d?.years || []).map((y) => <option key={y.year} value={y.year}>Report year {y.year}</option>)}</select>
           <select style={inputStyle} value={f.position} onChange={(e) => set("position")(e.target.value)} aria-label="Office"><option value="">Every office</option>{(d?.positions || []).map((p) => <option key={p.position} value={p.position}>{p.position} ({fmtNum(p.n)})</option>)}</select>
           <input style={{ ...inputStyle, width: 170 }} value={f.q} onChange={(e) => set("q")(e.target.value)} placeholder="Official’s name" aria-label="Official’s name" />

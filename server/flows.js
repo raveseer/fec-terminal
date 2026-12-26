@@ -7,6 +7,7 @@
 import { INDUSTRIES, NO_JOB, NOT_GIVEN, SELF, UNSORTED, sortGift, ofOrg, industryKey } from "./industry.js";
 import { tidy, orgKey, pacBases } from "./paid.js";
 import { parseDonorName } from "./identity.js";
+import { countyOfZip, placeAsked, splitByPlace, zipsOf } from "./zipplace.js";
 
 const POL = "Politicians, parties and caucuses";
 // money into a federal campaign that is not a gift from a company or PAC
@@ -66,7 +67,8 @@ export function pacKinds(pacs, candidates) {
 //   gifts [{ pac, name, kind, own, rid, to, office, cyc, total }]   sharesOf(pac, cyc) → Map(key → { name, share, … })
 //   src(key, source) keeps only some donors: the PACs and candidates are then cut down to those donors' share
 export const P_OWN = "~own", P_NONE = "~none", P_OTHER = "~other";
-export function tiers(gifts, sharesOf, { src = null, nSrc = 10, nPac = 8, nTo = 10 } = {}) {
+//   scale(key, source) → the part of a donor's share to keep, from 0 to 1 (the part given from the counties picked)
+export function tiers(gifts, sharesOf, { src = null, scale = null, nSrc = 10, nPac = 8, nTo = 10 } = {}) {
   const pots = new Map(), S = new Map(), P = new Map(), T = new Map(), sp = new Map(), pr = new Map(), round = (v) => Math.round(v * 100) / 100;
   const bump = (m, k, x, t) => { const g = m.get(k) || m.set(k, { ...x, total: 0 }).get(k); g.total += t; };
   for (const g of gifts) { const k = `${g.pac}|${g.cyc}`, b = pots.get(k) || pots.set(k, { g, total: 0, to: new Map() }).get(k); b.total += g.total; const t = b.to.get(g.rid) || b.to.set(g.rid, { g, total: 0 }).get(g.rid); t.total += g.total; }
@@ -74,6 +76,7 @@ export function tiers(gifts, sharesOf, { src = null, nSrc = 10, nPac = 8, nTo = 
     const sh = g.own ? null : sharesOf(g.pac, g.cyc);
     let parts = g.own ? [[P_OWN, { name: "Company and trade PACs’ own money", plain: true }, 1]] : !sh || !sh.size ? [[P_NONE, { name: "Not traced: PAC reports not read", plain: true }, 1]] : [...sh].map(([k, x]) => [k, x, x.share]);
     if (src) parts = parts.filter(([k, x]) => !x.plain && src(k, x));
+    if (scale) parts = parts.filter(([, x]) => !x.plain).map(([k, x, s]) => [k, x, s * scale(k, x)]).filter((p) => p[2] > 0);
     const f = parts.reduce((a, p) => a + p[2], 0);
     if (!(f > 0)) continue;
     bump(P, g.pac, { id: g.pac, name: g.name, kind: g.kind }, total * f);
@@ -94,9 +97,9 @@ export function tiers(gifts, sharesOf, { src = null, nSrc = 10, nPac = 8, nTo = 
 
 export function buildFlows(src, out, has) {
   out.exec(`
-    CREATE TABLE ind (src TEXT, rid TEXT, cyc TEXT, key TEXT, name TEXT, org INTEGER, ind TEXT, total REAL, n INTEGER, donors INTEGER);
+    CREATE TABLE ind (src TEXT, rid TEXT, cyc TEXT, key TEXT, name TEXT, org INTEGER, ind TEXT, total REAL, n INTEGER, donors INTEGER, co TEXT);
     CREATE TABLE pac (id TEXT PRIMARY KEY, name TEXT, kind TEXT, ind TEXT, who TEXT, who_id TEXT, got REAL, gifts INTEGER, gave REAL, given INTEGER, last TEXT) WITHOUT ROWID;
-    CREATE TABLE pin (pac TEXT, cyc TEXT, dk TEXT, name TEXT, key TEXT, org INTEGER, ind TEXT, via TEXT, total REAL, n INTEGER);
+    CREATE TABLE pin (pac TEXT, cyc TEXT, dk TEXT, name TEXT, key TEXT, org INTEGER, ind TEXT, via TEXT, total REAL, n INTEGER, co TEXT);
     CREATE TABLE pout (pac TEXT, rid TEXT, cyc TEXT, total REAL, n INTEGER, last TEXT);
     CREATE TABLE who (src TEXT, id TEXT, name TEXT, office TEXT, district TEXT, party TEXT, camp INTEGER, PRIMARY KEY (src, id)) WITHOUT ROWID;
     CREATE TABLE pay (src TEXT, fid TEXT, cyc TEXT, date TEXT, amount REAL, pkey TEXT, payee TEXT, purpose TEXT, cat TEXT, camp INTEGER);
@@ -104,6 +107,9 @@ export function buildFlows(src, out, has) {
   const counts = { industries: 0, pacs: 0, payments: 0, lobbyists: 0 };
   if (!has.has("tn_entity")) return counts;
   const round = (v) => Math.round(v * 100) / 100;
+  // the giver's county, by the ZIP code on the gift (server/zipplace.js): "" when it cannot be told, "~out" outside Tennessee
+  const zc = (() => { try { return has.has("settings") ? JSON.parse(src.prepare("SELECT value FROM settings WHERE key = 'tnZipCounty'").get()?.value || "{}") : {}; } catch { return {}; } })();
+  const coOf = (zip) => countyOfZip(zc, zip);
   const ents = src.prepare("SELECT tn_id id, kind, name, office, district, party, officers, MAX(year) year FROM tn_entity GROUP BY tn_id").all();
   const kindOf = new Map(ents.map((e) => [e.id, e.kind])), cands = ents.filter((e) => e.kind === "candidate"), pacs = ents.filter((e) => e.kind === "pac");
   const kinds = pacKinds(pacs, cands), putWho = out.prepare("INSERT OR REPLACE INTO who VALUES (?, ?, ?, ?, ?, ?, ?)");
@@ -120,16 +126,16 @@ export function buildFlows(src, out, has) {
   };
   const inds = new Map(), pin = new Map(), pout = new Map();
   const addInd = (s, r, g, cyc) => {
-    const name = g.org ? tidy(r.nm) : tidy(r.employer || ""), none = (!g.org && [NO_JOB, NOT_GIVEN, SELF].includes(g.ind)) || g.ind === OWN, k = `${s}|${r.rid}|${cyc}|${none ? "" : g.key}|${g.org ? 1 : 0}|${g.ind}`;
-    const x = inds.get(k) || inds.set(k, { t: r.t, s, rid: r.rid, cyc, key: none ? "" : g.key, name: none ? "" : name, org: g.org ? 1 : 0, ind: g.ind, total: 0, n: 0, who: new Set() }).get(k);
+    const name = g.org ? tidy(r.nm) : tidy(r.employer || ""), none = (!g.org && [NO_JOB, NOT_GIVEN, SELF].includes(g.ind)) || g.ind === OWN, co = coOf(r.zip), k = `${s}|${r.rid}|${cyc}|${none ? "" : g.key}|${g.org ? 1 : 0}|${g.ind}|${co}`;
+    const x = inds.get(k) || inds.set(k, { t: r.t, s, rid: r.rid, cyc, key: none ? "" : g.key, name: none ? "" : name, org: g.org ? 1 : 0, ind: g.ind, co, total: 0, n: 0, who: new Set() }).get(k);
     x.total += r.amount; x.n++; x.who.add(r.dk);
   };
-  for (const r of src.prepare("SELECT recipient_id rid, date, cycle, amount, donor_key dk, donor_name nm, employer, occupation, entity_type t FROM contributions WHERE source = 'tn' AND kind = 'contribution' AND memo = 0").iterate()) {
+  for (const r of src.prepare("SELECT recipient_id rid, date, cycle, amount, donor_key dk, donor_name nm, employer, occupation, entity_type t, zip FROM contributions WHERE source = 'tn' AND kind = 'contribution' AND memo = 0").iterate()) {
     const g = sort(r), cyc = cycleOf(r.date, r.cycle), to = kindOf.get(r.rid);
     if (to === "candidate") addInd("tn", r, g, cyc);
     else if (to === "pac") {
-      const k = `${r.rid}|${cyc}|${g.org ? g.key || r.dk : r.dk}`;
-      const x = pin.get(k) || pin.set(k, { pac: r.rid, cyc, dk: r.dk, name: tidy(r.nm), key: g.key, org: g.org ? 1 : 0, ind: g.ind, via: g.via && g.via !== r.rid ? g.via : null, total: 0, n: 0 }).get(k);
+      const co = coOf(r.zip), k = `${r.rid}|${cyc}|${g.org ? g.key || r.dk : r.dk}|${co}`;
+      const x = pin.get(k) || pin.set(k, { pac: r.rid, cyc, dk: r.dk, name: tidy(r.nm), key: g.key, org: g.org ? 1 : 0, ind: g.ind, via: g.via && g.via !== r.rid ? g.via : null, co, total: 0, n: 0 }).get(k);
       x.total += r.amount; x.n++;
     }
     if (g.via && g.via !== r.rid && to) { const k = `${g.via}|${r.rid}|${cyc}`, x = pout.get(k) || pout.set(k, { pac: g.via, rid: r.rid, cyc, total: 0, n: 0, last: "" }).get(k); x.total += r.amount; x.n++; if (/^(19|20)\d\d-/.test(r.date || "") && r.date > x.last) x.last = r.date; }
@@ -140,19 +146,23 @@ export function buildFlows(src, out, has) {
   // joint committees split what they raise among several campaigns; their own reports name the donors
   const joint = new Set(src.prepare("SELECT name FROM fec_committee WHERE designation = 'J' AND name IS NOT NULL").all().map((r) => r.name));
   const fedSort = (r) => { const g = sort(r); return joint.has(r.nm) || /\bVICTORY (FUND|COMMITTEE)\b|\bJFC\b|SENATORS CLASSIC/i.test(r.nm || "") ? { ...g, org: true, ind: JOINT } : r.t === "CAN" ? { ...g, org: false, ind: OWN } : /^(PTY|CCM)$/.test(r.t || "") ? { ...g, org: true, ind: POL } : g; };
-  const gifts = src.prepare("SELECT recipient_id rid, date, cycle, amount, donor_key dk, donor_name nm, employer, occupation, entity_type t FROM contributions WHERE recipient_id = ? AND source = 'fec' AND kind = 'contribution' AND memo = 0");
+  const gifts = src.prepare("SELECT recipient_id rid, date, cycle, amount, donor_key dk, donor_name nm, employer, occupation, entity_type t, zip FROM contributions WHERE recipient_id = ? AND source = 'fec' AND kind = 'contribution' AND memo = 0");
   for (const [id, c] of fed) {
     let any = false;
     for (const r of gifts.iterate(id)) { if (CONDUIT.test(r.nm || "")) continue; any = true; addInd("fec", r, fedSort(r), String(r.cycle || "") || cycleOf(r.date)); }
     if (any) putWho.run("fec", id, tidy(c.name), c.office === "S" ? "U.S. Senate" : c.office === "H" ? "U.S. House" : c.office, c.district, c.party, 1);
   }
-  const iInd = out.prepare("INSERT INTO ind VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  const iInd = out.prepare("INSERT INTO ind VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
   // a business cannot give a federal campaign more than a few thousand dollars, so a larger sum is something else
-  for (const x of inds.values()) if (x.s === "fec" && x.org && x.t === "ORG" && x.total > 7500) x.ind = INCOME;
-  for (const x of inds.values()) { iInd.run(x.s, x.rid, x.cyc, x.key, x.name, x.org, x.ind, round(x.total), x.n, x.who.size); counts.industries++; }
+  // (judged on what the business gave the campaign in all, whichever ZIP codes its gifts carried)
+  const whole = new Map(), wholeKey = (x) => `${x.s}|${x.rid}|${x.cyc}|${x.key}|${x.org}|${x.ind}`;
+  for (const x of inds.values()) whole.set(wholeKey(x), (whole.get(wholeKey(x)) || 0) + x.total);
+  for (const x of [...inds.values()]) if (x.s === "fec" && x.org && x.t === "ORG" && whole.get(wholeKey(x)) > 7500) x.was = x.ind;
+  for (const x of inds.values()) if (x.was) x.ind = INCOME;
+  for (const x of inds.values()) { iInd.run(x.s, x.rid, x.cyc, x.key, x.name, x.org, x.ind, round(x.total), x.n, x.who.size, x.co); counts.industries++; }
   const got = new Map(), gave = new Map(), tot = (m, k, t, n, last = "") => { const x = m.get(k) || m.set(k, { t: 0, n: 0, last: "" }).get(k); x.t += t; x.n += n; if (last > x.last) x.last = last; };
-  const iIn = out.prepare("INSERT INTO pin VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"), iOut = out.prepare("INSERT INTO pout VALUES (?, ?, ?, ?, ?, ?)");
-  for (const x of pin.values()) { iIn.run(x.pac, x.cyc, x.dk, x.name, x.key, x.org, x.ind, x.via, round(x.total), x.n); tot(got, x.pac, x.total, x.n); }
+  const iIn = out.prepare("INSERT INTO pin VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"), iOut = out.prepare("INSERT INTO pout VALUES (?, ?, ?, ?, ?, ?)");
+  for (const x of pin.values()) { iIn.run(x.pac, x.cyc, x.dk, x.name, x.key, x.org, x.ind, x.via, round(x.total), x.n, x.co); tot(got, x.pac, x.total, x.n); }
   for (const x of pout.values()) { iOut.run(x.pac, x.rid, x.cyc, round(x.total), x.n, x.last); tot(gave, x.pac, x.total, x.n, x.last); }
   const iPac = out.prepare("INSERT INTO pac VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
   for (const p of pacs) { const k = kinds.get(p.id), a = got.get(p.id), b = gave.get(p.id); if (!a && !b) continue; iPac.run(p.id, tidy(p.name), k.kind, k.ind || null, k.who ? tidy(k.who) : null, k.whoId || null, round(a?.t || 0), a?.n || 0, round(b?.t || 0), b?.n || 0, b?.last || ""); counts.pacs++; }
@@ -217,7 +227,8 @@ export function registerFlows(app, { db, names, settingGet }) {
   const on = (method, path, fn) => app[method](path, (req, res) => {
     const ix = names.handle();
     if (!ix) return fail(res, 503, "The money index is being built. Try again in a minute.");
-    try { return fn(req, res, ix); } catch (e) { if (/no such table/.test(e.message)) return fail(res, 503, "The money index is being built. Try again in a minute."); throw e; }
+    // (an index built before a column was added is replaced within a couple of minutes of the app starting)
+    try { return fn(req, res, ix); } catch (e) { if (/no such (table|column)/.test(e.message)) return fail(res, 503, "The money index is being built. Try again in a minute."); throw e; }
   });
   const cyc = (req) => (/^\d{4}$/.test(qstr(req.query.cycle)) ? qstr(req.query.cycle) : "");
   const srcOf = (req) => (qstr(req.query.src) === "fec" ? "fec" : qstr(req.query.src) === "tn" ? "tn" : "");
@@ -225,6 +236,11 @@ export function registerFlows(app, { db, names, settingGet }) {
   const top = (m, n) => [...m.values()].sort((a, b) => b.total - a.total).slice(0, n).map((g) => ({ ...g, total: round(g.total) }));
   const cyclesOf = (ix, table, where = "1") => ix.prepare(`SELECT DISTINCT cyc FROM ${table} WHERE ${where} AND cyc != '' ORDER BY cyc DESC`).all().map((r) => r.cyc).filter((c) => Number(c) <= new Date().getFullYear() + 2);
   const whoOf = (ix, src, id) => ix.prepare("SELECT src, id, name, office, district, party, camp FROM who WHERE src = ? AND id = ?").get(src, id) || { src, id, name: id };
+  // The counties picked on the Tennessee map (counties=Knox|Blount): a page then shows the gifts whose giver's
+  // ZIP code lies in them, and says what it left out (server/zipplace.js).
+  let zcMemo = { raw: null, map: {} };
+  const zc = () => { const raw = settingGet?.("tnZipCounty") || ""; if (raw !== zcMemo.raw) { let map = {}; try { map = JSON.parse(raw || "{}") || {}; } catch { map = {}; } zcMemo = { raw, map }; } return zcMemo.map; };
+  const placeOf = (req) => placeAsked(req.query.counties);
 
   // ---- industries ----
   let chosen = null;
@@ -233,10 +249,10 @@ export function registerFlows(app, { db, names, settingGet }) {
   function indRows(ix, req) {
     const w = [], a = [], s = srcOf(req), c = cyc(req), rid = qstr(req.query.rid);
     if (s) { w.push("ind.src = ?"); a.push(s); } if (c) { w.push("cyc = ?"); a.push(c); } if (rid) { w.push("rid = ?"); a.push(rid); }
-    return ix.prepare(`SELECT ind.src, rid, key, name, org, ind, total, n, donors FROM ind ${w.length ? `WHERE ${w.join(" AND ")}` : ""}`).all(...a);
+    return ix.prepare(`SELECT ind.src, rid, key, name, org, ind, total, n, donors, co FROM ind ${w.length ? `WHERE ${w.join(" AND ")}` : ""}`).all(...a);
   }
   on("get", "/api/tn/flow/industries", (req, res, ix) => {
-    const rows = indRows(ix, req), by = new Map(), orgs = new Map();
+    const cut = splitByPlace(indRows(ix, req), placeOf(req)), rows = cut.rows, by = new Map(), orgs = new Map();
     let total = 0;
     for (const r of rows) {
       const i = indOf(r); total += r.total;
@@ -244,19 +260,19 @@ export function registerFlows(app, { db, names, settingGet }) {
       if (r.key) { const m = orgs.get(i) || orgs.set(i, new Map()).get(i); add(m, r.key, { key: r.key, name: r.name }, r.total, r.n); }
     }
     const plain = new Set([NO_JOB, NOT_GIVEN, SELF, UNSORTED, POL, ...NOT_GIFTS]);
-    res.json({ total: round(total), cycles: cyclesOf(ix, "ind"), choices: choices().size, all: [...INDUSTRIES],
+    res.json({ total: round(total), place: cut.place, cycles: cyclesOf(ix, "ind"), choices: choices().size, all: [...INDUSTRIES],
       industries: [...by.values()].sort((a, b) => plain.has(a.industry) - plain.has(b.industry) || b.total - a.total).map((g) => ({ ...g, total: round(g.total), fromOrgs: round(g.fromOrgs), plain: plain.has(g.industry), top: orgs.has(g.industry) ? top(orgs.get(g.industry), 4).map((o) => o.name) : [] })) });
   });
   on("get", "/api/tn/flow/industry", (req, res, ix) => {
     const want = qstr(req.query.name), orgs = new Map(), to = new Map(), q = qstr(req.query.q).toUpperCase();
     let total = 0;
-    for (const r of indRows(ix, req)) {
-      if (indOf(r) !== want) continue;
+    const cut = splitByPlace(indRows(ix, req).filter((r) => indOf(r) === want), placeOf(req));
+    for (const r of cut.rows) {
       total += r.total;
       add(to, `${r.src}|${r.rid}`, { src: r.src, rid: r.rid }, r.total, r.n);
       if (r.key && (!q || r.name.toUpperCase().includes(q))) { const g = add(orgs, r.key, { key: r.key, name: r.name, own: 0, staff: 0, chosen: choices().has(r.key) }, r.total, r.n); if (r.org) g.own += r.total; else g.staff += r.total; }
     }
-    res.json({ industry: want, total: round(total), orgCount: orgs.size, orgs: top(orgs, 60).map((g) => ({ ...g, own: round(g.own), staff: round(g.staff) })), to: top(to, 30).map((g) => ({ ...g, ...whoOf(ix, g.src, g.rid), share: total ? g.total / total : 0 })) });
+    res.json({ industry: want, total: round(total), place: cut.place, orgCount: orgs.size, orgs: top(orgs, 60).map((g) => ({ ...g, own: round(g.own), staff: round(g.staff) })), to: top(to, 30).map((g) => ({ ...g, ...whoOf(ix, g.src, g.rid), share: total ? g.total / total : 0 })) });
   });
   on("post", "/api/tn/flow/industry", (req, res) => {
     const key = qstr(req.body?.key), name = qstr(req.body?.name).slice(0, 200), industry = qstr(req.body?.industry);
@@ -278,13 +294,14 @@ export function registerFlows(app, { db, names, settingGet }) {
     const k = `${id}|${c}|${path.length}`, hit = !path.length && traceMemo.shares.get(k);
     if (hit) return hit;
     let rows = [];
-    for (const back of [c, String(Number(c) - 2), String(Number(c) - 4), null]) { rows = back ? ix.prepare("SELECT * FROM pin WHERE pac = ? AND cyc = ? AND total > 0").all(id, back) : ix.prepare("SELECT dk, name, key, org, ind, via, SUM(total) total FROM pin WHERE pac = ? AND total > 0 GROUP BY CASE WHEN org THEN key ELSE dk END").all(id); if (rows.length) break; }
+    for (const back of [c, String(Number(c) - 2), String(Number(c) - 4), null]) { rows = back ? ix.prepare("SELECT * FROM pin WHERE pac = ? AND cyc = ? AND total > 0").all(id, back) : ix.prepare("SELECT dk, name, key, org, ind, via, co, SUM(total) total FROM pin WHERE pac = ? AND total > 0 GROUP BY CASE WHEN org THEN key ELSE dk END, co").all(id); if (rows.length) break; }
     const sum = rows.reduce((a, r) => a + r.total, 0), out = new Map();
-    const put = (key, x, share, via) => { const g = out.get(key) || out.set(key, { ...x, share: 0, via: new Set() }).get(key); g.share += share; for (const v of via) g.via.add(v); };
+    // by: the share again, split by the county it was given from, so a page narrowed to counties keeps that part alone
+    const put = (key, x, share, via, by) => { const g = out.get(key) || out.set(key, { ...x, share: 0, via: new Set(), by: new Map() }).get(key); g.share += share; for (const v of via) g.via.add(v); for (const [co, v] of by) g.by.set(co, (g.by.get(co) || 0) + v); };
     for (const r of rows) {
       const s = r.total / sum, next = r.via && pacs(ix).get(r.via);
-      if (next && VIA.has(next.kind) && path.length < 2 && !path.includes(r.via) && r.via !== id) { const deeper = shares(ix, r.via, c, [...path, id]); if (deeper.size) { for (const [key, x] of deeper) put(key, { name: x.name, ind: x.ind, org: x.org, dk: x.dk, key: x.key }, s * x.share, [next.name, ...x.via]); continue; } }
-      put(r.org ? `O|${r.key || r.dk}` : `P|${r.dk}`, { name: r.name, ind: indOf(r), org: r.org, dk: r.dk, key: r.key }, s, []);
+      if (next && VIA.has(next.kind) && path.length < 2 && !path.includes(r.via) && r.via !== id) { const deeper = shares(ix, r.via, c, [...path, id]); if (deeper.size) { for (const [key, x] of deeper) put(key, { name: x.name, ind: x.ind, org: x.org, dk: x.dk, key: x.key }, s * x.share, [next.name, ...x.via], [...x.by].map(([co, v]) => [co, s * v])); continue; } }
+      put(r.org ? `O|${r.key || r.dk}` : `P|${r.dk}`, { name: r.name, ind: indOf(r), org: r.org, dk: r.dk, key: r.key }, s, [], [[r.co ?? "", s]]);
     }
     if (!path.length) traceMemo.shares.set(k, out);
     return out;
@@ -293,16 +310,19 @@ export function registerFlows(app, { db, names, settingGet }) {
   const reach = (ix, list) => { const m = new Map(); for (const g of list) add(m, g.rid, { rid: g.rid }, g.total, g.n); return top(m, 60).map((g) => ({ ...g, ...whoOf(ix, "tn", g.rid), isPac: pacs(ix).has(g.rid) })); };
   on("get", "/api/tn/flow/pacs", (req, res, ix) => {
     const kind = qstr(req.query.kind), q = qstr(req.query.q).toUpperCase(), c = cyc(req), all = [...pacs(ix).values()];
-    const inC = new Map(), outC = new Map();
-    if (c) { for (const r of ix.prepare("SELECT pac, SUM(total) t FROM pin WHERE cyc = ? GROUP BY pac").all(c)) inC.set(r.pac, r.t); for (const r of ix.prepare("SELECT pac, SUM(total) t FROM pout WHERE cyc = ? GROUP BY pac").all(c)) outC.set(r.pac, r.t); }
-    const rows = all.map((p) => ({ ...p, got: c ? inC.get(p.id) || 0 : p.got, gave: c ? outC.get(p.id) || 0 : p.gave })).filter((p) => (p.got || p.gave) && (!kind || p.kind === kind) && (!q || `${p.name} ${p.who || ""}`.toUpperCase().includes(q))).sort((a, b) => b.gave - a.gave || b.got - a.got);
-    const n = {}; for (const p of all) n[p.kind] = (n[p.kind] || 0) + 1;
-    res.json({ cycles: cyclesOf(ix, "pout"), counts: n, total: rows.length, rows: rows.slice(0, 150).map((p) => ({ ...p, got: round(p.got), gave: round(p.gave), read: p.got > 0 || loaded(p.id) })) });
+    const inC = new Map(), outC = new Map(), place = placeOf(req);
+    // money in: for the period, and, with counties picked, from givers whose ZIP code lies in them
+    const cut = c || place ? splitByPlace(ix.prepare(`SELECT pac, co, SUM(total) total, SUM(n) n FROM pin ${c ? "WHERE cyc = ?" : ""} GROUP BY pac, co`).all(...(c ? [c] : [])), place) : { rows: [], place: null };
+    for (const r of cut.rows) inC.set(r.pac, (inC.get(r.pac) || 0) + r.total);
+    if (c) for (const r of ix.prepare("SELECT pac, SUM(total) t FROM pout WHERE cyc = ? GROUP BY pac").all(c)) outC.set(r.pac, r.t);
+    const rows = all.map((p) => ({ ...p, got: c || place ? inC.get(p.id) || 0 : p.got, gave: c ? outC.get(p.id) || 0 : p.gave })).filter((p) => (place ? p.got > 0 : p.got || p.gave) && (!kind || p.kind === kind) && (!q || `${p.name} ${p.who || ""}`.toUpperCase().includes(q))).sort((a, b) => (place ? b.got - a.got : 0) || b.gave - a.gave || b.got - a.got);
+    const n = {}; for (const p of all) if (!place || inC.get(p.id) > 0) n[p.kind] = (n[p.kind] || 0) + 1; // with counties picked: the PACs that givers there gave to
+    res.json({ place: cut.place, cycles: cyclesOf(ix, "pout"), counts: n, total: rows.length, rows: rows.slice(0, 150).map((p) => ({ ...p, got: round(p.got), gave: round(p.gave), read: p.got > 0 || loaded(p.id) })) });
   });
   on("get", "/api/tn/flow/pac", (req, res, ix) => {
     const p = pacs(ix).get(qstr(req.query.id)), c = cyc(req);
     if (!p) return fail(res, 404, "That PAC is not on file.");
-    const inn = ix.prepare(`SELECT * FROM pin WHERE pac = ? ${c ? "AND cyc = ?" : ""}`).all(...(c ? [p.id, c] : [p.id])), m = new Map(), by = new Map();
+    const cut = splitByPlace(ix.prepare(`SELECT * FROM pin WHERE pac = ? ${c ? "AND cyc = ?" : ""}`).all(...(c ? [p.id, c] : [p.id])), placeOf(req)), inn = cut.rows, m = new Map(), by = new Map(); // with counties picked: the givers there only
     for (const r of inn) { add(m, r.org ? r.key || r.dk : r.dk, { name: r.name, ind: indOf(r), org: r.org, dk: r.dk, via: r.via }, r.total, r.n); add(by, indOf(r), { industry: indOf(r) }, r.total, r.n); }
     const out = ix.prepare(`SELECT rid, total, n, last FROM pout WHERE pac = ? ${c ? "AND cyc = ?" : ""}`).all(...(c ? [p.id, c] : [p.id]));
     const paid = new Map(), payees = new Map();
@@ -312,7 +332,7 @@ export function registerFlows(app, { db, names, settingGet }) {
     // tracing follows one cycle at a time: the period asked for, or the PAC's newest cycle when every year is shown (the page says which)
     const tracedFor = c || String(Math.max(0, ...cyclesOf(ix, "pin", `pac = '${p.id.replace(/\D/g, "")}'`).map(Number)) || "") || "2026";
     if (VIA.has(p.kind)) { const s = [...shares(ix, p.id, tracedFor).values()]; if (s.some((x) => x.via.size)) sources = s.sort((a, b) => b.share - a.share).slice(0, 25).map((x) => ({ name: x.name, ind: x.ind, org: x.org, share: x.share, via: [...x.via] })); }
-    return res.json({ pac: { ...p, got: round(total), gave: round(out.reduce((a, r) => a + r.total, 0)) }, loaded: loaded(p.id), cycles: [...new Set([...cyclesOf(ix, "pin", `pac = '${p.id.replace(/\D/g, "")}'`), ...cyclesOf(ix, "pout", `pac = '${p.id.replace(/\D/g, "")}'`)])].sort().reverse(),
+    return res.json({ place: cut.place, pac: { ...p, got: round(total), gave: round(out.reduce((a, r) => a + r.total, 0)) }, loaded: loaded(p.id), cycles: [...new Set([...cyclesOf(ix, "pin", `pac = '${p.id.replace(/\D/g, "")}'`), ...cyclesOf(ix, "pout", `pac = '${p.id.replace(/\D/g, "")}'`)])].sort().reverse(),
       donors: top(m, 60).map((d) => ({ ...d, share: total ? d.total / total : 0 })), donorCount: m.size, industries: top(by, 12), to: reach(ix, out), spent: top(paid, 12), payees: top(payees, 25), sources, tracedFor: sources ? tracedFor : null, cycle: c });
   });
   on("post", "/api/tn/flow/behind", (req, res, ix) => { // one candidate's PAC money, traced
@@ -336,12 +356,15 @@ export function registerFlows(app, { db, names, settingGet }) {
   let passMemo = { ix: null };
   const passes = (ix) => { if (passMemo.ix !== ix) passMemo = { ix, hits: new Map(), rows: ix.prepare("SELECT o.pac, o.rid, o.cyc, o.total, w.name \"to\", w.office FROM pout o JOIN who w ON w.src = 'tn' AND w.id = o.rid AND w.camp = 1 WHERE o.total > 0").all().filter((g) => pacs(ix).has(g.pac)).map((g) => { const p = pacs(ix).get(g.pac); return { ...g, name: p.name, kind: p.kind, own: !VIA.has(p.kind) }; }) }; return passMemo; };
   on("get", "/api/tn/flow/through", (req, res, ix) => {
-    const c = cyc(req), kind = qstr(req.query.kind), pac = qstr(req.query.pac), src = qstr(req.query.src), q = qstr(req.query.q).toUpperCase().slice(0, 60), rids = qstr(req.query.rid).split(",").filter((x) => /^\d+$/.test(x)).slice(0, 12), memo = passes(ix), key = JSON.stringify([c, kind, pac, src, q, rids]);
+    const c = cyc(req), kind = qstr(req.query.kind), pac = qstr(req.query.pac), src = qstr(req.query.src), q = qstr(req.query.q).toUpperCase().slice(0, 60), rids = qstr(req.query.rid).split(",").filter((x) => /^\d+$/.test(x)).slice(0, 12), memo = passes(ix), place = placeOf(req), key = JSON.stringify([c, kind, pac, src, q, rids, place?.key || ""]);
     if (!memo.hits.has(key)) {
       const gifts = memo.rows.filter((g) => (!c || g.cyc === c) && (!pac || g.pac === pac) && (!rids.length || rids.includes(g.rid)) && (!kind || g.kind === kind));
-      const t = tiers(gifts, (id, cy) => shares(ix, id, cy), { src: src ? (k) => k === src : q ? (_k, x) => String(x.name || "").toUpperCase().includes(q) : null });
+      const keep = src ? (k) => k === src : q ? (_k, x) => String(x.name || "").toUpperCase().includes(q) : null, sharesOf = (id, cy) => shares(ix, id, cy);
+      // with counties picked: each donor's share is cut down to the part given from a ZIP code there
+      const here = place ? (_k, x) => { let v = 0; for (const [co, part] of x.by || []) if (place.set.has(co)) v += part; return x.share > 0 ? v / x.share : 0; } : null;
+      const t = tiers(gifts, sharesOf, { src: keep, scale: here });
       if (memo.hits.size > 40) memo.hits.clear();
-      memo.hits.set(key, { ...t, focus: { src: src ? t.sources.find((s) => s.id === src)?.name || "" : "", pac: pac ? pacs(ix).get(pac)?.name || pac : "", to: rids.map((id) => whoOf(ix, "tn", id).name) } });
+      memo.hits.set(key, { ...t, place: place ? { counties: place.names, total: t.total, whole: tiers(gifts, sharesOf, { src: keep, scale: () => 1 }).total } : null, focus: { src: src ? t.sources.find((s) => s.id === src)?.name || "" : "", pac: pac ? pacs(ix).get(pac)?.name || pac : "", to: rids.map((id) => whoOf(ix, "tn", id).name) } });
     }
     res.json({ cycles: cyclesOf(ix, "pout"), cycle: c, ...memo.hits.get(key) });
   });
@@ -418,11 +441,14 @@ export function registerFlows(app, { db, names, settingGet }) {
   on("get", "/api/tn/flow/platforms", (req, res) => {
     if (!has("fec_earmark")) return fail(res, 409, "The FEC’s ActBlue and WinRed records have not been loaded yet (Admin, Load bulk data now with Tennessee individual donors ticked).");
     const cycles = db.prepare("SELECT DISTINCT cycle FROM fec_earmark ORDER BY cycle DESC").all().map((r) => r.cycle), c = cycles.includes(cyc(req)) ? cyc(req) : cycles[0] || "", p = ["ActBlue", "WinRed"].includes(qstr(req.query.platform)) ? qstr(req.query.platform) : "", q = qstr(req.query.q).toUpperCase(), mine = qstr(req.query.to) === "tn";
-    const sums = db.prepare("SELECT platform, COUNT(*) n, SUM(amount) total, COUNT(DISTINCT donor_key) donors, COUNT(DISTINCT cmte_id) campaigns FROM fec_earmark WHERE cycle = ? GROUP BY platform").all(c).map((r) => ({ ...r, total: round(r.total) }));
-    const rows = db.prepare(`SELECT cmte_id id, platform, COUNT(*) n, SUM(amount) total, COUNT(DISTINCT donor_key) donors FROM fec_earmark WHERE cycle = ? ${p ? "AND platform = ?" : ""} GROUP BY cmte_id, platform ORDER BY total DESC`).all(...(p ? [c, p] : [c])).map((r) => ({ ...r, total: round(r.total), ...nameOf(r.id) }));
+    // with counties picked: the gifts whose giver's ZIP code lies in them
+    const place = placeOf(req), here = place ? "AND substr(zip, 1, 5) IN (SELECT value FROM json_each(?))" : "", hereArgs = place ? [JSON.stringify(zipsOf(zc(), place))] : [];
+    const cut = place ? splitByPlace(db.prepare("SELECT substr(zip, 1, 5) z, COUNT(*) n, SUM(amount) total FROM fec_earmark WHERE cycle = ? GROUP BY z").all(c).map((r) => ({ co: countyOfZip(zc(), r.z), total: r.total, n: r.n })), place) : { place: null };
+    const sums = db.prepare(`SELECT platform, COUNT(*) n, SUM(amount) total, COUNT(DISTINCT donor_key) donors, COUNT(DISTINCT cmte_id) campaigns FROM fec_earmark WHERE cycle = ? ${here} GROUP BY platform`).all(c, ...hereArgs).map((r) => ({ ...r, total: round(r.total) }));
+    const rows = db.prepare(`SELECT cmte_id id, platform, COUNT(*) n, SUM(amount) total, COUNT(DISTINCT donor_key) donors FROM fec_earmark WHERE cycle = ? ${p ? "AND platform = ?" : ""} ${here} GROUP BY cmte_id, platform ORDER BY total DESC`).all(...(p ? [c, p] : [c]), ...hereArgs).map((r) => ({ ...r, total: round(r.total), ...nameOf(r.id) }));
     const list = rows.filter((r) => (!mine || r.state === "TN" || inState().has(r.id)) && (!q || r.name.toUpperCase().includes(q)));
-    const people = q.length > 2 ? db.prepare("SELECT donor_key dk, MAX(donor_name) name, MAX(city) city, COUNT(*) n, SUM(amount) total FROM fec_earmark WHERE cycle = ? AND donor_name LIKE ? GROUP BY donor_key ORDER BY total DESC LIMIT 25").all(c, `%${q.replace(/[%_]/g, "")}%`).map((r) => ({ ...r, total: round(r.total) })) : [];
-    return res.json({ cycle: c, cycles, sums, total: list.length, rows: list.slice(0, 120), people, at: (() => { try { return JSON.parse(settingGet(`bulkEarmark:${c}`) || "null")?.at || null; } catch { return null; } })() });
+    const people = q.length > 2 ? db.prepare(`SELECT donor_key dk, MAX(donor_name) name, MAX(city) city, COUNT(*) n, SUM(amount) total FROM fec_earmark WHERE cycle = ? AND donor_name LIKE ? ${here} GROUP BY donor_key ORDER BY total DESC LIMIT 25`).all(c, `%${q.replace(/[%_]/g, "")}%`, ...hereArgs).map((r) => ({ ...r, total: round(r.total) })) : [];
+    return res.json({ place: cut.place, cycle: c, cycles, sums, total: list.length, rows: list.slice(0, 120), people, at: (() => { try { return JSON.parse(settingGet(`bulkEarmark:${c}`) || "null")?.at || null; } catch { return null; } })() });
   });
   let inStateMemo = null;
   const inState = () => (inStateMemo ||= new Set(db.prepare("SELECT DISTINCT cmte_id id FROM fec_earmark_state").all().map((r) => r.id)));

@@ -5,6 +5,7 @@
 // judge and never proof. Only names that are plainly organizations are grouped: households are left out.
 // buildAddresses() runs in the name index's own process (server/names-build.js) and writes tables there.
 import { tidy, orgKey, orgWords, isOrgName, pacBases, ORG_WORD } from "./paid.js";
+import { countyOfZip, placeAsked, splitByPlace } from "./zipplace.js";
 
 const cycleOf = (date) => { const y = Number(String(date || "").slice(0, 4)); return y >= 1990 && y < 2100 ? String(y + (y % 2)) : ""; };
 const ABBR = { STREET: "ST", AVENUE: "AVE", AV: "AVE", ROAD: "RD", DRIVE: "DR", BOULEVARD: "BLVD", LANE: "LN", COURT: "CT", PLACE: "PL", HIGHWAY: "HWY", PARKWAY: "PKWY", CIRCLE: "CIR", TRAIL: "TRL", TERRACE: "TER", SQUARE: "SQ",
@@ -102,7 +103,10 @@ export function buildAddresses(src, out, has) {
   return { groups: n, gifts };
 }
 
-export function registerAddresses(app, { names }) {
+export function registerAddresses(app, { names, settingGet = null }) {
+  // the county of an address, by its ZIP code, for the counties picked on the Tennessee map (server/zipplace.js)
+  let zcMemo = { raw: null, map: {} };
+  const zc = () => { const raw = settingGet?.("tnZipCounty") || ""; if (raw !== zcMemo.raw) { let map = {}; try { map = JSON.parse(raw || "{}") || {}; } catch { map = {}; } zcMemo = { raw, map }; } return zcMemo.map; };
   const qstr = (v) => (typeof v === "string" ? v.trim() : ""), round = (v) => Math.round((v || 0) * 100) / 100;
   const fail = (res, code, message) => res.status(code).json({ error: { message } });
   const on = (path, fn) => app.get(path, (req, res) => {
@@ -136,9 +140,11 @@ export function registerAddresses(app, { names }) {
   }
   on("/api/tn/flow/addresses", (req, res, ix) => {
     const c = cyc(req), pacs = req.query.pacs === "1", q = qstr(req.query.q).toUpperCase(), at = Math.max(0, Number(req.query.offset) || 0);
-    const all = groups(ix, c, pacs, req.query.topacs === "1").filter((g) => (req.query.together !== "1" || g.together >= 2) && (!q || g.find.includes(q)));
-    res.json({ cycles: ix.prepare("SELECT DISTINCT cyc FROM agift WHERE cyc != '' ORDER BY cyc DESC").all().map((r) => r.cyc).filter((y) => Number(y) <= new Date().getFullYear() + 2), total: all.length, amount: round(all.reduce((a, g) => a + g.total, 0)),
-      rows: all.slice(at, at + 100).map(({ find: _f, ...g }) => g), offset: at });
+    const found = groups(ix, c, pacs, req.query.topacs === "1").filter((g) => (req.query.together !== "1" || g.together >= 2) && (!q || g.find.includes(q)));
+    // with counties picked: the addresses whose ZIP code lies in them
+    const cut = splitByPlace(found.map((g) => ({ ...g, co: countyOfZip(zc(), g.zip) })), placeAsked(req.query.counties), (g) => g.total, (g) => g.gifts), all = cut.rows;
+    res.json({ place: cut.place, cycles: ix.prepare("SELECT DISTINCT cyc FROM agift WHERE cyc != '' ORDER BY cyc DESC").all().map((r) => r.cyc).filter((y) => Number(y) <= new Date().getFullYear() + 2), total: all.length, amount: round(all.reduce((a, g) => a + g.total, 0)),
+      rows: all.slice(at, at + 100).map(({ find: _f, co: _c, ...g }) => g), offset: at });
   });
   on("/api/tn/flow/address", (req, res, ix) => {
     const key = qstr(req.query.key), c = cyc(req), pacs = req.query.pacs === "1", a = ix.prepare("SELECT * FROM addr WHERE akey = ?").get(key);

@@ -9,6 +9,7 @@
 // between requests and a small allowance per run. Lists are checked again each week. A filer's home address
 // is on the statement; it is not kept here.
 import { orgKey, tidy } from "./paid.js";
+import { countiesOf, IN_COUNTIES } from "./place.js";
 
 export const CONFLICT = "https://conflict.app.tn.gov/conflict";
 const UA = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15";
@@ -162,7 +163,9 @@ export function registerInterests(app, { db, settingGet, settingSet, counties = 
     const county = qstr(req.query.county), year = /^\d{4}$/.test(qstr(req.query.year)) ? qstr(req.query.year) : "", position = qstr(req.query.position), names = qstr(req.query.q).toUpperCase().split(/\s+/).filter(Boolean).slice(0, 4), lists = qstr(req.query.names).toUpperCase().replace(/['’.]/g, "").split(/\s+/).filter((w) => w.length > 1).slice(0, 4);
     const PLAIN = "REPLACE(REPLACE(REPLACE(UPPER(name), '''', ''), '’', ''), '.', '')"; // "PEOPLE'S BANK" is found by "peoples bank"
     const where = ["1 = 1"], args = [];
+    const several = county ? [] : countiesOf(req.query.counties); // the counties picked on the map, when it is more than one
     if (county) { where.push("t.county = ?"); args.push(county); }
+    else if (several.length) { where.push(IN_COUNTIES("t.county")); args.push(JSON.stringify(several)); }
     if (year) { where.push("t.year = ?"); args.push(year); }
     // the app's period: the two report years of the cycle
     const cycle = /^(19|20)\d\d$/.test(qstr(req.query.cycle)) && Number(req.query.cycle) % 2 === 0 ? qstr(req.query.cycle) : "";
@@ -176,7 +179,7 @@ export function registerInterests(app, { db, settingGet, settingSet, counties = 
     const hit = lists.length && rows.length ? new Map(db.prepare(`SELECT fid, GROUP_CONCAT(section || ': ' || name, ' · ') what FROM tn_interest_item WHERE fid IN (SELECT value FROM json_each(?)) AND ${lists.map(() => `${PLAIN} LIKE ?`).join(" AND ")} GROUP BY fid`).all(JSON.stringify(rows.map((r) => r.fid)), ...lists.map((x) => `%${x}%`)).map((r) => [r.fid, r.what])) : null;
     res.json({ cycle, rows: rows.map((r) => ({ ...r, named: hit?.get(r.fid) || null })), total: db.prepare(`SELECT COUNT(*) n FROM tn_interest t WHERE ${w}`).get(...args).n, offset: at,
       counties: db.prepare("SELECT county, COUNT(*) n, SUM(read_at IS NOT NULL) read FROM tn_interest GROUP BY county ORDER BY county").all(), allCounties: COUNTIES,
-      years: db.prepare("SELECT year, COUNT(*) n FROM tn_interest GROUP BY year ORDER BY year DESC").all(), positions: db.prepare(`SELECT position, COUNT(*) n FROM tn_interest ${county ? "WHERE county = ?" : ""} GROUP BY position ORDER BY n DESC LIMIT 60`).all(...(county ? [county] : [])), status: status() });
+      years: db.prepare("SELECT year, COUNT(*) n FROM tn_interest GROUP BY year ORDER BY year DESC").all(), positions: db.prepare(`SELECT position, COUNT(*) n FROM tn_interest ${county ? "WHERE county = ?" : several.length ? `WHERE ${IN_COUNTIES("county")}` : ""} GROUP BY position ORDER BY n DESC LIMIT 60`).all(...(county ? [county] : several.length ? [JSON.stringify(several)] : [])), status: status() });
   });
   // one statement, read now if it has not been yet
   app.get("/api/tn/interests/local/statement", async (req, res) => {

@@ -67,6 +67,11 @@ test("a county's list is asked for a page at a time with one session, then each 
   // the app's period: report years 2025 and 2026 fit the 2026 cycle, 2023 and 2024 do not
   assert.equal((await call("get /api/tn/interests/local", { query: { cycle: "2026" } })).total, 3);
   assert.equal((await call("get /api/tn/interests/local", { query: { cycle: "2024" } })).total, 0);
+  // several counties picked on the map are asked for together; one county named by itself still wins
+  const two = await call("get /api/tn/interests/local", { query: { counties: "Pickett|Anderson" } });
+  assert.deepEqual([two.total, two.positions.length], [3, 3]);
+  assert.equal((await call("get /api/tn/interests/local", { query: { counties: "Anderson" } })).total, 0);
+  assert.equal((await call("get /api/tn/interests/local", { query: { county: "Pickett", counties: "Anderson" } })).total, 3);
 });
 
 test("a list is asked for again after a week, an older year once, and a site that is down ends the run", async () => {

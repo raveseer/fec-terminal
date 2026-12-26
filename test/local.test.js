@@ -189,6 +189,9 @@ test("following a candidate or a race changes the reading order and the filer li
   p = await order();
   assert.equal(p.followedWaiting, 2);
   assert.equal((await call("get /api/tn/local/filers", { query: { followed: "1" } })).filers.length, 2);
+  // the counties picked on the map narrow the list of every county (this stand-in names a county by its source)
+  assert.deepEqual((await call("get /api/tn/local/filers", { query: { counties: "knoxcountytn|shelbycountytn" } })).filers.map((f) => f.id).sort(), ["F1", "F2", "F3"]);
+  assert.deepEqual([(await call("get /api/tn/local/filers", { query: { counties: "washingtoncountytn" } })).total, (await call("get /api/tn/local/filers", { query: { counties: "nowhere" } })).total, (await call("get /api/tn/local/filers", { query: { sub: "shelbycountytn", counties: "knoxcountytn" } })).total], [1, 0, 1]);
 
   // a date limit on the background reader does not cut off someone who is followed
   settingSet("localReaderAuto", JSON.stringify({ enabled: false, since: "2026-01-01" }));

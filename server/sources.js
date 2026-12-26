@@ -93,7 +93,7 @@ export function listSources(c) {
     keeps: s.paused ? "paused (resume it on its page)" : "a few pages every twenty minutes; each list again weekly", lastAt: last || null, error: bad.length ? `${bad.map((x) => x.county).join(", ")}: ${bad[0].error}` : null, running: s.running, doing: s.current ? `reading ${s.current}` : "reading",
     run: post("/api/tn/local/sites/sync", {}, "Look now"), page: { hash: "#/tennessee/local", label: "County and city campaigns" } }; });
   add(() => { const r = json(set("localReaderAuto"), {}); return { id: "local-reader", group: CO, name: "Reading of the county reports", from: "the local model, on this machine", what: "turns the stored report files into gifts and payments", ...sched(r.enabled),
-    keeps: r.enabled ? "reads what is waiting during its set hours" : "automatic reading is switched off; a report you ask for is still read", lastText: "see its page", run: null, page: { hash: "#/tennessee/local", label: "County and city campaigns" } }; });
+    keeps: r.enabled ? "reads what is waiting during its set hours" : "automatic reading is switched off; a report you ask for is still read", lastText: "see PDF reading, at the top of Admin", run: null, page: { hash: "#/tennessee/local", label: "County and city campaigns" } }; });
   add(() => { const s = c.interests.status(); return { id: "interests", group: CO, name: "Local officials’ statements of interests", from: "conflict.app.tn.gov", what: "the statements local officials file with the Ethics Commission, for all 95 counties", ...sched(s.on),
     keeps: s.on ? "a few counties every twenty minutes; each county’s list weekly while its year is open" : "its schedule is paused (resume it on its page)", lastAt: s.lastRunAt, error: first(s.errors), running: s.running, doing: s.what,
     run: post("/api/tn/interests/local/sync", {}, "Check now"), page: { hash: "#/tennessee/interests", label: "Officials’ interests" } }; });
@@ -115,7 +115,47 @@ export function listSources(c) {
   return rows;
 }
 
+// How the reading of PDFs stands, every queue in one answer: what is read, waiting and failed, when the last
+// one finished, how many finished in the last day, and whether the reader is moving. It only counts what is
+// stored and asks the reader how it stands: it changes no queue, order or setting.
+export function readingStatus(ctx, now = Date.now()) {
+  const { db, STATE_LATE = "statelate" } = ctx, day = now - DAY;
+  const has = (t) => !!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(t);
+  const one = (sql, ...a) => db.prepare(sql).get(...a) || {}, n = (v) => Number(v) || 0;
+  const queues = [];
+  let reader = null, campaigns = null;
+  if (has("local_doc")) {
+    // county and city campaign reports that came as paper (a report filed online needs no reading)
+    const c = one(`SELECT SUM(extract_status = 'done') read, SUM(extract_status IN ('none','reading')) waiting, SUM(extract_status = 'failed') failed,
+        MAX(CASE WHEN extract_status = 'done' THEN extracted_at END) lastAt, SUM(extract_status = 'done' AND extracted_at > ?) day, SUM(extract_status = 'done' AND extracted_at > ?) hour, SUM(first_seen > ?) arrived
+      FROM local_doc WHERE kind IN ('cfd','interim') AND efiled = 0 AND sub != ?`, day, now - 3_600_000, day, STATE_LATE);
+    let r = null;
+    try { r = ctx.local?.reading?.() || null; } catch { r = null; }
+    const p = r?.progress || null, waiting = n(c.waiting);
+    // moving: a report is open now, or one finished in the last half hour
+    const moving = !!(r?.running && r.current) || (n(c.lastAt) > now - 30 * 60_000 && !!r?.running);
+    const why = !waiting ? "" : moving ? "" : r?.modelDown ? `the model is not answering: ${r.modelDown}` : r?.waitingFor ? `it is waiting for ${r.waitingFor}` : r && !r.autoCfg?.enabled ? "reading in the background is switched off" : r && !r.inHours ? "it is outside the hours set for reading" : r?.running ? "it is between reports" : "the reader is not running; it starts by itself a few minutes after a restart";
+    reader = r ? { running: !!r.running, current: r.current?.name || "", auto: !!r.autoCfg?.enabled, inHours: !!r.inHours, modelDown: r.modelDown || null, note: r.note || null } : null;
+    campaigns = { id: "campaigns", name: "County and city campaign reports on paper", read: n(c.read), waiting, failed: n(c.failed), lastAt: c.lastAt || null, day: n(c.day), hour: n(c.hour), arrived: n(c.arrived),
+      moving, why, perDay: p?.perDay ?? null, doneAt: waiting && p?.doneAt ? p.doneAt : null, page: { hash: "#/tennessee/local", label: "County and city campaigns › Counties and reader" } };
+    queues.push(campaigns);
+    const s = one("SELECT COUNT(*) total, SUM(extract_status = 'done') read, SUM(extract_status IN ('none','reading')) waiting, SUM(extract_status = 'failed') failed, MAX(extracted_at) lastAt, SUM(extract_status = 'done' AND extracted_at > ?) day FROM local_doc WHERE sub = ?", day, STATE_LATE);
+    if (n(s.total)) queues.push({ id: "state-late", name: "State late reports", read: n(s.read), waiting: n(s.waiting), failed: n(s.failed), lastAt: s.lastAt || null, day: n(s.day), page: { hash: "#/tennessee/late", label: "Late money" } });
+  }
+  if (has("tn_investigation")) { const s = one("SELECT SUM(read_at IS NOT NULL AND error IS NULL) read, SUM(read_at IS NULL AND error IS NULL) waiting, SUM(error IS NOT NULL) failed, MAX(read_at) lastAt, SUM(read_at > ? AND error IS NULL) day FROM tn_investigation", day);
+    queues.push({ id: "investigations", name: "Comptroller investigation reports", read: n(s.read), waiting: n(s.waiting), failed: n(s.failed), lastAt: s.lastAt || null, day: n(s.day), page: { hash: "#/tennessee/watchdog", label: "Audits and investigations" } }); }
+  if (has("tn_audit")) { const s = one("SELECT SUM(error IS NULL) read, SUM(error IS NOT NULL) failed, MAX(checked_at) lastAt FROM tn_audit");
+    queues.push({ id: "audits", name: "County audit summaries", read: n(s.read), waiting: 0, failed: n(s.failed), failedWord: "not posted by the Comptroller", lastAt: s.lastAt || null, day: null, page: { hash: "#/tennessee/watchdog", label: "Audits and investigations" } }); }
+  if (has("tn_interest")) { const s = one("SELECT SUM(read_at IS NOT NULL) read, SUM(read_at IS NULL AND error IS NULL) waiting, SUM(read_at IS NULL AND error IS NOT NULL) failed, MAX(read_at) lastAt, SUM(read_at > ?) day FROM tn_interest", day);
+    queues.push({ id: "interests", name: "Officials’ statements of interests", read: n(s.read), waiting: n(s.waiting), failed: n(s.failed), lastAt: s.lastAt || null, day: n(s.day), page: { hash: "#/tennessee/interests", label: "Officials’ interests" } }); }
+  if (has("el_county_doc")) { const s = one("SELECT SUM(error IS NULL AND read_at IS NOT NULL) read, SUM(read_at IS NULL AND error IS NULL) waiting, SUM(error IS NOT NULL) failed, MAX(read_at) lastAt FROM el_county_doc");
+    queues.push({ id: "results", name: "County election results reports", read: n(s.read), waiting: n(s.waiting), failed: n(s.failed), lastAt: s.lastAt || null, day: null, page: null }); }
+  const held = has("local_item") ? { entries: n(one("SELECT COUNT(*) n FROM local_item WHERE review = 'pending'").n), reports: has("local_doc") ? n(one("SELECT COUNT(*) n FROM local_doc WHERE needs_review = 1").n) : 0 } : null;
+  return { checkedAt: now, reader, queues, held };
+}
+
 export function registerSources(app, ctx) {
   app.get("/api/admin/data-sources", (_req, res) => res.json({ checkedAt: Date.now(), sources: listSources(ctx) }));
+  app.get("/api/admin/reading", (_req, res) => res.json(readingStatus(ctx)));
 }
 export { DAY };

@@ -1,4 +1,6 @@
-// Two parts of the Admin panel:
+// Three parts of the Admin panel:
+//   ReadingStatus  how the reading of PDFs stands: every queue's read, waiting and failed, the last one
+//                  finished, the last day's count, and whether the reader is moving (server/sources.js)
 //   DataSources    every outside source the app reads, with how it is kept current, when it was last read,
 //                  what went wrong last time, and a button to read it now (server/sources.js)
 //   ResultsAdmin   the election results: read them now, see which elections and county reports are on
@@ -12,6 +14,61 @@ const whenText = (t) => (t ? new Date(t).toLocaleString([], { weekday: "short", 
 const head = { fontSize: 10, color: "var(--muted)", letterSpacing: ".1em", textTransform: "uppercase" };
 const small = { fontSize: 11, padding: "2px 10px" };
 const field = { background: "var(--ink)", color: "var(--bone)", border: "1px solid var(--line)", font: "inherit", fontSize: 12, padding: "4px 7px", borderRadius: "var(--radius-sm)" };
+
+// =============================================================================================
+//  The reading of PDFs
+// =============================================================================================
+// It only looks. Nothing here starts, stops or reorders a queue: that stays on each queue's own page.
+export function ReadingStatus({ onLeave }) {
+  const [d, setD] = useState(null); const [err, setErr] = useState(null);
+  const load = () => getJSON("/api/admin/reading").then((x) => { setD(x); setErr(null); }).catch((e) => setErr(e.message));
+  useEffect(() => { load(); const t = setInterval(load, 30_000); return () => clearInterval(t); }, []); // looked at again every half minute while Admin is open
+  const openPage = (hash) => (e) => { e.preventDefault(); history.pushState(null, "", hash); window.dispatchEvent(new PopStateEvent("popstate")); onLeave?.(); window.scrollTo({ top: 0 }); };
+  const c = d?.queues.find((q) => q.id === "campaigns"), num = { textAlign: "right", fontFamily: "var(--font-num)", whiteSpace: "nowrap" };
+  const by = (t) => { const days = (t - Date.now()) / 86_400_000; return days < 1.5 ? "within about a day" : `around ${new Date(t).toLocaleDateString([], { month: "long", day: "numeric" })}`; };
+  return (
+    <div style={{ borderTop: "1px dashed var(--line)", marginTop: 14, paddingTop: 12 }}>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 6, flexWrap: "wrap" }}>
+        <span style={head}>PDF reading: where it stands</span>
+        <button className="fec-btn ghost sm" onClick={load} title="Count again. It changes nothing about the reading.">Look again</button>
+        {d && <span className="sub" style={{ fontSize: 10.5 }}>counted {timeAgo(d.checkedAt) || "just now"} · counted again every half minute while this is open</span>}
+      </div>
+      {err && <div className="fec-error" role="alert">{err}</div>}
+      {!d && !err && <span className="fec-spin" style={{ fontSize: 11 }}>Counting</span>}
+      {c && (
+        <div style={{ fontSize: 13, marginBottom: 8 }}>
+          {c.waiting === 0 ? <b>Every paper campaign report on file has been read.</b>
+            : c.moving ? <><b style={{ color: "var(--olive)" }}>Reading now</b>{d.reader?.current ? <>: {d.reader.current}</> : null}. </>
+              : <><b style={{ color: "var(--warn)" }}>Not reading right now</b>: {c.why}. </>}
+          {c.waiting > 0 && <>{fmtNum(c.waiting)} paper campaign reports are waiting; {fmtNum(c.day)} finished in the last 24 hours ({fmtNum(c.hour)} in the last hour){c.arrived ? `, and ${fmtNum(c.arrived)} new ones arrived` : ""}.
+            {c.perDay && c.doneAt ? <> At about {fmtNum(c.perDay)} a day the queue is empty <b>{by(c.doneAt)}</b>. That is an estimate from the last three days’ pace.</> : c.perDay ? <> The pace is about {fmtNum(c.perDay)} a day.</> : null}</>}
+        </div>
+      )}
+      {d && (
+        <div className="fec-table-wrap">
+          <table className="fec-table" style={{ fontSize: 12 }}>
+            <thead><tr><th>What is read</th><th style={num}>Read</th><th style={num}>Waiting</th><th style={num}>Failed</th><th style={num}>Last 24 hours</th><th>Last one finished</th><th aria-label="Its page" /></tr></thead>
+            <tbody>
+              {d.queues.map((q) => (
+                <tr key={q.id}>
+                  <td>{q.name}</td>
+                  <td style={num}>{fmtNum(q.read)}</td>
+                  <td style={{ ...num, color: q.waiting ? "var(--bone)" : "var(--muted)" }}>{fmtNum(q.waiting)}</td>
+                  <td style={{ ...num, color: q.failed ? "var(--warn)" : "var(--muted)" }} title={q.failedWord || (q.failed ? "could not be read; each is listed on its page" : "")}>{fmtNum(q.failed)}{q.failed && q.failedWord ? <div className="sub" style={{ fontSize: 10.5 }}>{q.failedWord}</div> : null}</td>
+                  <td style={num}>{q.day == null ? "—" : fmtNum(q.day)}</td>
+                  <td className="sub" title={whenText(q.lastAt)}>{q.lastAt ? `${timeAgo(q.lastAt)} · ${whenText(q.lastAt)}` : "never"}</td>
+                  <td style={{ whiteSpace: "nowrap" }}>{q.page ? <a className="fec-extlink" href={q.page.hash} onClick={openPage(q.page.hash)} title={q.page.label}>its page ▸</a> : null}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      {d?.held && (d.held.entries > 0 || d.held.reports > 0) && <div className="sub" style={{ marginTop: 6 }}>Read but held for you: {fmtNum(d.held.entries)} entries wait in <a className="fec-extlink" href="#/tennessee/review" onClick={openPage("#/tennessee/review")}>Review held entries</a>, and {fmtNum(d.held.reports)} reports are flagged for a look. They count toward no total until you decide.</div>}
+      <div className="sub" style={{ marginTop: 4, fontSize: 10.5 }}>A report filed online needs no reading, so it is not counted here. This block only counts: the reader’s hours and order are set under Tennessee › Counties › County and city campaigns › Counties and reader.</div>
+    </div>
+  );
+}
 
 // =============================================================================================
 //  Every source, in one list

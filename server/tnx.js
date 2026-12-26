@@ -337,13 +337,15 @@ export function registerTnExplorer(app, { fecFetch, moneySearchAll, wantsRefresh
     const q = qstr(req.query.q).trim().slice(0, 100);
     const loc = { country: "USA", state: "TN" };
     if (county) loc.county = county; else if (district) loc.district_current = district;
-    const filters = { time_period: [{ start_date: `${fy - 1}-10-01`, end_date: `${fy}-09-30` }], place_of_performance_locations: [loc] };
+    // several counties picked on the map (their codes, with commas): work performed in any of them
+    const several = county ? [] : [...new Set(qstr(req.query.counties).split(",").map((c) => c.trim()).filter((c) => /^\d{3}$/.test(c) && TN_COUNTIES[c]))].sort();
+    const filters = { time_period: [{ start_date: `${fy - 1}-10-01`, end_date: `${fy}-09-30` }], place_of_performance_locations: several.length ? several.map((c) => ({ country: "USA", state: "TN", county: c })) : [loc] };
     if (group) filters.award_type_codes = AWARD_GROUPS[group];
     if (q.length >= 3) filters.recipient_search_text = [q];
     const kw = qstr(req.query.keyword).trim().slice(0, 100);
     if (kw.length >= 3) filters.keywords = [kw];
     const ttl = fy < currentFY() - 1 ? 30 * DAY : DAY;
-    const sig = JSON.stringify({ fy, county, district, group, q, kw });
+    const sig = JSON.stringify({ fy, county, district, group, q, kw, ...(several.length ? { several } : {}) });
     return { fy, county, district, group, filters, ttl, sig };
   }
 

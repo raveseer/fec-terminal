@@ -6,6 +6,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { fmtUSD, fmtNum, timeAgo, downloadCSV, getJSON } from "./lib.js";
 import { useGet, qs, plural } from "./parts.jsx";
 import { Period, useCycle } from "./period.jsx";
+import { usePlace } from "./PlaceBar.jsx";
+import { placeText, placeParam } from "./place.js";
 
 const post = (url, body) => getJSON(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body || {}) });
 const inputStyle = { background: "var(--ink)", color: "var(--bone)", border: "1px solid var(--line)", padding: "7px 10px", fontSize: 13, borderRadius: "var(--radius-sm)", minWidth: 0 };
@@ -442,7 +444,7 @@ export default function Local({ seed }) {
   const first = useRef(true);
   useEffect(() => { if (filerId) moved.current = true; if (moved.current) go({ view: "tennessee", sub: "local", filer: filerId }); }, [filerId]);
   const [up, setUp] = useState({ county: "", filer: "", office: "", name: "", filed: "" }); const [upMsg, setUpMsg] = useState(null); const fileRef = useRef(null);
-  useEffect(() => { if (seed?.filerId) { setSub(""); setOffice(""); setQ(""); setDocId(null); setView("filers"); setFilerId(seed.filerId); } else if (seed?.donor) { setSub(""); setDocId(null); setSkind("in"); setSq(seed.donor); setView("search"); first.current = false; } else if (seed?.upload) { setDocId(null); setFilerId(null); setSub(""); setView("sources"); setUp((u) => ({ ...u, county: seed.upload })); setUpMsg(`Reports that came back from ${seed.upload} County go in the form below: one PDF at a time, with the candidate or committee it belongs to.`); } else if (seed?.plain) { setDocId(null); setFilerId(null); } }, [seed?.filerId, seed?.donor, seed?.upload, seed?.t]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (seed?.filerId) { setSub(""); setOffice(""); setQ(""); setDocId(null); setView("filers"); setFilerId(seed.filerId); } else if (seed?.donor) { setSub(""); setDocId(null); setSkind("in"); setSq(seed.donor); setView("search"); first.current = false; } else if (seed?.upload) { setDocId(null); setFilerId(null); setSub(""); setView("sources"); setUp((u) => ({ ...u, county: seed.upload })); setUpMsg(`Reports that came back from ${seed.upload} County go in the form below: one PDF at a time, with the candidate or committee it belongs to.`); } else if (seed?.plain) { setDocId(null); setFilerId(null); setView("filers"); } }, [seed?.filerId, seed?.donor, seed?.upload, seed?.t]); // eslint-disable-line react-hooks/exhaustive-deps
   const upload = async (e) => {
     e.preventDefault();
     const file = fileRef.current?.files?.[0];
@@ -460,10 +462,18 @@ export default function Local({ seed }) {
   useEffect(() => {
     loadSrc().then((x) => {
       if (!x || !first.current) return; first.current = false;
-      if (x.home?.[0]) setSub(x.home[0]);
       if (!x.sync.at && !x.sync.running) post("/api/tn/local/sync").then(loadSrc).catch(() => {}); // first visit: fetch every county once
     });
   }, [loadSrc]);
+  // The counties picked on the Tennessee map. One county whose reports are on file opens its own list (with
+  // its offices and races to follow); several, or a county with nothing on file, narrow the list of every county.
+  const [place, setPlace] = usePlace(), placeKey = place.join("|");
+  useEffect(() => {
+    if (!src) return;
+    const one = place.length === 1 ? src.sources.find((s) => s.county === place[0] && !s.uploads)?.sub || "" : "";
+    setSub((cur) => (cur === "uploads" && !place.length ? cur : one)); setOffice("");
+  }, [placeKey, src?.sources.length]); // eslint-disable-line react-hooks/exhaustive-deps
+  const narrowed = !sub && place.length > 0 ? { counties: placeParam(place) } : {};
   const [followTick, setFollowTick] = useState(0);
   const followed = () => { setFollowTick((n) => n + 1); loadSrc(); };
   const follow = async (body) => { try { await post("/api/tn/local/follow", body); setTick((n) => n + 1); followed(); } catch (e) { setErr(e.message); } };
@@ -471,16 +481,16 @@ export default function Local({ seed }) {
   useEffect(() => { if (!busy) return undefined; const t = setInterval(() => { loadSrc(); setTick((n) => n + 1); }, 4000); return () => clearInterval(t); }, [busy, loadSrc]);
   useEffect(() => {
     let live = true;
-    const t = setTimeout(() => { getJSON(`/api/tn/local/filers?${new URLSearchParams({ sub, q, office, cycle, ...(active ? { active: "1" } : {}), ...(mine ? { followed: "1" } : {}) })}`).then((x) => live && setList(x)).catch((e) => live && setErr(e.message)); }, 200);
+    const t = setTimeout(() => { getJSON(`/api/tn/local/filers?${new URLSearchParams({ sub, q, office, cycle, ...narrowed, ...(active ? { active: "1" } : {}), ...(mine ? { followed: "1" } : {}) })}`).then((x) => live && setList(x)).catch((e) => live && setErr(e.message)); }, 200);
     return () => { live = false; clearTimeout(t); };
-  }, [sub, q, office, active, mine, cycle, followTick, src?.sync.at, src?.sync.running]);
+  }, [sub, q, office, active, mine, cycle, placeKey, followTick, src?.sync.at, src?.sync.running]);
   useEffect(() => { if (view !== "review") return; getJSON(`/api/tn/local/review?${new URLSearchParams(sub ? { sub } : {})}`).then(setQueue).catch((e) => setErr(e.message)); }, [view, sub, tick]);
   useEffect(() => {
     if (sq.trim().length < 2) { setFound(null); return undefined; }
     let live = true;
-    const t = setTimeout(() => getJSON(`/api/tn/local/search?${new URLSearchParams({ q: sq, kind: skind === "out" ? "out" : "", cycle, ...(sub ? { sub } : {}) })}`).then((x) => live && setFound(x)).catch((e) => live && setErr(e.message)), 250);
+    const t = setTimeout(() => getJSON(`/api/tn/local/search?${new URLSearchParams({ q: sq, kind: skind === "out" ? "out" : "", cycle, ...(sub ? { sub } : narrowed) })}`).then((x) => live && setFound(x)).catch((e) => live && setErr(e.message)), 250);
     return () => { live = false; clearTimeout(t); };
-  }, [sq, skind, sub, cycle]);
+  }, [sq, skind, sub, cycle, placeKey]);
   const openDoc = (id) => { setDocId(id); window.scrollTo({ top: 0, behavior: "smooth" }); };
   const pendingAll = src ? src.sources.reduce((a, s) => a + (s.reviewDocs || 0), 0) : 0;
   const county = src?.sources.find((s) => s.sub === sub);
@@ -495,8 +505,8 @@ export default function Local({ seed }) {
       </p>
       <div className="tx-panel">
         <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-          <select style={inputStyle} value={sub} onChange={(e) => { setSub(e.target.value); setOffice(""); setFilerId(null); }} aria-label="County">
-            <option value="">All counties</option>
+          <select style={inputStyle} value={sub} onChange={(e) => { const v = e.target.value, s = src?.sources.find((x) => x.sub === v); setOffice(""); setFilerId(null); if (s && !s.uploads) setPlace([s.county]); else { setPlace([]); setSub(v); } }} aria-label="County">
+            <option value="">{place.length > 0 ? `${placeText(place)}${place.length === 1 ? ": nothing on file" : ""}` : "All counties"}</option>
             {src?.sources.filter((s) => !s.uploads || s.filers > 0).map((s) => <option key={s.sub} value={s.sub}>{s.uploads ? "Uploaded by you" : `${s.county} County`}{s.filers ? ` — ${fmtNum(s.filers)} filers` : ""}</option>)}
           </select>
           <div className="tx-subnav" role="tablist" aria-label="Local views" style={{ display: "inline-flex", margin: 0 }}>
@@ -530,7 +540,7 @@ export default function Local({ seed }) {
                 <thead><tr><th aria-label="Follow"></th><th>Candidate or committee</th><th>Office</th><th>Latest filing</th><th style={{ textAlign: "right" }}>Itemized raised</th><th style={{ textAlign: "right" }}>Itemized spent</th></tr></thead>
                 <tbody>
                   {!list && <tr><td colSpan={6}><span className="fec-spin">Loading</span></td></tr>}
-                  {list?.filers.length === 0 && <tr><td colSpan={6} className="sub">{src?.sync.running ? "Still fetching the counties." : "No filers match."}</td></tr>}
+                  {list?.filers.length === 0 && <tr><td colSpan={6} className="sub">{src?.sync.running ? "Still fetching the counties." : place.length > 0 && !sub && !q ? `No campaign account is on file for ${placeText(place)}.` : "No filers match."}</td></tr>}
                   {list?.filers.map((f) => (
                     <tr key={f.id}>
                       <td style={{ width: 28, paddingRight: 0 }}><button className="tx-linkbtn" style={{ fontSize: 16, lineHeight: 1, textDecoration: "none", color: f.followed ? "var(--brass)" : "var(--muted)" }} aria-pressed={f.followed === "filer"}
@@ -563,7 +573,7 @@ export default function Local({ seed }) {
             {found && <Period cycle={found.period?.cycle ?? cycle} />}
             {found?.rows.length > 0 && <button className="tx-linkbtn" onClick={() => downloadCSV(`local-${skind}-${sq}.csv`, ["Name", "Type", "Date", "Amount", "To / from", "Office", "County", "City", "State", "Employer", "Source"], found.rows.map((x) => [x.name, x.kind, x.date, x.amount, x.recipient, x.office, x.county, x.city, x.state, x.employer, x.source]))}>CSV</button>}
           </div>
-          <div className="tx-note">Searches itemized rows across {sub ? "the selected county" : "every county"}. Paper reports only show up here once they have been read; rows waiting for review are left out.</div>
+          <div className="tx-note">Searches itemized rows across {sub ? "the selected county" : place.length ? placeText(place) : "every county"}. Paper reports only show up here once they have been read; rows waiting for review are left out.</div>
           {found && (
             <div className="fec-table-wrap" style={{ marginTop: 10, maxHeight: 640, overflowY: "auto" }}>
               <table className="fec-table">
@@ -668,7 +678,7 @@ export default function Local({ seed }) {
                 <tbody>{src.sources.map((s) => (
                   <tr key={s.sub}>
                     <td>{!s.uploads && <input type="checkbox" aria-label={`Watch ${s.county} County`} checked={src.home.includes(s.sub)} onChange={(e) => post("/api/tn/local/home", { subs: e.target.checked ? [...src.home, s.sub] : src.home.filter((x) => x !== s.sub) }).then(loadSrc)} />}</td>
-                    <td><button className="tx-linkbtn" style={{ color: "var(--bone)", fontWeight: 500 }} onClick={() => { setSub(s.sub); setView("filers"); }}>{s.uploads ? "Uploaded by you" : s.county}</button> {s.url && <a className="fec-extlink" href={s.url} target="_blank" rel="noopener noreferrer">{s.site ? "county site ↗" : "portal ↗"}</a>}{s.error && <div style={{ color: "var(--warn)", fontSize: 12 }}>{s.error}</div>}</td>
+                    <td><button className="tx-linkbtn" style={{ color: "var(--bone)", fontWeight: 500 }} onClick={() => { if (s.uploads) { setPlace([]); setSub(s.sub); } else setPlace([s.county]); setView("filers"); }}>{s.uploads ? "Uploaded by you" : s.county}</button> {s.url && <a className="fec-extlink" href={s.url} target="_blank" rel="noopener noreferrer">{s.site ? "county site ↗" : "portal ↗"}</a>}{s.error && <div style={{ color: "var(--warn)", fontSize: 12 }}>{s.error}</div>}</td>
                     <td style={{ textAlign: "right" }}>{fmtNum(s.filers)}</td><td style={{ textAlign: "right" }}>{fmtNum(s.docs)}</td><td style={{ textAlign: "right" }}>{fmtNum(s.contribs)}</td>
                     <td style={{ textAlign: "right" }}>{fmtNum(s.paper)}</td><td style={{ textAlign: "right" }}>{fmtNum(src.progress?.subs[s.sub]?.read ?? s.read)}{s.paper > 0 && src.progress?.subs[s.sub]?.waiting > 0 ? <div className="sub">{Math.floor((src.progress.subs[s.sub].read / src.progress.subs[s.sub].paper) * 100)}%{src.progress.subs[s.sub].doneAt ? ` · done ${doneBy(src.progress.subs[s.sub].doneAt)}` : ""}</div> : ""}{s.failed ? <span style={{ color: "var(--warn)" }}> · {s.failed} failed</span> : ""}</td><td style={{ textAlign: "right" }}>{s.reviewDocs ? fmtNum(s.reviewDocs) : ""}</td>
                     <td className="sub">{s.syncedAt ? timeAgo(s.syncedAt) : "not yet"}</td>
@@ -697,7 +707,9 @@ const BECAME = {
 export function LateMoney({ onOpenLocal, onOpenEntity }) {
   const [cycle] = useCycle(), [f, setF] = useState({ scope: "", sub: "", q: "", min: "", sort: "" }), [view, setView] = useState("gifts"), [docId, setDocId] = useState(null), [tick, setTick] = useState(0), [asking, setAsking] = useState(false), [said, setSaid] = useState(null);
   const set = (k) => (v) => setF((x) => ({ ...x, [k]: v, ...(k === "scope" && v === "state" ? { sub: "" } : {}) }));
-  const { d, err } = useGet(`/api/tn/local/late?${qs({ ...f, cycle, q: f.q.trim().length > 1 ? f.q.trim() : "", t: tick || "" })}`);
+  // The counties picked on the Tennessee map: their own late reports. A state late report names no county.
+  const [place, setPlace] = usePlace();
+  const { d, err } = useGet(`/api/tn/local/late?${qs({ ...f, ...(place.length ? { scope: "county", sub: "", counties: placeParam(place) } : {}), cycle, q: f.q.trim().length > 1 ? f.q.trim() : "", t: tick || "" })}`);
   // while state reports wait for the reader, look again now and then
   useEffect(() => { if (!(d?.stateList?.reports?.waiting > 0) && !d?.stateList?.running) return undefined; const t = setTimeout(() => setTick((n) => n + 1), 30_000); return () => clearTimeout(t); }, [d]);
   const right = { textAlign: "right", fontFamily: "var(--font-num)", whiteSpace: "nowrap" }, t = d?.totals, sl = d?.stateList;
@@ -711,8 +723,8 @@ export function LateMoney({ onOpenLocal, onOpenEntity }) {
       <p className="tx-lede">Large gifts that arrive in the <b>last ten days before an election</b> are reported at once on a short interim report, days before the next full report. County candidates file theirs with the county election commission; state candidates and PACs file with the Registry of Election Finance.</p>
       {docId && <DocReview docId={docId} onClose={() => setDocId(null)} onChanged={() => setTick((n) => n + 1)} />}
       <div className="tx-panel"><div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-        <div className="tx-seg" role="group" aria-label="Filed with">{[["", "County and state"], ["county", "County"], ["state", "State"]].map(([v, l]) => <button key={v} aria-pressed={f.scope === v} onClick={() => set("scope")(v)}>{l}</button>)}</div>
-        {f.scope !== "state" && <select style={inputStyle} value={f.sub} onChange={(e) => set("sub")(e.target.value)} aria-label="County"><option value="">Every county ({fmtNum((d?.counties || []).reduce((a, c) => a + c.n, 0))} reports)</option>{(d?.counties || []).map((c) => <option key={c.sub} value={c.sub}>{c.county} ({c.n})</option>)}</select>}
+        {place.length > 0 ? <span className="sub">County reports only: a state late report names no county.</span> : <div className="tx-seg" role="group" aria-label="Filed with">{[["", "County and state"], ["county", "County"], ["state", "State"]].map(([v, l]) => <button key={v} aria-pressed={f.scope === v} onClick={() => set("scope")(v)}>{l}</button>)}</div>}
+        {(f.scope !== "state" || place.length > 0) && <select style={inputStyle} value={place.length === 1 ? (d?.counties || []).find((c) => c.county === place[0])?.sub || "" : place.length ? "" : f.sub} onChange={(e) => { const c = (d?.counties || []).find((x) => x.sub === e.target.value); set("sub")(""); setPlace(c ? [c.county] : []); }} aria-label="County"><option value="">{place.length ? placeText(place) : `Every county (${fmtNum((d?.counties || []).reduce((a, c) => a + c.n, 0))} reports)`}</option>{(d?.counties || []).map((c) => <option key={c.sub} value={c.sub}>{c.county} ({c.n})</option>)}</select>}
         <Period cycle={d?.period?.cycle ?? cycle} note="by the day the report was filed" />
         <div className="tx-seg" role="group" aria-label="Show">{[["gifts", "Gifts"], ["reports", "Reports"]].map(([v, l]) => <button key={v} aria-pressed={view === v} onClick={() => setView(v)}>{l}</button>)}</div>
         {view === "gifts" && <><input style={{ ...inputStyle, width: 180 }} value={f.q} onChange={(e) => set("q")(e.target.value)} placeholder="Donor name" aria-label="Donor name" />

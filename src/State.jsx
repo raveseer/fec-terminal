@@ -3,6 +3,8 @@
 import { useEffect, useState } from "react";
 import { fmtUSD, fmtUSDshort, fmtNum, timeAgo, downloadCSV, getJSON } from "./lib.js";
 import { Period } from "./period.jsx";
+import { usePlace } from "./PlaceBar.jsx";
+import { placeText, placeParam } from "./place.js";
 
 const inputStyle = { background: "var(--ink)", color: "var(--bone)", border: "1px solid var(--line)", padding: "7px 10px", fontSize: 13, borderRadius: "var(--radius-sm)", minWidth: 0 };
 const qs = (o) => new URLSearchParams(Object.fromEntries(Object.entries(o).filter(([, v]) => v !== "" && v != null))).toString();
@@ -77,9 +79,11 @@ export function OrgPage({ name, onClose, onOpenLocal }) {
 // =============================================================================================
 export function StateDollars({ onOpenLocal }) {
   const [view, setView] = useState("incentives");
-  const [q, setQ] = useState(""); const [county, setCounty] = useState(""); const [type, setType] = useState("");
+  const [q, setQ] = useState(""); const [type, setType] = useState("");
+  // the counties picked on the Tennessee map: one is this page's county, several are added together
+  const [place, setPlace] = usePlace(), county = place.length === 1 ? place[0] : "", setCounty = (c) => setPlace(c ? [c] : []), several = place.length > 1 ? placeParam(place) : "";
   const [org, setOrg] = useState(null); const [orgQ, setOrgQ] = useState("");
-  const [inc, e1] = useFetch(view === "incentives" ? `/api/tn/state/incentives?${qs({ q, county })}` : null, [view, q, county]);
+  const [inc, e1] = useFetch(view === "incentives" ? `/api/tn/state/incentives?${qs({ q, county, counties: several })}` : null, [view, q, county, several]);
   const [con, e2] = useFetch(view === "contracts" ? `/api/tn/state/contracts?${qs({ q, type })}` : null, [view, q, type]);
   const open = (name) => { setOrg(name); window.scrollTo({ top: 0, behavior: "smooth" }); };
   const err = e1 || e2;
@@ -93,7 +97,8 @@ export function StateDollars({ onOpenLocal }) {
             {[["incentives", "Incentives"], ["contracts", "Contracts"]].map(([id, label]) => <button key={id} role="tab" aria-selected={view === id} onClick={() => { setView(id); setQ(""); }}>{label}</button>)}
           </div>
           {<input style={{ ...inputStyle, flex: 1, minWidth: 200, maxWidth: 360 }} value={q} onChange={(e) => setQ(e.target.value)} placeholder={view === "incentives" ? "Company" : "Supplier, description or contract number"} aria-label="Filter" />}
-          {view === "incentives" && inc && <select style={inputStyle} value={county} onChange={(e) => setCounty(e.target.value)} aria-label="County"><option value="">Every county</option>{inc.counties.map((c) => <option key={c}>{c}</option>)}</select>}
+          {view === "incentives" && inc && <select style={inputStyle} value={county} onChange={(e) => setCounty(e.target.value)} aria-label="County"><option value="">{several ? placeText(place) : "Every county"}</option>{inc.counties.map((c) => <option key={c}>{c}</option>)}</select>}
+          {view === "contracts" && place.length > 0 && <span className="sub" style={{ color: "var(--warn)" }}>State contracts name no county, so this list is still all of Tennessee.</span>}
           {view === "contracts" && con && <select style={{ ...inputStyle, maxWidth: 260 }} value={type} onChange={(e) => setType(e.target.value)} aria-label="Contract type"><option value="">Every type</option>{con.types.map((t) => <option key={t.type} value={t.type}>{t.type} ({t.n})</option>)}</select>}
           <form style={{ display: "flex", gap: 6, marginLeft: "auto" }} onSubmit={(e) => { e.preventDefault(); if (orgQ.trim().length > 2) open(orgQ.trim()); }}>
             <input style={{ ...inputStyle, width: 220 }} value={orgQ} onChange={(e) => setOrgQ(e.target.value)} placeholder="Look up any organization" aria-label="Organization name" /><button className="fec-btn ghost sm">Look up</button>
@@ -166,13 +171,15 @@ export function Results({ onCandidate }) {
   const [saved, setSaved] = useState(0);
   useEffect(() => { const again = () => setSaved((n) => n + 1); window.addEventListener("fec-state-file-saved", again); return () => window.removeEventListener("fec-state-file-saved", again); }, []);
   const [list, e0] = useFetch(`/api/tn/results/elections?v=${saved}`, [saved]);
-  const [el, setEl] = useState(""); const [office, setOffice] = useState(null); const [county, setCounty] = useState("");
+  const [el, setEl] = useState(""); const [office, setOffice] = useState(null);
+  // the counties picked on the Tennessee map: one is this page's county, several have their votes added together
+  const [place, setPlace] = usePlace(), county = place.length === 1 ? place[0] : "", setCounty = (c) => setPlace(c ? [c] : []), several = place.length > 1 ? placeParam(place) : "";
   useEffect(() => { if (list?.elections?.length && !el) setEl((list.elections.find((x) => x.loaded) || list.elections[0]).id); }, [list, el]);
   // an election that is not on file is not asked for: the page shows where its file is and how to bring it in
   const here = list?.elections?.find((x) => x.id === el), onFile = !!here?.loaded;
   const [idx, e1] = useFetch(el && onFile ? `/api/tn/results?${qs({ election: el })}` : null, [el, onFile]);
   useEffect(() => { if (idx?.offices?.length && !office) setOffice({ office: idx.offices[0].office, etype: idx.offices[0].etype }); }, [idx]); // eslint-disable-line react-hooks/exhaustive-deps
-  const [d, e2] = useFetch(el && onFile && office ? `/api/tn/results?${qs({ election: el, office: office.office, type: office.etype, county })}` : null, [el, onFile, office?.office, office?.etype, county]);
+  const [d, e2] = useFetch(el && onFile && office ? `/api/tn/results?${qs({ election: el, office: office.office, type: office.etype, county, counties: several })}` : null, [el, onFile, office?.office, office?.etype, county, several]);
   const err = e0 || e1 || e2;
   const [files] = useFetch(`/api/results/state-files?v=${saved}`, [saved]);
   const up = files?.elections?.find((x) => x.id.replace(/-/g, "") === el) || null; // when the state's file for this election was uploaded, if it was
@@ -181,10 +188,10 @@ export function Results({ onCandidate }) {
       <p className="tx-lede">Official results by county. Pick an election and a race, then open a candidate to see who paid for the campaign. An election marked “not on file” is brought in from the state’s own spreadsheet.</p>
       <div className="tx-panel">
         <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
-          <select style={inputStyle} value={el} onChange={(e) => { setEl(e.target.value); setOffice(null); setCounty(""); }} aria-label="Election">{list?.elections.map((x) => <option key={x.id} value={x.id}>{x.date}{x.loaded ? "" : " · not on file"}</option>)}</select>
+          <select style={inputStyle} value={el} onChange={(e) => { setEl(e.target.value); setOffice(null); }} aria-label="Election">{list?.elections.map((x) => <option key={x.id} value={x.id}>{x.date}{x.loaded ? "" : " · not on file"}</option>)}</select>
           {idx && <select style={{ ...inputStyle, maxWidth: 420 }} value={office ? `${office.office}|${office.etype}` : ""} onChange={(e) => { const [o, t] = e.target.value.split("|"); setOffice(e.target.value ? { office: o, etype: t } : null); setCounty(""); }} aria-label="Race">
             <option value="">Choose a race ({idx.offices.length})</option>{idx.offices.map((o) => <option key={`${o.office}|${o.etype}`} value={`${o.office}|${o.etype}`}>{o.office}{o.etype ? ` — ${o.etype}` : ""}</option>)}</select>}
-          {d && d.counties.length > 1 && <select style={inputStyle} value={county} onChange={(e) => setCounty(e.target.value)} aria-label="County"><option value="">All {d.counties.length} counties</option>{d.counties.map((c) => <option key={c.name}>{c.name}</option>)}</select>}
+          {d && d.counties.length > 1 && <select style={inputStyle} value={county} onChange={(e) => setCounty(e.target.value)} aria-label="County"><option value="">{several ? placeText(place) : `All ${d.counties.length} counties`}</option>{d.counties.map((c) => <option key={c.name}>{c.name}</option>)}</select>}
           {el && onFile && !idx && !err && <span className="fec-spin">Reading the stored results</span>}
         </div>
       </div>
@@ -202,7 +209,7 @@ export function Results({ onCandidate }) {
       {d && (
         <div className="tx-cols" style={{ gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1.2fr)" }}>
           <div className="tx-panel">
-            <h3>{d.office} <span className="sub" style={{ fontFamily: "var(--font-ui)", fontWeight: 400 }}>· {fmtNum(d.total)} votes{county ? ` in ${county} County` : ""}</span></h3>
+            <h3>{d.office} <span className="sub" style={{ fontFamily: "var(--font-ui)", fontWeight: 400 }}>· {fmtNum(d.total)} votes{place.length ? ` in ${placeText(place)}` : ""}</span></h3>
             <ol className="tx-rank">{d.candidates.map((c) => (
               <li key={c.candidate}><span className="nm">{/^(write-in|retain|replace)/i.test(c.candidate) ? c.candidate : <button onClick={() => onCandidate?.(c.candidate)} title="Open this candidate’s donors">{c.candidate}</button>}<span className="sub"> · {c.party || "—"}</span></span>
                 <span className="amt">{fmtNum(c.votes)} · {(c.share * 100).toFixed(1)}%</span><span className="meter"><i style={{ width: `${Math.max(1, c.share * 100)}%` }} /></span></li>

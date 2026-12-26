@@ -9,7 +9,8 @@ import { CandidateDonors } from "./Tennessee.jsx";
 import { go, visit, readRoute, isShown } from "./route.js";
 import { CyclePicker, Period, StoredFigures, useCycle, setCycle as setAppCycle, getCycle } from "./period.jsx";
 import { RaceResult, SenateMap } from "./Results.jsx";
-import { DataSources, ResultsAdmin } from "./AdminSources.jsx";
+import { DonorSpellings, DonorOnFile, DonorJoins, typedName } from "./DonorSame.jsx";
+import { DataSources, ResultsAdmin, ReadingStatus } from "./AdminSources.jsx";
 
 // ---------- constants ----------
 const STATES = [
@@ -3951,7 +3952,7 @@ function foldSpellings(donors) {
   }
   return out.flatMap(({ rest, ...d }) => [d, ...rest]);
 }
-function DonorsPanel({ onDrillTn, seed, onStateMoney }) {
+function DonorsPanel({ onDrillTn, seed, onStateMoney, onEverything, onFed, onPerson, onLocal }) {
   const [appCycle] = useCycle(); // the app's period: an open donor's totals, recipients and gifts cover it
   // watchlist
   const [watch, setWatch] = useState({ loading: true, donors: [] });
@@ -4002,6 +4003,11 @@ function DonorsPanel({ onDrillTn, seed, onStateMoney }) {
       .then((d) => { if (live && d?.donor) setHist((h) => (h && h.key === hist.key ? { ...h, data: d } : h)); }).catch(() => {});
     return () => { live = false; };
   }, [appCycle]); // eslint-disable-line react-hooks/exhaustive-deps
+  // the reader joined or separated a spelling of the open donor: its totals, recipients and gifts are read again
+  // one spelling opened by itself, wherever it was pressed: its page shows under “Joined names”
+  const openDirect = (k) => { openHistory(k, { origin: "direct" }); setTimeout(() => document.getElementById("donor-direct")?.scrollIntoView({ block: "start", behavior: "smooth" }), 400); };
+  const [joinTick, setJoinTick] = useState(0); // a join was made or undone somewhere on this tab: the lists that show joins are read again
+  const reloadHist = () => { setJoinTick((n) => n + 1); loadWatchlist(); const key = hist?.key; if (!key) return; fetch(`/api/donors/history?key=${encodeURIComponent(key)}&cycle=${getCycle()}`).then((r) => (r.ok ? r.json() : null)).then((d) => { if (d?.donor) setHist((h) => (h && h.key === key ? { ...h, data: d } : h)); }).catch(() => {}); };
   const [giftPage, setGiftPage] = useState(0);
   const [recPage, setRecPage] = useState(0); // the recipients of the open donor, 25 to a page
   const [scope, setScope] = useState(null); // what is stored: committees nationwide, people for one state
@@ -4235,6 +4241,9 @@ function DonorsPanel({ onDrillTn, seed, onStateMoney }) {
               </span>
               <Period cycle={hist.data.period?.cycle ?? ""} note={hist.data.capped ? "only this donor’s newest 2,000 stored gifts are read" : "totals, recipients and gifts below"} />
             </div>
+            {hist.data.joined?.length > 0 && <div className="sub" style={{ padding: "8px 16px", borderBottom: "1px solid var(--line)" }}>This page adds up <b style={{ color: "var(--bone)" }}>{hist.data.joined.length + 1} spellings</b> that you said are one person: {donor?.name} ({donor?.state}){hist.data.joined.map((j) => `; ${j.name} (${j.state})`).join("")}.</div>}
+            <DonorSpellings key={`sp-${hist.key}`} donorKey={donor.donorKey} onChanged={reloadHist} onOpen={openDirect} />
+            <DonorOnFile key={`of-${hist.key}`} name={donor?.name} cycle={appCycle} onEverything={onEverything} />
 
             {donorAi.research && (
               <div style={{ padding: "12px 16px", borderBottom: "1px solid var(--line)" }}>
@@ -4271,7 +4280,7 @@ function DonorsPanel({ onDrillTn, seed, onStateMoney }) {
                 <div className="fec-ai-label">County and city gifts, merged by you</div>
                 <div className="sub" style={{ marginBottom: 6 }}>{fmtUSD(hist.data.local.total)} in {hist.data.local.count} gift{hist.data.local.count === 1 ? "" : "s"}, on top of the totals above. Undo under Tennessee → Your work → Merge queue → Decided.</div>
                 <div className="fec-table-wrap" style={{ maxHeight: 260, overflowY: "auto" }}><table className="fec-table"><tbody>
-                  {hist.data.local.gifts.map((g, i) => <tr key={i}><td style={{ whiteSpace: "nowrap" }}>{g.date || "—"}</td><td>{g.recipient}<div className="sub">{[g.office, `${g.county} County`].filter(Boolean).join(" · ")}{g.kind === "inkind" ? " · in-kind" : ""}</div></td><td className="amt">{fmtUSD(g.amount)}</td></tr>)}
+                  {hist.data.local.gifts.map((g, i) => <tr key={i}><td style={{ whiteSpace: "nowrap" }}>{g.date || "—"}</td><td>{g.filerId && onLocal ? <button className="tx-linkbtn" onClick={() => onLocal(g.filerId)} title="Open this county or city campaign account">{g.recipient}</button> : g.recipient}<div className="sub">{g.office ? `${g.office} · ` : ""}{g.county ? <a className="fec-extlink" href={`#/tennessee/countyvotes?county=${encodeURIComponent(g.county)}`} title="What is on file about this county, and how it voted">{g.county} County</a> : null}{g.kind === "inkind" ? " · in-kind" : ""}</div></td><td className="amt">{fmtUSD(g.amount)}</td></tr>)}
                 </tbody></table></div>
               </div>
             )}
@@ -4311,13 +4320,18 @@ function DonorsPanel({ onDrillTn, seed, onStateMoney }) {
                     <tbody>
                       {(recipients || []).slice(recPage * 25, recPage * 25 + 25).map((r, i) => (
                         <tr key={`${r.recipientId || r.recipientName || "r"}-${i}`}>
-                          <td>{r.recipientName || "—"}</td>
+                          <td>{r.recipientName || "—"}
+                            {r.cand && <div className="sub">{r.cand.name} · {r.cand.office === "S" ? `U.S. Senate, ${r.cand.state}` : r.cand.office === "H" ? `U.S. House, ${r.cand.state}-${r.cand.district}` : "President"}{r.result ? ` · ${r.result.won ? "won" : "lost"} in ${r.result.cycle} with ${Number(r.result.share).toFixed(1)}% of the vote${r.result.certified ? "" : " (unofficial)"}` : ""}</div>}
+                            {r.account && <div className="sub">{r.account.kind === "pac" ? "State PAC" : [r.account.office, r.account.district && `district ${Number(r.account.district) || r.account.district}`].filter(Boolean).join(", ") || "State candidate"}</div>}
+                          </td>
                           <td><DonorSourceBadge source={r.source} flush /></td>
                           <td>{(r.count || 0).toLocaleString()}</td>
                           <td className="sub">{dshort(r.lastDate)}</td>
                           <td className="amt">{usd(r.total || 0)}</td>
                           <td className="amt">{totals?.amount ? `${(((r.total || 0) / totals.amount) * 100).toFixed(1)}%` : "—"}</td>
                           <td style={{ whiteSpace: "nowrap" }}>
+                            {r.cand && onFed && <button className="fec-btn ghost sm" onClick={() => onFed(r.cand)} title="Open this candidate’s page: their money, donors and race">Their page ▸</button>}{" "}
+                            {r.account?.kind === "candidate" && onPerson && <button className="fec-btn ghost sm" onClick={() => onPerson(typedName(r.account.name))} title="Open this candidate’s page under Tennessee">Their page ▸</button>}{" "}
                             {r.source === "tn" && (
                               <button className="fec-btn ghost sm" onClick={() => onDrillTn?.(r.recipientName)}
                                 title="Search this recipient in the TN State tab">TN ▸</button>
@@ -4709,6 +4723,9 @@ function DonorsPanel({ onDrillTn, seed, onStateMoney }) {
             </div>
           );
         })()}
+        <DonorJoins tick={joinTick} onChanged={reloadHist} onOpen={openDirect} />
+        {/* a spelling opened by itself, from the joins or from another donor's page: it may be on neither list below */}
+        {hist?.origin === "direct" && <div id="donor-direct" style={{ marginTop: 10, scrollMarginTop: 120 }}>{renderHistPanel()}</div>}
         {watch.error && <div className="fec-error" role="alert" style={{ marginTop: 10 }}>{watch.error}</div>}
         {actionErr && <div className="fec-error" role="alert" style={{ marginTop: 10 }}>{actionErr}</div>}
         {watch.loading ? (
@@ -4726,6 +4743,7 @@ function DonorsPanel({ onDrillTn, seed, onStateMoney }) {
                         <td>
                           <b style={{ color: "var(--bone)" }}>{d.displayName}</b>
                           <div className="sub">{[d.employer, d.state].filter(Boolean).join(" · ") || "—"}</div>
+                          {d.spellings && <div className="sub" title={d.spellings.map((x) => `${x.displayName} (${x.state || "no state"})`).join("; ")}>{d.spellings.length} spellings you joined, counted together</div>}
                         </td>
                         <td className="amt">
                           {fmtUSDshort(d.total)}
@@ -7478,6 +7496,7 @@ function AdminPanel({ onClose, onMembersRefreshed }) {
         </div>
       )}
 
+      <ReadingStatus onLeave={onClose} />
       <DataSources onMembers={{ run: runScript, running: scriptRunning, reload: refreshMembers, reloading: membersRefreshing }} onLeave={onClose} />
       <ResultsAdmin />
       <BulkImportSection />
@@ -8534,7 +8553,9 @@ export default function App() {
         )}
         {visited.donors && (
           <div style={{ display: view === "donors" ? undefined : "none" }}>
-            <DonorsPanel seed={donorSeed} onDrillTn={(name) => openTn({ name })} onStateMoney={(to) => openTn({ stateMoney: to })} />
+            <DonorsPanel seed={donorSeed} onDrillTn={(name) => openTn({ name })} onStateMoney={(to) => openTn({ stateMoney: to })} onEverything={openSearch}
+              onPerson={(name) => openTn({ candidate: name })} onLocal={(filerId) => openTn({ filerId })}
+              onFed={(c) => { setOffice(c.office); if (c.office !== "P" && c.state) setState(c.state); if (c.office === "H" && c.district) setDistrict(String(c.district).padStart(2, "0")); openFed(c, { view: "races", office: c.office, state: c.office === "P" ? "" : c.state, district: c.office === "H" ? c.district || "all" : "", cycle: c.cycle }); }} />
           </div>
         )}
 

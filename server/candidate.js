@@ -14,14 +14,15 @@ import { cached, usa, currentFY, TN_COUNTIES } from "./tnx.js";
 import { mergeDonorGroups, parseDonorName } from "./identity.js";
 import { isOrgName } from "./paid.js";
 import { cycleOf } from "./flows.js";
+import { placeAsked, zipsOf, readZipCounties, OUTSIDE } from "./zipplace.js";
 import { isCycle, periodOf, localCycleOf, giftCycleSql } from "./rollup.js";
 import { parseLocal, nameKey, compatible, weigh, isPlaceholder } from "./merge.js";
 import { wordsOf, parseQuery, matches as wordsMatch } from "./names.js";
-import { probeGet, probeSet, settingGet, settingSet,
+import { probeGet, probeSet, settingGet, settingSet, rawDb,
          contribRecipientDonorGroups, contribRecipientRowCount, contribExistingCount, contribPlace,
          contribRemoveReplaced, contribOwnRowsSince,
          contribTransfersIn, contribCycles, fecCandidatesTN, fecCommitteesOf,
-         fecCommitteeGet, fecCommitteeByName, tnEntityUpsertMany, tnEntitySearch } from "./db.js";
+         fecCommitteeGet, fecCandidateGet, fecCommitteeByName, tnEntityUpsertMany, tnEntitySearch } from "./db.js";
 
 const DAY = 86_400_000;
 const qstr = (v, d = "") => (typeof v === "string" ? v : d);
@@ -118,6 +119,18 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
     if (stored) return res.json({ period: periodOf(cycle), rows: stored.map((e) => ({ tnId: e.id, name: e.name, office: e.office, district: e.district, party: e.party, total: e.total })) });
     res.json({ period: periodOf(""), rows: (names?.top("state", 12, (e) => e.kind === "candidate" && e.total > 0) || []).map((e) => ({ tnId: e.key, name: e.name, office: e.office, district: e.district, party: e.party, total: e.total })) });
   });
+  // One federal candidate's committees as stored here (the FEC's bulk files), for a page opened by the
+  // candidate's id alone: a name in a race's results, or a candidate a list shows without a committee.
+  // Nothing is asked of the FEC.
+  app.get("/api/tn/candidate/committees", (req, res) => {
+    const id = qstr(req.query.cand).trim().toUpperCase();
+    if (!/^[HSP][0-9A-Z]{8}$/.test(id)) return fail(res, 400, "That is not an FEC candidate id.");
+    const c = fecCandidateGet(id);
+    const list = fecCommitteesOf(id).map((x) => ({ id: x.cmteId, name: x.name, role: ROLE[x.designation] || "linked", cycles: x.lastCycle ? [String(x.lastCycle)] : [] }));
+    if (c?.pcc && !list.some((x) => x.id === c.pcc)) list.unshift({ id: c.pcc, name: fecCommitteeGet(c.pcc)?.name || c.pcc, role: "principal", cycles: [] });
+    return res.json({ candId: id, name: c?.name || "", committees: list });
+  });
+
   app.get("/api/tn/candidate/find", async (req, res) => {
     const q = qstr(req.query.q).trim();
     const toks = tokensOf(q);
@@ -478,21 +491,43 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
   async function zipCounty() {
     if (zipCountyMem) return zipCountyMem;
     try { const saved = JSON.parse(settingGet("tnZipCounty") || "null"); if (saved && Object.keys(saved).length > 300) return (zipCountyMem = saved); } catch { /* refetch */ }
-    const r = await fetch("https://www2.census.gov/geo/docs/maps-data/data/rel2020/zcta520/tab20_zcta520_county20_natl.txt", { signal: AbortSignal.timeout(60_000) });
-    if (!r.ok) throw new Error(`Census ZIP-county file → HTTP ${r.status}`);
-    const best = {};
-    for (const line of (await r.text()).split(/\r?\n/)) {
-      const c = line.split("|");
-      const zip = c[1], county = c[9];
-      if (!/^\d{5}$/.test(zip || "") || !/^47\d{3}$/.test(county || "")) continue;
-      const land = Number(c[16]) || 0;
-      if (!best[zip] || land > best[zip].land) best[zip] = { fips: county.slice(2), land };
-    }
-    const map = Object.fromEntries(Object.entries(best).map(([z, v]) => [z, v.fips]));
-    if (Object.keys(map).length < 300) throw new Error("Census ZIP-county file parsed to too few Tennessee ZIPs — format may have changed.");
-    settingSet("tnZipCounty", JSON.stringify(map));
+    const { map } = await readCensusZips();
     return (zipCountyMem = map);
   }
+  // the Census file, read and kept: which county holds most of each ZIP code, and which ZIP codes touch more than one county
+  const CENSUS_ZIPS = "https://www2.census.gov/geo/docs/maps-data/data/rel2020/zcta520/tab20_zcta520_county20_natl.txt";
+  async function readCensusZips() {
+    const r = await fetch(CENSUS_ZIPS, { signal: AbortSignal.timeout(60_000) });
+    if (!r.ok) throw new Error(`Census ZIP-county file → HTTP ${r.status}`);
+    const { map, cross } = readZipCounties(await r.text());
+    if (Object.keys(map).length < 300) throw new Error("Census ZIP-county file parsed to too few Tennessee ZIPs — format may have changed.");
+    settingSet("tnZipCounty", JSON.stringify(map)); settingSet("tnZipCross", JSON.stringify(cross));
+    return { map, cross };
+  }
+  // The ZIP codes that cross a county line (zip → every county it touches). Kept with the list above; read from
+  // the same Census file once if the list on file was made before this was kept.
+  let zipCrossMem = null;
+  async function zipCross() {
+    if (zipCrossMem) return zipCrossMem;
+    try { const saved = JSON.parse(settingGet("tnZipCross") || "null"); if (saved && typeof saved === "object") return (zipCrossMem = saved); } catch { /* read it again */ }
+    return (zipCrossMem = (await readCensusZips()).cross);
+  }
+  // For the counties picked on the map: which of their ZIP codes also lie partly in another county, and how much
+  // of the gifts on file those ZIP codes carry. A gift from one is counted in the county holding most of the ZIP
+  // code, so a page narrowed to counties can say how much of what it shows rests on that rule.
+  app.get("/api/tn/place/crossing", guard(async (req, res) => {
+    const place = placeAsked(req.query.counties), cycle = isCycle(qstr(req.query.cycle)) ? qstr(req.query.cycle) : "";
+    if (!place) return res.json({ counties: [], zips: 0, known: true, crossing: [], gifts: { total: 0, n: 0 }, period: periodOf(cycle) });
+    const mine = zipsOf(await zipCounty(), place);
+    let cross = null;
+    try { cross = await zipCross(); } catch { cross = null; }
+    if (!cross) return res.json({ counties: place.names, zips: mine.length, known: false, crossing: [], gifts: null, period: periodOf(cycle) });
+    const crossing = mine.filter((z) => cross[z]).map((z) => ({ zip: z, also: cross[z].filter((c) => !place.set.has(c)).map((c) => (c === OUTSIDE ? "another state" : `${TN_COUNTIES[c] || c} County`)) })).filter((x) => x.also.length);
+    const d = rawDb(), sum = d ? d.prepare(`SELECT COUNT(*) n, COALESCE(SUM(amount), 0) total FROM contributions WHERE zip >= ? AND zip < ? AND kind = 'contribution' AND memo = 0 ${cycle ? `AND ${giftCycleSql()} = '${cycle}'` : ""}`) : null;
+    const gifts = { total: 0, n: 0 };
+    if (sum) for (const x of crossing) { const r = sum.get(x.zip, `${x.zip}~`); gifts.total += r.total; gifts.n += r.n; }
+    return res.json({ counties: place.names, zips: mine.length, known: true, crossing, gifts: { total: Math.round(gifts.total * 100) / 100, n: gifts.n }, period: periodOf(cycle) });
+  }));
 
   app.post("/api/tn/candidate/geo", guard(async (req, res) => {
     const b = await buildDonors(req.body);
@@ -645,10 +680,11 @@ export function registerCandidate(app, { fecFetch, moneySearchAll, wantsRefresh,
     const zip = qstr(req.query.zip).trim(), county = qstr(req.query.county).trim(), city = qstr(req.query.city).trim();
     let zips = [], label = "";
     if (/^\d{5}$/.test(zip)) { zips = [zip]; label = `ZIP ${zip}`; }
-    else if (/^\d{3}$/.test(county) && TN_COUNTIES[county]) {
+    else if (county.split(",").some((c) => /^\d{3}$/.test(c.trim()) && TN_COUNTIES[c.trim()])) { // one county, or the several picked on the map (their codes, with commas)
+      const codes = [...new Set(county.split(",").map((c) => c.trim()).filter((c) => /^\d{3}$/.test(c) && TN_COUNTIES[c]))], names = codes.map((c) => TN_COUNTIES[c]).sort();
       const zc = await zipCounty();
-      zips = Object.entries(zc).filter(([, f]) => f === county).map(([z]) => z);
-      label = `${TN_COUNTIES[county]} County`;
+      zips = Object.entries(zc).filter(([, f]) => codes.includes(f)).map(([z]) => z);
+      label = names.length === 1 ? `${names[0]} County` : names.length <= 3 ? `${names.slice(0, -1).join(", ")} and ${names[names.length - 1]} counties` : `${names.length} counties`;
     } else if (city.length >= 2) label = `${city}, TN`;
     else return fail(res, 400, "Give a 5-digit ZIP, a Tennessee county, or a city.");
     const cycle = isCycle(qstr(req.query.cycle)) ? qstr(req.query.cycle) : ""; // the app's period
